@@ -2925,3 +2925,96 @@ class WeComBuilderDedupAndHealTest(unittest.TestCase):
                 self.assertFalse(b_rec._merge_record_media(deep_new, deep_old))
                 self.assertFalse(b_rec._merge_record_media(cyc_a, cyc_b))
                 self.assertFalse(b_rec._merge_record_media("bad", cyc_b))
+
+    def test_wecom_is_safe_archive_media_rejects_media_dir_symlink_and_deep_extra_recursion(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            acc = self._make_account(tmp)
+            dec_dir = os.path.join(tmp, "dec")
+            data_msg, prof_msg, _ = self._init_dec_dirs(dec_dir)
+
+            # 1) media/ 目录自身为外部软链时，_is_safe_archive_media 必须拒绝
+            outside = os.path.join(tmp, "outside_dir")
+            os.makedirs(outside, exist_ok=True)
+            Path(os.path.join(outside, "leak.png")).write_bytes(b"\x89PNG\r\n\x1a\n" + b"X" * 16)
+
+            out_sym = os.path.join(tmp, "out_sym")
+            os.makedirs(out_sym, exist_ok=True)
+            os.symlink(outside, os.path.join(out_sym, "media"))
+            sym_db = os.path.join(out_sym, "archive.db")
+
+            with wecom_builder.WeComBuilder(acc, dec_dir, out_sym, sym_db) as b_sym:
+                self.assertFalse(b_sym._is_safe_archive_media("media/leak.png"))
+
+            # 正常实目录 media/ 放行
+            out_ok = os.path.join(tmp, "out_ok")
+            os.makedirs(os.path.join(out_ok, "media"), exist_ok=True)
+            Path(os.path.join(out_ok, "media", "ok.png")).write_bytes(b"\x89PNG\r\n\x1a\n" + b"Y" * 16)
+            ok_db = os.path.join(out_ok, "archive.db")
+            with wecom_builder.WeComBuilder(acc, dec_dir, out_ok, ok_db) as b_ok:
+                self.assertTrue(b_ok._is_safe_archive_media("media/ok.png"))
+
+            # 2) 万层嵌套 extra JSON 在原地升级与历史重复自愈中均不抛未捕获 RecursionError
+            deep_extra = '{"a":' * 10000 + '1' + '}' * 10000
+
+            # 构造升级路径（wecom:prof:R:9:10 -> wecom:R:9:svr:9001）与重复自愈路径（wecom:prof:R:9:20 + wecom:R:9:svr:9002）
+            dcon = self._create_msg_table(data_msg)
+            dcon.execute(
+                "INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)",
+                (10, "9001", "R:9", "2001", 1700000500, 4, "MOCK_DEEP_REC", ""),
+            )
+            dcon.commit()
+            dcon.close()
+
+            pcon = self._create_msg_table(prof_msg)
+            pcon.execute(
+                "INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)",
+                (20, "9002", "R:9", "2001", 1700000510, 4, "MOCK_DEEP_REC", ""),
+            )
+            pcon.commit()
+            pcon.close()
+
+            with wecom_builder.WeComBuilder(acc, dec_dir, out_ok, ok_db) as b_seed:
+                for uid, ts in (
+                    ("wecom:prof:R:9:10", 1700000500),
+                    ("wecom:prof:R:9:20", 1700000510),
+                    ("wecom:R:9:svr:9002", 1700000510),
+                ):
+                    b_seed.cur.execute(
+                        "INSERT INTO messages(uid, talker, talker_name, sender, sender_name,"
+                        " is_self, ts, local_type, kind, text, url, quoted, media_path, media_kind, src_table, extra)"
+                        " VALUES(?,?,?,?,?,0,?,4,'record','[聊天记录] 深层测试','','','','','test',?)",
+                        (uid, "R:9", "R:9", "2001", "2001", ts, deep_extra),
+                    )
+                    b_seed.cur.execute(
+                        "INSERT INTO msg_fts(text, talker_name, uid) VALUES(?,?,?)",
+                        ("[聊天记录] 深层测试", "R:9", uid),
+                    )
+                b_seed.con.commit()
+
+            real_parse = wecom_builder.wecom_parser.parse_message
+
+            def _fake_parse(ct, content, extra=None):
+                if content == "MOCK_DEEP_REC":
+                    return {
+                        "kind": "record",
+                        "text": "[聊天记录] 深层测试",
+                        "url": "",
+                        "title": "深层测试",
+                        "quoted": "",
+                        "media_items": [],
+                        "record": {"title": "深层测试", "items": [{"kind": "text", "text": "ok"}]},
+                    }
+                return real_parse(ct, content, extra)
+
+            with mock.patch.object(wecom_builder.wecom_parser, "parse_message", side_effect=_fake_parse):
+                with wecom_builder.WeComBuilder(acc, dec_dir, out_ok, ok_db) as b_run:
+                    st = b_run.run()
+            self.assertGreaterEqual(st["upgraded"], 1)
+
+            acon = sqlite3.connect(ok_db)
+            uids = sorted(r[0] for r in acon.execute("SELECT uid FROM messages").fetchall())
+            acon.close()
+            self.assertIn("wecom:R:9:svr:9001", uids)
+            self.assertIn("wecom:R:9:svr:9002", uids)
+            self.assertNotIn("wecom:prof:R:9:10", uids)
+            self.assertNotIn("wecom:prof:R:9:20", uids)
