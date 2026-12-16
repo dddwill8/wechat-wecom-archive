@@ -535,6 +535,32 @@ class Builder:
             return 1
         return 2
 
+    def _needs_v2_corrupt_heal(
+        self, old_rel_path: str, old_msrc: str, variants: List[str]
+    ) -> bool:
+        """判定存量直显图是否为旧版 V2 解密截断/损坏产物，需要重解自愈。"""
+        if self.key is None or not variants or self._image_file_rank(old_rel_path) != 0:
+            return False
+        matched_src = ""
+        if old_msrc:
+            for p in variants:
+                if os.path.basename(p) == old_msrc:
+                    matched_src = p
+                    break
+        if not matched_src:
+            matched_src = variants[0]
+        expected = media_mod.inspect_v2_expected_image(matched_src, self.key)
+        if expected is None:
+            return False
+        src_ext, expected_size = expected
+        if src_ext not in ("jpg", "png", "gif", "webp"):
+            return False
+        abs_old = os.path.join(self.out_dir, old_rel_path)
+        old_size = _safe_file_size(abs_old)
+        if old_size != expected_size or not media_mod.has_valid_image_structure(abs_old):
+            return True
+        return False
+
     def _media_ref_key(self, rel_path: str) -> Tuple:
         """物理文件身份归一化键：常规文件用 (dev, ino) 兼容 APFS 大小写与等价路径，否则回退 normpath。"""
         if rel_path and "\x00" not in rel_path and not os.path.isabs(rel_path):
@@ -801,6 +827,10 @@ class Builder:
                                     if rel_p != old_mpath or not old_mpath:
                                         changed = True
                                         changes.append((old_mpath, rel_p))
+                                elif img_rank == 3:
+                                    if old_mpath:
+                                        changed = True
+                                        changes.append((old_mpath, ""))
                                 elif old_mpath:
                                     it["media_path"] = old_mpath
                                     if old_msrc:
@@ -810,37 +840,9 @@ class Builder:
                                 if old_msrc:
                                     it["media_src"] = old_msrc
                                 if cands:
-                                    best_tier = media_mod._image_variant_tier(cands[0])
-                                    if old_msrc:
-                                        old_tier: Optional[int] = media_mod._image_variant_tier(old_msrc)
-                                    else:
-                                        base_stem = os.path.splitext(os.path.basename(old_mpath))[0].lower()
-                                        if base_stem.endswith("_t"):
-                                            old_tier = 2
-                                        elif base_stem.endswith("_h"):
-                                            old_tier = 0
-                                        else:
-                                            old_tier = None
-                                    if old_tier is not None:
-                                        if best_tier < old_tier:
-                                            better = [p for p in cands if media_mod._image_variant_tier(p) < old_tier]
-                                            rel_p, src_name = self._save_image_from_variants(
-                                                better, stem_fn, allow_degraded=False
-                                            )
-                                            if rel_p:
-                                                it["media_path"] = rel_p
-                                                it["media_src"] = src_name
-                                                self.stats["media_ok"] += 1
-                                                changed = True
-                                                changes.append((old_mpath, rel_p))
-                                    elif best_tier in (0, 1):
-                                        better = [p for p in cands if media_mod._image_variant_tier(p) in (0, 1)]
-                                        try:
-                                            old_size = os.path.getsize(os.path.join(self.out_dir, old_mpath))
-                                        except OSError:
-                                            old_size = 0
+                                    if self._needs_v2_corrupt_heal(old_mpath, old_msrc, cands):
                                         rel_p, src_name = self._save_image_from_variants(
-                                            better, stem_fn, allow_degraded=False, min_bytes=old_size
+                                            cands, stem_fn, allow_degraded=False,
                                         )
                                         if rel_p:
                                             it["media_path"] = rel_p
@@ -848,6 +850,45 @@ class Builder:
                                             self.stats["media_ok"] += 1
                                             changed = True
                                             changes.append((old_mpath, rel_p))
+                                    else:
+                                        best_tier = media_mod._image_variant_tier(cands[0])
+                                        if old_msrc:
+                                            old_tier: Optional[int] = media_mod._image_variant_tier(old_msrc)
+                                        else:
+                                            base_stem = os.path.splitext(os.path.basename(old_mpath))[0].lower()
+                                            if base_stem.endswith("_t"):
+                                                old_tier = 2
+                                            elif base_stem.endswith("_h"):
+                                                old_tier = 0
+                                            else:
+                                                old_tier = None
+                                        if old_tier is not None:
+                                            if best_tier < old_tier:
+                                                better = [p for p in cands if media_mod._image_variant_tier(p) < old_tier]
+                                                rel_p, src_name = self._save_image_from_variants(
+                                                    better, stem_fn, allow_degraded=False
+                                                )
+                                                if rel_p:
+                                                    it["media_path"] = rel_p
+                                                    it["media_src"] = src_name
+                                                    self.stats["media_ok"] += 1
+                                                    changed = True
+                                                    changes.append((old_mpath, rel_p))
+                                        elif best_tier in (0, 1):
+                                            better = [p for p in cands if media_mod._image_variant_tier(p) in (0, 1)]
+                                            try:
+                                                old_size = os.path.getsize(os.path.join(self.out_dir, old_mpath))
+                                            except OSError:
+                                                old_size = 0
+                                            rel_p, src_name = self._save_image_from_variants(
+                                                better, stem_fn, allow_degraded=False, min_bytes=old_size
+                                            )
+                                            if rel_p:
+                                                it["media_path"] = rel_p
+                                                it["media_src"] = src_name
+                                                self.stats["media_ok"] += 1
+                                                changed = True
+                                                changes.append((old_mpath, rel_p))
                     elif kind == "video":
                         if is_heal and self._is_healthy_media_file(old_mpath):
                             it["media_path"] = old_mpath
@@ -1168,7 +1209,13 @@ class Builder:
                                         if variants:
                                             best_tier = media_mod._image_variant_tier(variants[0])
                                             old_msrc = existing_media.get(uid, ("", 0, ""))[0]
-                                            if old_msrc:
+                                            if self._needs_v2_corrupt_heal(old_media_path, old_msrc, variants):
+                                                new_mpath, new_msrc = self._save_image(
+                                                    uid, talker, ts, packed or b"", info["md5"],
+                                                    info.get("hdmd5", ""), variants=variants,
+                                                    allow_degraded=False,
+                                                )
+                                            elif old_msrc:
                                                 old_tier = media_mod._image_variant_tier(old_msrc)
                                                 if best_tier < old_tier:
                                                     better = [
@@ -1202,6 +1249,15 @@ class Builder:
                                         existing_media[uid] = (new_msrc, new_size, "ok")
                                         existing[uid] = (msg_rowid, old_kind, old_text, old_tname, new_mpath, old_extra)
                                         _update_media_refs(old_media_path, new_mpath, old_key=old_media_key)
+                                    elif img_rank == 3 and old_media_path:
+                                        self.cur.execute(
+                                            "update messages set media_path='', media_kind='image' where uid=?",
+                                            (uid,),
+                                        )
+                                        self._record_media_status(uid, info, None, "")
+                                        existing_media[uid] = ("", 0, "missing")
+                                        existing[uid] = (msg_rowid, old_kind, old_text, old_tname, "", old_extra)
+                                        _update_media_refs(old_media_path, "", old_key=old_media_key)
                                 elif info["kind"] in ("video", "file") and not old_media_path:
                                     media_path, media_src = None, ""
                                     if info["kind"] == "video":

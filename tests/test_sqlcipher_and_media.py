@@ -1152,10 +1152,10 @@ class MediaTest(unittest.TestCase):
                 # save_image 退化保存 .wxgf
                 mkey = media.MediaKey(aes=b"0123456789abcdef", xor=0x11, code=17, wxid="wxid_test")
                 aes_pt = wxgf_payload.ljust(16, b"\x00")
-                ct = AES.new(mkey.aes, AES.MODE_ECB).encrypt(aes_pt)
+                ct = AES.new(mkey.aes, AES.MODE_ECB).encrypt(aes_pt + b"\x10" * 16)
                 v2_src = os.path.join(d, "src.dat")
                 with open(v2_src, "wb") as f:
-                    f.write(media.V2_SIG + struct.pack("<II", 16, 0) + b"\x01" + ct + b"\x00" * 16)
+                    f.write(media.V2_SIG + struct.pack("<II", 16, 0) + b"\x01" + ct)
                 out_dir = os.path.join(d, "out")
                 with mock.patch("wxarchive.media.subprocess.run", side_effect=fake_timeout):
                     saved = media.save_image(v2_src, out_dir, mkey, name="fallback")
@@ -1197,14 +1197,13 @@ class MediaTest(unittest.TestCase):
                 f.write(b"x")
             acc = Account(root=acc_root, container=d, wxid="wxid_webp_9999", kvcomm_files=[kv_file])
             expected_key = media._derive(code, media.clean_wxid(acc.wxid))
-            aes_part = AES.new(expected_key.aes, AES.MODE_ECB).encrypt(webp_plain[:16])
+            aes_part = AES.new(expected_key.aes, AES.MODE_ECB).encrypt(webp_plain[:16] + b"\x10" * 16)
             xor_part = bytes(b ^ expected_key.xor for b in webp_plain[16:])
             v2_bytes = (
                 media.V2_SIG
                 + struct.pack("<II", 16, len(xor_part))
                 + b"\x01"
                 + aes_part
-                + b"\x00" * 16
                 + xor_part
             )
             img_dir = os.path.join(acc.attach_dir, "t1", "2026-01", "Img")
@@ -1695,6 +1694,172 @@ class MediaTest(unittest.TestCase):
             got_src2, got_thumb2 = media.find_video(acc, ["clip.mp4"], ts, index=idx)
             self.assertEqual(got_src2, cur_mp4)
             self.assertEqual(got_thumb2, cur_thumb)
+
+    @staticmethod
+    def _encode_v2_dat(plain: bytes, key: media.MediaKey) -> bytes:
+        """按个人微信 4.x 真实 V2 三段式（AES-128-ECB + PKCS#7 + raw_mid + XOR）编码 .dat。"""
+        if len(plain) <= 1024:
+            aes_size = len(plain)
+            raw_mid = b""
+            xor_plain = b""
+        else:
+            aes_size = 1024
+            rest = plain[1024:]
+            max_xor = 1024 * 1024
+            if len(rest) <= max_xor:
+                raw_mid = b""
+                xor_plain = rest
+            else:
+                raw_mid = rest[:-max_xor]
+                xor_plain = rest[-max_xor:]
+        pad_len = 16 - (aes_size % 16)
+        aes_ct = AES.new(key.aes, AES.MODE_ECB).encrypt(plain[:aes_size] + bytes([pad_len]) * pad_len)
+        xor_table = bytes(i ^ (key.xor & 0xFF) for i in range(256))
+        xor_ct = xor_plain.translate(xor_table)
+        return (
+            media.V2_SIG
+            + struct.pack("<II", aes_size, len(xor_ct))
+            + b"\x01"
+            + aes_ct
+            + raw_mid
+            + xor_ct
+        )
+
+    def test_v2_three_segment_roundtrip_all_sizes_and_pkcs7_validation(self):
+        mkey = media._derive(2181400483, "wxid_v2_roundtrip")
+        wrong_key = media._derive(2181400483, "wxid_wrong_account")
+
+        # 构造覆盖 <1KB(非16倍数)、1KB~1MB(无中间明文段)、>1MB(含非空中间明文段) 的 PNG/JPEG/WebP 样本
+        def _make_png(body_len: int) -> bytes:
+            return b"\x89PNG\r\n\x1a\n" + (b"PNGDATA!" * ((body_len // 8) + 1))[:body_len] + b"\x00\x00\x00\x00IEND\xae\x42\x60\x82"
+
+        def _make_jpg(body_len: int) -> bytes:
+            return b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01" + (b"JPGDATA!" * ((body_len // 8) + 1))[:body_len] + b"\xff\xd9"
+
+        def _make_webp(body_len: int) -> bytes:
+            payload = (b"WEBPDATA" * ((body_len // 8) + 1))[:body_len]
+            riff_len = 4 + len(payload)
+            return b"RIFF" + struct.pack("<I", riff_len) + b"WEBP" + payload
+
+        cases = [
+            ("tiny_png_15b", "png", b"\x89PNG\r\n\x1a\n1234567"),  # < 16B，非 16 倍数，验证 _test_key 兼容
+            ("small_png", "png", _make_png(301)),                 # < 1KB，非 16 倍数，xor_size = 0
+            ("small_jpg", "jpg", _make_jpg(517)),                 # < 1KB，非 16 倍数，xor_size = 0
+            ("small_webp", "webp", _make_webp(251)),              # < 1KB，非 16 倍数，xor_size = 0
+            ("mid_png", "png", _make_png(4096)),                  # 1KB ~ 1MB，aes_size=1024，raw_mid=0
+            ("mid_jpg", "jpg", _make_jpg(8192)),                  # 1KB ~ 1MB，aes_size=1024，raw_mid=0
+            ("mid_webp", "webp", _make_webp(2048)),               # 1KB ~ 1MB，aes_size=1024，raw_mid=0
+            ("hd_png", "png", _make_png(1024 * 1024 + 65536)),    # > 1MB + 1KB，含非空 raw_mid
+            ("hd_jpg", "jpg", _make_jpg(1024 * 1024 + 131072)),   # > 1MB + 1KB，含非空 raw_mid
+            ("hd_webp", "webp", _make_webp(1024 * 1024 + 32768)), # > 1MB + 1KB，含非空 raw_mid
+        ]
+
+        with tempfile.TemporaryDirectory() as d:
+            out_dir = os.path.join(d, "out")
+            for label, exp_ext, plain in cases:
+                with self.subTest(case=label):
+                    dat_bytes = self._encode_v2_dat(plain, mkey)
+                    src = os.path.join(d, f"{label}.dat")
+                    with open(src, "wb") as f:
+                        f.write(dat_bytes)
+
+                    self.assertTrue(media._test_key(src, mkey))
+                    self.assertEqual(
+                        media.inspect_v2_expected_image(src, mkey),
+                        (exp_ext, len(plain)),
+                    )
+                    pt, ext = media.decrypt_dat(src, mkey)
+                    self.assertEqual(ext, exp_ext)
+                    self.assertEqual(pt, plain)
+
+                    saved = media.save_image(src, out_dir, mkey, name=label)
+                    self.assertIsNotNone(saved)
+                    self.assertTrue(saved.endswith("." + exp_ext))
+                    with open(saved, "rb") as f:
+                        self.assertEqual(f.read(), plain)
+                    if label != "tiny_png_15b":
+                        self.assertTrue(media.has_valid_image_structure(saved))
+
+            # 负向校验：PKCS#7 填充损坏、错 key、aes_size == 0、xor_size == 0 带未声明尾字节、长度越界
+            good_small = self._encode_v2_dat(_make_png(100), mkey)
+            # 1) 篡改最后一个 AES 密文块导致 PKCS#7 校验失败
+            bad_pad = bytearray(good_small)
+            bad_pad[-1] ^= 0x01
+            p_bad_pad = os.path.join(d, "bad_pad.dat")
+            with open(p_bad_pad, "wb") as f:
+                f.write(bad_pad)
+            with self.assertRaises(ValueError):
+                media.decrypt_dat(p_bad_pad, mkey)
+            self.assertIsNone(media.save_image(p_bad_pad, out_dir, mkey))
+
+            # 2) 错误 AES 密钥
+            p_good_small = os.path.join(d, "good_small.dat")
+            with open(p_good_small, "wb") as f:
+                f.write(good_small)
+            with self.assertRaises(ValueError):
+                media.decrypt_dat(p_good_small, wrong_key)
+            self.assertIsNone(media.inspect_v2_expected_image(p_good_small, wrong_key))
+
+            # 3) aes_size == 0
+            p_zero_aes = os.path.join(d, "zero_aes.dat")
+            with open(p_zero_aes, "wb") as f:
+                f.write(media.V2_SIG + struct.pack("<II", 0, 0) + b"\x01" + b"\x00" * 16)
+            with self.assertRaises(ValueError):
+                media.decrypt_dat(p_zero_aes, mkey)
+            self.assertIsNone(media.inspect_v2_expected_image(p_zero_aes, mkey))
+
+            # 4) xor_size == 0 但带未声明尾字节
+            p_extra_tail = os.path.join(d, "extra_tail.dat")
+            with open(p_extra_tail, "wb") as f:
+                f.write(good_small + b"\xde\xad")
+            with self.assertRaises(ValueError):
+                media.decrypt_dat(p_extra_tail, mkey)
+            self.assertIsNone(media.inspect_v2_expected_image(p_extra_tail, mkey))
+
+            # 5) has_valid_image_structure 边界验证（含 JPEG 末尾 \x00 填充、GIF 及截断坏图）
+            jpg_pad0 = os.path.join(d, "pad0.jpg")
+            with open(jpg_pad0, "wb") as f:
+                f.write(_make_jpg(64) + b"\x00\x00\x00")
+            self.assertTrue(media.has_valid_image_structure(jpg_pad0))
+
+            jpg_trunc = os.path.join(d, "trunc.jpg")
+            with open(jpg_trunc, "wb") as f:
+                f.write(_make_jpg(64)[:-2])
+            self.assertFalse(media.has_valid_image_structure(jpg_trunc))
+
+            png_trunc = os.path.join(d, "trunc.png")
+            with open(png_trunc, "wb") as f:
+                f.write(_make_png(64)[:-4])
+            self.assertFalse(media.has_valid_image_structure(png_trunc))
+
+            gif_ok = os.path.join(d, "ok.gif")
+            with open(gif_ok, "wb") as f:
+                f.write(b"GIF89a\x01\x00\x01\x00\x3b")
+            self.assertTrue(media.has_valid_image_structure(gif_ok))
+
+            gif_bad = os.path.join(d, "bad.gif")
+            with open(gif_bad, "wb") as f:
+                f.write(b"GIF89a\x01\x00\x01\x00\x00")
+            self.assertFalse(media.has_valid_image_structure(gif_bad))
+
+            webp_trunc = os.path.join(d, "trunc.webp")
+            with open(webp_trunc, "wb") as f:
+                f.write(_make_webp(64)[:-1])
+            self.assertFalse(media.has_valid_image_structure(webp_trunc))
+
+    def test_derive_xor_handles_zero_low_byte_uin(self):
+        # 常规非零低字节保持 100% 一致
+        k_normal = media._derive(2181400483, "wxid_demo")
+        self.assertEqual(k_normal.xor, 0xA3)
+        # 末字节为 0x00：0x12345600 右移 shift=2 命中 0x80
+        k_zero_low = media._derive(0x12345600, "wxid_demo")
+        self.assertEqual(k_zero_low.xor, 0x80)
+        # shift=1 命中非零：0x12345500 -> (>> 1) & 0xFF == 0x80
+        k_shift1 = media._derive(0x12345500, "wxid_demo")
+        self.assertEqual(k_shift1.xor, 0x80)
+        # 全零时为 0
+        k_zero = media._derive(0, "wxid_demo")
+        self.assertEqual(k_zero.xor, 0)
 
 
 if __name__ == "__main__":
