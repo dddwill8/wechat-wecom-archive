@@ -66,6 +66,7 @@ wecom_data/
     ├── archive.db    # 与个人微信 100% 同构的归一化 SQLite 库
     ├── export.jsonl  # 全量消息 JSONL
     ├── chats.md      # 按会话汇总的全量 Markdown
+    ├── md_exports/   # 执行 `md` 子命令时的默认定向切片导出目录（按需生成）
     ├── media/        # 精准匹配并修正真实扩展名后的高清图片、视频、文件
     └── decrypted/    # 解密并完成 WAL 离线合并的 data/、profile/ 与 cache_mapping/ 数据库
 ```
@@ -175,12 +176,12 @@ python3 -m wxarchive md --talker "文件传输助手" --no-copy-media -o ~/Deskt
 | 子命令 | 主要可选参数 | 功能说明 |
 |---|---|---|
 | `doctor` | — | 检查客户端、SIP、工具链、Python 依赖、FTS5、账号目录、密钥有效性与归档统计 |
-| `key` | `[--seconds 45] [--no-restart] [--max-dump-mb 1536]` | 提取并缓存数据库密钥到 `keys.json`（`--seconds` / `--no-restart` 仅个人微信断点模式使用；`--max-dump-mb` 仅企业微信内存导出使用，`0` 表示不限） |
+| `key` | `[--seconds 45] [--no-restart] [--max-dump-mb 1536]` | 提取并缓存数据库密钥到 `keys.json`（`--seconds` ≥ 1 与 `--no-restart` 仅个人微信断点模式使用；`--max-dump-mb` ≥ 0 仅企业微信内存导出使用，`0` 表示不限） |
 | `decrypt` | `[--all]` | 解密原始数据库到 `decrypted/`（个人微信与企业微信均自动执行 `*-wal` 已提交帧离线合并与校验回退，`--all` 批量解密全部已解锁企业） |
-| `export` | `[--all] [--max-media-mb 50] [--viewer-limit 0]` | 基于已解密的库执行媒体解码/匹配、归一化入库，并生成 `index.html` / `export.jsonl` / `chats.md`（`--viewer-limit` 限制离线 HTML 嵌入消息条数，`0` 表示全部） |
-| `run` | `[--no-capture] [--all] [--max-media-mb 50] [--viewer-limit 0] [--seconds 45] [--no-restart] [--max-dump-mb 1536]` | 一键跑通全流程：密钥检查/提取 → 解密 → 媒体处理 → 增量入库 → 导出全部产物 |
+| `export` | `[--all] [--max-media-mb 50] [--viewer-limit 0]` | 基于已解密的库执行媒体解码/匹配、归一化入库，并生成 `index.html` / `export.jsonl` / `chats.md`（`--max-media-mb` ≥ 0 默认 50，`0` 表示不限体积；`--viewer-limit` ≥ 0 限制离线 HTML 嵌入消息条数，`0` 表示全部） |
+| `run` | `[--no-capture] [--all] [--max-media-mb 50] [--viewer-limit 0] [--seconds 45] [--no-restart] [--max-dump-mb 1536]` | 一键跑通全流程：密钥检查/提取 → 解密 → 媒体处理 → 增量入库 → 导出全部产物（各数值参数边界同上：`--seconds` ≥ 1、`--max-dump-mb` ≥ 0、`--max-media-mb` ≥ 0 且 `0` 不限、`--viewer-limit` ≥ 0 且 `0` 导出全部） |
 | `list` | — | 按最近活跃时间倒序列出已归档的所有会话 ID、会话名、消息数与起止日期 |
-| `search <关键词>` | `[--limit 30]` | 基于 SQLite FTS5 `trigram` 进行极速中文子串全文检索 |
+| `search <关键词>` | `[--limit 30]` | 基于 SQLite FTS5 `trigram` 进行极速中文子串全文检索（`--limit` ≥ 1，默认 30） |
 | `md` | `[-t/--talker 会话] [--from 起始] [--to 结束] [-k/--keyword 词] [-o/--out 路径] [--no-copy-media]` | 按会话（支持模糊匹配）、时间范围（`YYYY-MM-DD` 或 `YYYY-MM-DD HH:MM`）、关键词切片导出带图 Markdown |
 
 ---
@@ -224,18 +225,19 @@ wxarchive/
 ├── cli.py          # 统一 CLI 路由分发（-p wechat / -p wecom）与通用查询/切片导出命令
 ├── paths.py        # 个人微信 4.x 容器、多账号与 kvcomm UIN 发现
 ├── keycap.py       # 个人微信 lldb CCKeyDerivationPBKDF 断点密钥捕获
-├── sqlcipher.py    # 个人微信 SQLCipher 4 按页解密、页级 HMAC-SHA512 校验、WAL 离线帧合并与 KDF 轮数探测
+├── sqlcipher.py    # 个人微信 SQLCipher 4 按页解密、HMAC-SHA512 校验、两遍流式 WAL 离线合并、quick_check 回退与原子 0600 落盘
 ├── media.py        # 个人微信离线媒体密钥派生、.dat V2/V0 解密、wxgf 转码与 RecIndex 合并转发媒体索引
 ├── parser.py       # 个人微信消息 XML / 引用 / 嵌套合并转发 / 语音转文字解析
-├── archive.py      # 统一 SQLite Schema、个人微信入库构建器与通用定向 Markdown 切片导出器
-├── viewer.py       # 双端自适应的单页离线交互式 HTML 浏览与导出界面生成器
+├── markdown.py     # 双端共享的安全文件名/终端文本净化、时间格式化、合并转发与全量/定向 Markdown 渲染导出工具
+├── archive.py      # 统一 SQLite Schema、原子 0600 写盘与个人微信增量入库/定向切片导出构建器
+├── viewer.py       # 双端自适应的单文件离线交互式 HTML 浏览与导出界面生成器（原子 0600 落盘，支持 --viewer-limit）
 └── wecom/          # 企业微信 5.x 专有引擎子包
     ├── paths.py    # 企业微信多账号发现、<vid> 与 <Profile Hash> 自动绑定、conv_snapshot 解析
     ├── keycap.py   # 在线可写内存段导出 + CommonCrypto/pthread 多线程 C 密钥扫描器
-    ├── crypto.py   # wxSQLite3 AES-128-CBC 按页解密、LCG IV 派生、WAL 提交帧离线合并与完整性校验
+    ├── crypto.py   # wxSQLite3 AES-128-CBC 按页解密、LCG IV 派生、两遍流式 WAL 离线合并、quick_check 回退与原子 0600 落盘
     ├── pb.py       # 零外部依赖的轻量 Protobuf Wire-Format 解码工具
     ├── parser.py   # 企业微信混合编码消息、多层合并转发树、图文混排与内嵌 JSON 卡片解析
-    ├── media.py    # 企业微信多维明文附件索引、CacheMapping 解析与文件头魔数后缀修正
+    ├── media.py    # 企业微信四级明文附件索引、共享 Downloads 隔离、CacheMapping 解析与文件头魔数后缀修正
     └── builder.py  # 企业微信双套库互补融合、跨库指纹去重与归一化入库构建器
 ```
 

@@ -100,16 +100,15 @@ class KeycapSecurityTest(unittest.TestCase):
                 )
 
             buf = io.StringIO()
-            with (
-                mock.patch("wxarchive.keycap.platform.machine", return_value="arm64"),
-                mock.patch("wxarchive.keycap.shutil.which", return_value="/usr/bin/lldb"),
-                mock.patch("wxarchive.keycap.sip_disabled", return_value=True),
-                mock.patch("wxarchive.keycap.wechat_pid", return_value=12345),
-                mock.patch("wxarchive.keycap.tempfile.mkdtemp", side_effect=fake_mkdtemp),
-                mock.patch("wxarchive.keycap.subprocess.run", side_effect=fake_run),
-                mock.patch("wxarchive.keycap.sqlcipher.best_rounds", return_value=256000),
-                contextlib.redirect_stdout(buf),
-            ):
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch("wxarchive.keycap.platform.machine", return_value="arm64"))
+                stack.enter_context(mock.patch("wxarchive.keycap.shutil.which", return_value="/usr/bin/lldb"))
+                stack.enter_context(mock.patch("wxarchive.keycap.sip_disabled", return_value=True))
+                stack.enter_context(mock.patch("wxarchive.keycap.wechat_pid", return_value=12345))
+                stack.enter_context(mock.patch("wxarchive.keycap.tempfile.mkdtemp", side_effect=fake_mkdtemp))
+                stack.enter_context(mock.patch("wxarchive.keycap.subprocess.run", side_effect=fake_run))
+                stack.enter_context(mock.patch("wxarchive.keycap.sqlcipher.best_rounds", return_value=256000))
+                stack.enter_context(contextlib.redirect_stdout(buf))
                 got = keycap.capture(acc, seconds=5, restart=False)
 
             self.assertEqual(got, raw_key)
@@ -132,16 +131,17 @@ class KeycapSecurityTest(unittest.TestCase):
                 return d
 
             buf = io.StringIO()
-            with (
-                mock.patch("wxarchive.keycap.platform.machine", return_value="arm64"),
-                mock.patch("wxarchive.keycap.shutil.which", return_value="/usr/bin/lldb"),
-                mock.patch("wxarchive.keycap.sip_disabled", return_value=True),
-                mock.patch("wxarchive.keycap.wechat_pid", return_value=12345),
-                mock.patch("wxarchive.keycap.tempfile.mkdtemp", side_effect=fake_mkdtemp),
-                mock.patch("wxarchive.keycap.subprocess.run",
-                           side_effect=subprocess.TimeoutExpired(cmd="lldb", timeout=10)),
-                contextlib.redirect_stdout(buf),
-            ):
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch("wxarchive.keycap.platform.machine", return_value="arm64"))
+                stack.enter_context(mock.patch("wxarchive.keycap.shutil.which", return_value="/usr/bin/lldb"))
+                stack.enter_context(mock.patch("wxarchive.keycap.sip_disabled", return_value=True))
+                stack.enter_context(mock.patch("wxarchive.keycap.wechat_pid", return_value=12345))
+                stack.enter_context(mock.patch("wxarchive.keycap.tempfile.mkdtemp", side_effect=fake_mkdtemp))
+                stack.enter_context(mock.patch(
+                    "wxarchive.keycap.subprocess.run",
+                    side_effect=subprocess.TimeoutExpired(cmd="lldb", timeout=10),
+                ))
+                stack.enter_context(contextlib.redirect_stdout(buf))
                 got = keycap.capture(acc, seconds=5, restart=False)
 
             self.assertIsNone(got)
@@ -167,16 +167,15 @@ class KeycapSecurityTest(unittest.TestCase):
                 )
                 raise subprocess.TimeoutExpired(cmd=cmd, timeout=timeout or 10)
 
-            with (
-                mock.patch("wxarchive.keycap.platform.machine", return_value="arm64"),
-                mock.patch("wxarchive.keycap.shutil.which", return_value="/usr/bin/lldb"),
-                mock.patch("wxarchive.keycap.sip_disabled", return_value=True),
-                mock.patch("wxarchive.keycap.wechat_pid", return_value=12345),
-                mock.patch("wxarchive.keycap.tempfile.mkdtemp", side_effect=fake_mkdtemp),
-                mock.patch("wxarchive.keycap.subprocess.run", side_effect=fake_run_timeout),
-                mock.patch("wxarchive.keycap.sqlcipher.best_rounds", return_value=256000),
-                contextlib.redirect_stdout(io.StringIO()),
-            ):
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch("wxarchive.keycap.platform.machine", return_value="arm64"))
+                stack.enter_context(mock.patch("wxarchive.keycap.shutil.which", return_value="/usr/bin/lldb"))
+                stack.enter_context(mock.patch("wxarchive.keycap.sip_disabled", return_value=True))
+                stack.enter_context(mock.patch("wxarchive.keycap.wechat_pid", return_value=12345))
+                stack.enter_context(mock.patch("wxarchive.keycap.tempfile.mkdtemp", side_effect=fake_mkdtemp))
+                stack.enter_context(mock.patch("wxarchive.keycap.subprocess.run", side_effect=fake_run_timeout))
+                stack.enter_context(mock.patch("wxarchive.keycap.sqlcipher.best_rounds", return_value=256000))
+                stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
                 got = keycap.capture(acc, seconds=5, restart=False)
 
             self.assertEqual(got, raw_key)
@@ -209,14 +208,13 @@ class KeycapSecurityTest(unittest.TestCase):
 
     def test_capture_aborts_on_sip_enabled_without_restarting_wechat(self) -> None:
         acc = SimpleNamespace(message_db="/fake/message_0.db")
-        with (
-            mock.patch("wxarchive.keycap.platform.machine", return_value="arm64"),
-            mock.patch("wxarchive.keycap.shutil.which", return_value="/usr/bin/lldb"),
-            mock.patch("wxarchive.keycap.sip_disabled", return_value=False),
-            mock.patch("wxarchive.keycap._quit_wechat") as m_quit,
-            mock.patch("wxarchive.keycap._launch_wechat") as m_launch,
-            contextlib.redirect_stdout(io.StringIO()),
-        ):
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch("wxarchive.keycap.platform.machine", return_value="arm64"))
+            stack.enter_context(mock.patch("wxarchive.keycap.shutil.which", return_value="/usr/bin/lldb"))
+            stack.enter_context(mock.patch("wxarchive.keycap.sip_disabled", return_value=False))
+            m_quit = stack.enter_context(mock.patch("wxarchive.keycap._quit_wechat"))
+            m_launch = stack.enter_context(mock.patch("wxarchive.keycap._launch_wechat"))
+            stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
             got = keycap.capture(acc, seconds=5, restart=True)
         self.assertIsNone(got)
         m_quit.assert_not_called()
@@ -228,15 +226,14 @@ class KeycapSecurityTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 keycap.capture(acc, seconds=bad_sec)
 
-        with (
-            mock.patch("wxarchive.keycap.platform.machine", return_value="arm64"),
-            mock.patch("wxarchive.keycap.shutil.which", return_value="/usr/bin/lldb"),
-            mock.patch("wxarchive.keycap.sip_disabled", return_value=True),
-            mock.patch("wxarchive.keycap.wechat_pid", return_value=12345),
-            mock.patch("wxarchive.keycap.tempfile.mkdtemp", return_value="/tmp/bad\nline"),
-            mock.patch("wxarchive.keycap.os.chmod"),
-            mock.patch("wxarchive.keycap.shutil.rmtree"),
-        ):
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch("wxarchive.keycap.platform.machine", return_value="arm64"))
+            stack.enter_context(mock.patch("wxarchive.keycap.shutil.which", return_value="/usr/bin/lldb"))
+            stack.enter_context(mock.patch("wxarchive.keycap.sip_disabled", return_value=True))
+            stack.enter_context(mock.patch("wxarchive.keycap.wechat_pid", return_value=12345))
+            stack.enter_context(mock.patch("wxarchive.keycap.tempfile.mkdtemp", return_value="/tmp/bad\nline"))
+            stack.enter_context(mock.patch("wxarchive.keycap.os.chmod"))
+            stack.enter_context(mock.patch("wxarchive.keycap.shutil.rmtree"))
             with self.assertRaises(ValueError):
                 keycap.capture(acc, seconds=5, restart=False)
 
@@ -262,12 +259,11 @@ class KeycapSecurityTest(unittest.TestCase):
                 if state["post_term_checks"] >= 2:
                     raise ProcessLookupError
 
-        with (
-            mock.patch("wxarchive.keycap.subprocess.run", side_effect=subprocess.TimeoutExpired("osascript", 30)),
-            mock.patch("wxarchive.keycap.wechat_pid", return_value=99999),
-            mock.patch("wxarchive.keycap.os.kill", side_effect=fake_kill),
-            mock.patch("wxarchive.keycap.time.sleep"),
-        ):
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch("wxarchive.keycap.subprocess.run", side_effect=subprocess.TimeoutExpired("osascript", 30)))
+            stack.enter_context(mock.patch("wxarchive.keycap.wechat_pid", return_value=99999))
+            stack.enter_context(mock.patch("wxarchive.keycap.os.kill", side_effect=fake_kill))
+            stack.enter_context(mock.patch("wxarchive.keycap.time.sleep"))
             keycap._quit_wechat(99999)
 
         self.assertIn((99999, 15), kill_calls)
@@ -310,15 +306,14 @@ class KeycapSecurityTest(unittest.TestCase):
             wecom_keycap.capture_all(accounts=[], max_mb=-1)
 
         acc = SimpleNamespace(vid="1688850000000099", message_db="/fake/m.db", profile_info_db=None)
-        with (
-            mock.patch("wxarchive.wecom.keycap.shutil.which", return_value="/usr/bin/lldb"),
-            mock.patch("wxarchive.wecom.keycap.wx_keycap.sip_disabled", return_value=True),
-            mock.patch("wxarchive.wecom.keycap.wecom_pid", return_value=23456),
-            mock.patch("wxarchive.wecom.keycap.tempfile.mkdtemp", return_value="/tmp/wecom\ninject"),
-            mock.patch("wxarchive.wecom.keycap.os.chmod"),
-            mock.patch("wxarchive.wecom.keycap.os.makedirs"),
-            mock.patch("wxarchive.wecom.keycap.shutil.rmtree"),
-        ):
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch("wxarchive.wecom.keycap.shutil.which", return_value="/usr/bin/lldb"))
+            stack.enter_context(mock.patch("wxarchive.wecom.keycap.wx_keycap.sip_disabled", return_value=True))
+            stack.enter_context(mock.patch("wxarchive.wecom.keycap.wecom_pid", return_value=23456))
+            stack.enter_context(mock.patch("wxarchive.wecom.keycap.tempfile.mkdtemp", return_value="/tmp/wecom\ninject"))
+            stack.enter_context(mock.patch("wxarchive.wecom.keycap.os.chmod"))
+            stack.enter_context(mock.patch("wxarchive.wecom.keycap.os.makedirs"))
+            stack.enter_context(mock.patch("wxarchive.wecom.keycap.shutil.rmtree"))
             with self.assertRaises(ValueError):
                 wecom_keycap.capture_all(accounts=[acc], max_mb=16)
 
@@ -332,16 +327,17 @@ class KeycapSecurityTest(unittest.TestCase):
                 return d
 
             buf = io.StringIO()
-            with (
-                mock.patch("wxarchive.wecom.keycap.shutil.which", return_value="/usr/bin/lldb"),
-                mock.patch("wxarchive.wecom.keycap.wx_keycap.sip_disabled", return_value=True),
-                mock.patch("wxarchive.wecom.keycap.wecom_pid", return_value=23456),
-                mock.patch("wxarchive.wecom.keycap.tempfile.mkdtemp", side_effect=fake_mkdtemp),
-                mock.patch("wxarchive.wecom.keycap.subprocess.run",
-                           side_effect=subprocess.TimeoutExpired(cmd="lldb", timeout=300, stderr="lldb timed out")),
-                mock.patch("wxarchive.wecom.keycap.shutil.rmtree", side_effect=PermissionError("busy")),
-                contextlib.redirect_stdout(buf),
-            ):
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch("wxarchive.wecom.keycap.shutil.which", return_value="/usr/bin/lldb"))
+                stack.enter_context(mock.patch("wxarchive.wecom.keycap.wx_keycap.sip_disabled", return_value=True))
+                stack.enter_context(mock.patch("wxarchive.wecom.keycap.wecom_pid", return_value=23456))
+                stack.enter_context(mock.patch("wxarchive.wecom.keycap.tempfile.mkdtemp", side_effect=fake_mkdtemp))
+                stack.enter_context(mock.patch(
+                    "wxarchive.wecom.keycap.subprocess.run",
+                    side_effect=subprocess.TimeoutExpired(cmd="lldb", timeout=300, stderr="lldb timed out"),
+                ))
+                stack.enter_context(mock.patch("wxarchive.wecom.keycap.shutil.rmtree", side_effect=PermissionError("busy")))
+                stack.enter_context(contextlib.redirect_stdout(buf))
                 got = wecom_keycap.capture_all(accounts=[acc], max_mb=16)
 
             self.assertEqual(got, {})
@@ -391,11 +387,10 @@ class KeycapSecurityTest(unittest.TestCase):
                 stderr="scan: partial read error\n",
             )
             buf = io.StringIO()
-            with (
-                mock.patch("wxarchive.wecom.keycap.compile_scanner", return_value="/fake/wecom_scan"),
-                mock.patch("wxarchive.wecom.keycap.subprocess.run", return_value=fake_proc) as m_run,
-                contextlib.redirect_stdout(buf),
-            ):
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch("wxarchive.wecom.keycap.compile_scanner", return_value="/fake/wecom_scan"))
+                m_run = stack.enter_context(mock.patch("wxarchive.wecom.keycap.subprocess.run", return_value=fake_proc))
+                stack.enter_context(contextlib.redirect_stdout(buf))
                 found = wecom_keycap.scan_blobs_for_keys([acc], [blob], tmp)
 
             self.assertEqual(found, {acc.vid: {"db_key": key.hex()}})
@@ -723,17 +718,16 @@ class CliRoutingAndArgsTest(unittest.TestCase):
             mock_builder.export_jsonl.return_value = 1
             mock_builder.export_markdown.return_value = 1
 
-            with (
-                mock.patch("wxarchive.cli.paths.pick_account", return_value=acc),
-                mock.patch("wxarchive.cli.sqlcipher.test_key", return_value=False),
-                mock.patch("wxarchive.cli.keycap.capture", return_value=b"\x01" * 32) as m_cap,
-                mock.patch("wxarchive.cli.sqlcipher.best_rounds", return_value=256000),
-                mock.patch("wxarchive.cli.sqlcipher.decrypt_storage", return_value=(1, [])),
-                mock.patch("wxarchive.cli.media_mod.derive_media_key", return_value=None),
-                mock.patch("wxarchive.cli.archive_mod.Builder", return_value=mock_builder),
-                mock.patch("wxarchive.cli.viewer.build", return_value=os.path.join(tmpdir, "index.html")) as m_view,
-                contextlib.redirect_stdout(io.StringIO()),
-            ):
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch("wxarchive.cli.paths.pick_account", return_value=acc))
+                stack.enter_context(mock.patch("wxarchive.cli.sqlcipher.test_key", return_value=False))
+                m_cap = stack.enter_context(mock.patch("wxarchive.cli.keycap.capture", return_value=b"\x01" * 32))
+                stack.enter_context(mock.patch("wxarchive.cli.sqlcipher.best_rounds", return_value=256000))
+                stack.enter_context(mock.patch("wxarchive.cli.sqlcipher.decrypt_storage", return_value=(1, [])))
+                stack.enter_context(mock.patch("wxarchive.cli.media_mod.derive_media_key", return_value=None))
+                stack.enter_context(mock.patch("wxarchive.cli.archive_mod.Builder", return_value=mock_builder))
+                m_view = stack.enter_context(mock.patch("wxarchive.cli.viewer.build", return_value=os.path.join(tmpdir, "index.html")))
+                stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
                 rc = cli.main(["--workdir", tmpdir, "run", "--no-restart", "--viewer-limit", "42"])
 
             self.assertEqual(rc, 0)
@@ -752,21 +746,19 @@ class CliRoutingAndArgsTest(unittest.TestCase):
             mock_builder.export_jsonl.return_value = 0
             mock_builder.export_markdown.return_value = 0
 
-            with (
-                mock.patch("wxarchive.cli.wecom_paths.find_accounts", return_value=[acc]),
-                mock.patch("wxarchive.cli.wecom_keycap.capture_all", return_value={"v1": {"db_key": "aa" * 16}}) as m_cap,
-                contextlib.redirect_stdout(io.StringIO()),
-            ):
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch("wxarchive.cli.wecom_paths.find_accounts", return_value=[acc]))
+                m_cap = stack.enter_context(mock.patch("wxarchive.cli.wecom_keycap.capture_all", return_value={"v1": {"db_key": "aa" * 16}}))
+                stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
                 rc = cli.main(["-p", "wecom", "--workdir", tmpdir, "key", "--max-dump-mb", "0"])
             self.assertEqual(rc, 0)
             m_cap.assert_called_once_with([acc], max_mb=0)
 
-            with (
-                mock.patch("wxarchive.cli.wecom_paths.pick_account", return_value=acc),
-                mock.patch("wxarchive.cli.wecom_builder.WeComBuilder", return_value=mock_builder),
-                mock.patch("wxarchive.cli.viewer.build", return_value=os.path.join(tmpdir, "v1", "index.html")) as m_view,
-                contextlib.redirect_stdout(io.StringIO()),
-            ):
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch("wxarchive.cli.wecom_paths.pick_account", return_value=acc))
+                stack.enter_context(mock.patch("wxarchive.cli.wecom_builder.WeComBuilder", return_value=mock_builder))
+                m_view = stack.enter_context(mock.patch("wxarchive.cli.viewer.build", return_value=os.path.join(tmpdir, "v1", "index.html")))
+                stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
                 rc2 = cli.main(["-p", "wecom", "--workdir", tmpdir, "export", "--viewer-limit", "77"])
             self.assertEqual(rc2, 0)
             m_view.assert_called_once_with(
@@ -779,15 +771,14 @@ class CliRoutingAndArgsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             buf = io.StringIO()
             args = SimpleNamespace(workdir=tmpdir, wxid=None)
-            with (
-                mock.patch("wxarchive.cli.paths.find_app", return_value=None),
-                mock.patch("wxarchive.cli.platform.machine", return_value="x86_64"),
-                mock.patch("wxarchive.cli.keycap.sip_status", return_value="System Integrity Protection status: enabled."),
-                mock.patch("wxarchive.cli.keycap.sip_disabled", return_value=False),
-                mock.patch("wxarchive.cli.shutil.which", return_value=None),
-                mock.patch("wxarchive.cli.paths.find_accounts", return_value=[]),
-                contextlib.redirect_stdout(buf),
-            ):
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch("wxarchive.cli.paths.find_app", return_value=None))
+                stack.enter_context(mock.patch("wxarchive.cli.platform.machine", return_value="x86_64"))
+                stack.enter_context(mock.patch("wxarchive.cli.keycap.sip_status", return_value="System Integrity Protection status: enabled."))
+                stack.enter_context(mock.patch("wxarchive.cli.keycap.sip_disabled", return_value=False))
+                stack.enter_context(mock.patch("wxarchive.cli.shutil.which", return_value=None))
+                stack.enter_context(mock.patch("wxarchive.cli.paths.find_accounts", return_value=[]))
+                stack.enter_context(contextlib.redirect_stdout(buf))
                 rc = cli._wx_doctor(args)
             self.assertEqual(rc, 1)
             out = buf.getvalue()
@@ -810,10 +801,9 @@ class CliRoutingAndArgsTest(unittest.TestCase):
             # 1) decrypted/message 为空目录时，_wx_export 仍拦截返回 1
             args_exp = SimpleNamespace(workdir=str(work), wxid=None, max_media_mb=50, viewer_limit=0)
             buf_empty = io.StringIO()
-            with (
-                mock.patch("wxarchive.cli.paths.pick_account", return_value=acc),
-                contextlib.redirect_stdout(buf_empty),
-            ):
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch("wxarchive.cli.paths.pick_account", return_value=acc))
+                stack.enter_context(contextlib.redirect_stdout(buf_empty))
                 rc_empty = cli._wx_export(args_exp)
             self.assertEqual(rc_empty, 1)
             self.assertIn("还没有解密后的库", buf_empty.getvalue())
@@ -825,13 +815,12 @@ class CliRoutingAndArgsTest(unittest.TestCase):
             mock_builder.run.return_value = {"new": 2, "dup": 0, "media_ok": 0, "media_miss": 0, "media_skipped": 0}
             mock_builder.export_jsonl.return_value = 2
             mock_builder.export_markdown.return_value = 1
-            with (
-                mock.patch("wxarchive.cli.paths.pick_account", return_value=acc),
-                mock.patch("wxarchive.cli.media_mod.derive_media_key", return_value=None),
-                mock.patch("wxarchive.cli.archive_mod.Builder", return_value=mock_builder),
-                mock.patch("wxarchive.cli.viewer.build", return_value=str(work / "index.html")),
-                contextlib.redirect_stdout(io.StringIO()),
-            ):
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch("wxarchive.cli.paths.pick_account", return_value=acc))
+                stack.enter_context(mock.patch("wxarchive.cli.media_mod.derive_media_key", return_value=None))
+                stack.enter_context(mock.patch("wxarchive.cli.archive_mod.Builder", return_value=mock_builder))
+                stack.enter_context(mock.patch("wxarchive.cli.viewer.build", return_value=str(work / "index.html")))
+                stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
                 rc_ok = cli._wx_export(args_exp)
             self.assertEqual(rc_ok, 0)
             mock_builder.run.assert_called_once()
@@ -842,17 +831,16 @@ class CliRoutingAndArgsTest(unittest.TestCase):
             acc_empty = paths.Account(root=str(acc_empty_root), container=str(base), wxid="wxid_empty")
             buf_doc = io.StringIO()
             args_doc = SimpleNamespace(workdir=str(work), wxid=None)
-            with (
-                mock.patch("wxarchive.cli.paths.find_app", return_value=None),
-                mock.patch("wxarchive.cli.platform.machine", return_value="arm64"),
-                mock.patch("wxarchive.cli.keycap.sip_status", return_value="disabled"),
-                mock.patch("wxarchive.cli.keycap.sip_disabled", return_value=True),
-                mock.patch("wxarchive.cli.shutil.which", return_value="/usr/bin/lldb"),
-                mock.patch("wxarchive.cli.paths.find_accounts", return_value=[acc, acc_empty]),
-                mock.patch("wxarchive.cli.paths.pick_account", return_value=acc),
-                mock.patch("wxarchive.cli.media_mod.derive_media_key", return_value=None),
-                contextlib.redirect_stdout(buf_doc),
-            ):
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch("wxarchive.cli.paths.find_app", return_value=None))
+                stack.enter_context(mock.patch("wxarchive.cli.platform.machine", return_value="arm64"))
+                stack.enter_context(mock.patch("wxarchive.cli.keycap.sip_status", return_value="disabled"))
+                stack.enter_context(mock.patch("wxarchive.cli.keycap.sip_disabled", return_value=True))
+                stack.enter_context(mock.patch("wxarchive.cli.shutil.which", return_value="/usr/bin/lldb"))
+                stack.enter_context(mock.patch("wxarchive.cli.paths.find_accounts", return_value=[acc, acc_empty]))
+                stack.enter_context(mock.patch("wxarchive.cli.paths.pick_account", return_value=acc))
+                stack.enter_context(mock.patch("wxarchive.cli.media_mod.derive_media_key", return_value=None))
+                stack.enter_context(contextlib.redirect_stdout(buf_doc))
                 rc_doc = cli._wx_doctor(args_doc)
             self.assertEqual(rc_doc, 0)
             out_doc = buf_doc.getvalue()
@@ -1001,13 +989,12 @@ class CliHardeningAndAtomicWriteTest(unittest.TestCase):
             cli.save_keys(tmpdir, {"wxid_1": {"db_key": "11" * 32, "kdf_rounds": 256000}})
             acc = SimpleNamespace(wxid="wxid_1", message_db="/fake/msg.db", db_storage="/fake/db")
             buf = io.StringIO()
-            with (
-                mock.patch("wxarchive.cli.paths.pick_account", return_value=acc),
-                mock.patch("wxarchive.cli.sqlcipher.test_key", return_value=True),
-                mock.patch("wxarchive.cli.sqlcipher.decrypt_storage", return_value=(0, [("msg.db", "bad")])),
-                mock.patch("wxarchive.cli.archive_mod.Builder") as m_builder,
-                contextlib.redirect_stdout(buf),
-            ):
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch("wxarchive.cli.paths.pick_account", return_value=acc))
+                stack.enter_context(mock.patch("wxarchive.cli.sqlcipher.test_key", return_value=True))
+                stack.enter_context(mock.patch("wxarchive.cli.sqlcipher.decrypt_storage", return_value=(0, [("msg.db", "bad")])))
+                m_builder = stack.enter_context(mock.patch("wxarchive.cli.archive_mod.Builder"))
+                stack.enter_context(contextlib.redirect_stdout(buf))
                 rc = cli.main(["--workdir", tmpdir, "run", "--no-capture"])
             self.assertEqual(rc, 1)
             m_builder.assert_not_called()
