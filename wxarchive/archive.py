@@ -29,6 +29,37 @@ from .media import normalize_ts
 
 ZSTD = zstandard.ZstdDecompressor()
 MAX_UNZSTD_BYTES = 16 * 1024 * 1024
+DIRECT_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".webp"}
+
+
+def _is_direct_image_path(path: str) -> bool:
+    return bool(path) and os.path.splitext(path)[1].lower() in DIRECT_IMAGE_EXTS
+
+
+def _collect_image_hashes(packed: bytes, xml_md5: str = "", xml_hdmd5: str = "") -> List[str]:
+    out: List[str] = []
+    seen = set()
+    for raw in list(media_mod.hex32_in(packed)) + [xml_hdmd5, xml_md5]:
+        h = (raw or "").strip().lower()
+        if h and h not in seen:
+            seen.add(h)
+            out.append(h)
+    return out
+
+
+def _collect_record_media_paths(rec) -> List[str]:
+    paths: List[str] = []
+    if not isinstance(rec, dict):
+        return paths
+    for it in rec.get("items") or []:
+        if not isinstance(it, dict):
+            continue
+        mp = it.get("media_path")
+        if mp:
+            paths.append(mp)
+        if it.get("kind") == "record" and it.get("record"):
+            paths.extend(_collect_record_media_paths(it["record"]))
+    return paths
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS messages(
@@ -199,6 +230,7 @@ class Builder:
         self.name2id: Dict[int, str] = {}
         self.talker_by_md5: Dict[str, str] = {}
         self.rec_index = media_mod.RecIndex(account, decrypted_dir=decrypted_dir)
+        self._chat_image_index = media_mod.ChatImageIndex()
         self._video_index = media_mod.MediaDirIndex(account.video_dir)
         self._file_index = media_mod.MediaDirIndex(account.file_dir)
         self.max_media_bytes = max_media_mb * 1024 * 1024
@@ -238,17 +270,128 @@ class Builder:
             self.talker_by_md5[self.account.md5(u)] = u
 
     # ---------------------------------------------------------------- 媒体
-    def _save_image(self, uid: str, talker: str, ts: int,
-                    packed: bytes, xml_md5: str) -> Tuple[Optional[str], str]:
-        variants = media_mod.find_image_variants(
-            self.account, talker, ts, media_mod.hex32_in(packed) or ([xml_md5] if xml_md5 else []))
-        for src in variants:
-            out = media_mod.save_image(src, self.media_dir, self.key,
-                                       name="%s_%s" % (_uid_tag(uid),
-                                                       os.path.basename(src).split(".")[0][:12]))
-            if out:
-                return os.path.relpath(out, self.out_dir), os.path.basename(src)
+    def _is_healthy_media_file(self, rel_path: str) -> bool:
+        if not rel_path or "\x00" in rel_path or os.path.isabs(rel_path):
+            return False
+        abs_p = os.path.join(self.out_dir, rel_path)
+        if not media_mod._is_safe_regular_file(abs_p, self.out_dir):
+            return False
+        try:
+            return os.path.getsize(abs_p) > 0
+        except OSError:
+            return False
+
+    def _is_healthy_direct_image(self, rel_path: str) -> bool:
+        return _is_direct_image_path(rel_path) and self._is_healthy_media_file(rel_path)
+
+    def _safe_remove_orphan_media(self, rel_path: str) -> None:
+        if not rel_path or "\x00" in rel_path or os.path.isabs(rel_path):
+            return
+        abs_old = os.path.join(self.out_dir, rel_path)
+        if not media_mod._is_safe_regular_file(abs_old, self.media_dir):
+            return
+        try:
+            os.remove(abs_old)
+        except OSError:
+            pass
+
+    def _find_image_candidates(self, talker: str, ts: int, packed: bytes,
+                               xml_md5: str = "", xml_hdmd5: str = "") -> List[str]:
+        hashes = _collect_image_hashes(packed, xml_md5, xml_hdmd5)
+        if not hashes:
+            return []
+        cands = media_mod.find_image_variants(
+            self.account, talker, ts, hashes, index=self._chat_image_index
+        )
+        if not cands or min(media_mod._image_variant_tier(p) for p in cands) >= 2:
+            hl_cands = self.rec_index.find_hardlink_images(hashes)
+            if hl_cands:
+                ranked: Dict[str, Tuple[int, int, int]] = {}
+                for idx, p in enumerate(cands):
+                    ranked[p] = (media_mod._image_variant_tier(p), 0, idx)
+                for idx, p in enumerate(hl_cands):
+                    key = (media_mod._image_variant_tier(p), 1, idx)
+                    if p not in ranked or key < ranked[p]:
+                        ranked[p] = key
+                cands = [p for p, _ in sorted(ranked.items(), key=lambda kv: kv[1])]
+        return cands
+
+    def _save_image_from_variants(
+        self,
+        variants: List[str],
+        stem_fn,
+        allow_degraded: bool = True,
+        min_bytes: int = 0,
+    ) -> Tuple[Optional[str], str]:
+        """按直显优先策略遍历候选源：优先采用直显图片，必要时暂存最优降级产物（.wxgf > .bin）。"""
+        staged: Optional[Tuple[int, str, str, str]] = None
+
+        def _rm(p: str) -> None:
+            if p and os.path.exists(p):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+
+        for idx, src in enumerate(variants):
+            stem = stem_fn(src)
+            tmp_name = "%s.__tmp%d" % (stem, idx)
+            tmp_out = media_mod.save_image(src, self.media_dir, self.key, name=tmp_name)
+            if not tmp_out or not os.path.isfile(tmp_out):
+                continue
+            try:
+                size = os.path.getsize(tmp_out)
+            except OSError:
+                _rm(tmp_out)
+                continue
+            ext = os.path.splitext(tmp_out)[1].lower()
+            if ext in DIRECT_IMAGE_EXTS and size > 0 and (min_bytes <= 0 or size > min_bytes):
+                final_out = os.path.join(self.media_dir, stem + ext)
+                os.replace(tmp_out, final_out)
+                if staged is not None:
+                    _rm(staged[1])
+                return os.path.relpath(final_out, self.out_dir), os.path.basename(src)
+
+            if allow_degraded and size > 0 and ext not in DIRECT_IMAGE_EXTS:
+                rank = 0 if ext == ".wxgf" else (1 if ext == ".bin" else 2)
+                if staged is None or rank < staged[0]:
+                    if staged is not None:
+                        _rm(staged[1])
+                    staged = (rank, tmp_out, os.path.join(self.media_dir, stem + ext), os.path.basename(src))
+                else:
+                    _rm(tmp_out)
+            else:
+                _rm(tmp_out)
+
+        if staged is not None:
+            _, tmp_out, final_out, src_name = staged
+            os.replace(tmp_out, final_out)
+            return os.path.relpath(final_out, self.out_dir), src_name
         return None, ""
+
+    def _save_image(
+        self,
+        uid: str,
+        talker: str,
+        ts: int,
+        packed: bytes,
+        xml_md5: str,
+        xml_hdmd5: str = "",
+        variants: Optional[List[str]] = None,
+        allow_degraded: bool = True,
+        min_bytes: int = 0,
+    ) -> Tuple[Optional[str], str]:
+        if variants is None:
+            variants = self._find_image_candidates(talker, ts, packed, xml_md5, xml_hdmd5)
+        if not variants:
+            return None, ""
+        tag = _uid_tag(uid)
+        return self._save_image_from_variants(
+            variants,
+            lambda src: "%s_%s" % (tag, os.path.basename(src).split(".")[0][:12]),
+            allow_degraded=allow_degraded,
+            min_bytes=min_bytes,
+        )
 
     def _save_video(self, uid: str, ts: int, md5: str,
                     packed: bytes = b"") -> Tuple[Optional[str], str]:
@@ -277,59 +420,165 @@ class Builder:
         dst = media_mod.copy_media(src, self.media_dir, name)
         return os.path.relpath(dst, self.out_dir), src
 
-    def _resolve_record_media(self, uid: str, talker_md5: str, lid: int, ts: int,
-                              packed: bytes, rec: Dict) -> None:
-        """递归为合并转发（及嵌套合并转发）里的图片/视频/文件精准导出本地缓存媒体。"""
+    def _resolve_record_media(
+        self,
+        uid: str,
+        talker_md5: str,
+        lid: int,
+        ts: int,
+        packed: bytes,
+        rec: Dict,
+        old_rec: Optional[Dict] = None,
+    ) -> Tuple[bool, List[Tuple[str, str]]]:
+        """递归为合并转发（及嵌套合并转发）里的图片/视频/文件精准导出或自愈升级本地缓存媒体。"""
         slot = self.rec_index.get_slot(talker_md5, packed)
         bslot = self.rec_index.get_bubble(talker_md5, lid)
+        is_heal = old_rec is not None
+        changed = False
+        changes: List[Tuple[str, str]] = []
 
-        def _walk(node: Dict, prefix: str = "") -> None:
+        def _walk(node: Dict, old_node: Optional[Dict], prefix: str = "") -> None:
+            nonlocal changed
+            old_items = (old_node.get("items") or []) if isinstance(old_node, dict) else []
             for idx, it in enumerate(node.get("items") or []):
                 kind = it.get("kind")
                 did = it.get("dataid") or ""
                 idx_key = "%s%d" % (prefix, idx)
                 tag = "%s_r%s" % (_uid_tag(uid), idx_key)
+                old_it = (
+                    old_items[idx]
+                    if is_heal and idx < len(old_items) and isinstance(old_items[idx], dict)
+                    and old_items[idx].get("kind") == kind
+                    else None
+                )
+                old_mpath = (old_it.get("media_path") or "") if old_it else ""
+                old_msrc = (old_it.get("media_src") or "") if old_it else ""
+
                 if kind == "record" and it.get("record"):
-                    _walk(it["record"], prefix="%s_" % idx_key)
+                    old_sub = old_it.get("record") if old_it else None
+                    _walk(it["record"], old_sub, prefix="%s_" % idx_key)
                 elif kind == "image":
                     md5s = (it.get("fullmd5") or "", it.get("thumbfullmd5") or "")
-                    for src in self.rec_index.find_image(slot, bslot, idx_key, did, md5s):
-                        out = media_mod.save_image(src, self.media_dir, self.key,
-                                                   name="%s_%s" % (tag, os.path.basename(src).split(".")[0][:12]))
-                        if out:
-                            it["media_path"] = os.path.relpath(out, self.out_dir)
+                    cands = self.rec_index.find_image(slot, bslot, idx_key, did, md5s)
+                    stem_fn = lambda src, _tag=tag: "%s_%s" % (_tag, os.path.basename(src).split(".")[0][:12])
+                    if not is_heal:
+                        rel_p, src_name = self._save_image_from_variants(cands, stem_fn, allow_degraded=True)
+                        if rel_p:
+                            it["media_path"] = rel_p
+                            it["media_src"] = src_name
                             self.stats["media_ok"] += 1
-                            break
+                            changed = True
+                            changes.append(("", rel_p))
+                    else:
+                        if not self._is_healthy_direct_image(old_mpath):
+                            rel_p, src_name = self._save_image_from_variants(cands, stem_fn, allow_degraded=True)
+                            if rel_p:
+                                it["media_path"] = rel_p
+                                it["media_src"] = src_name
+                                self.stats["media_ok"] += 1
+                                if rel_p != old_mpath or not old_mpath:
+                                    changed = True
+                                    changes.append((old_mpath, rel_p))
+                            elif old_mpath:
+                                it["media_path"] = old_mpath
+                                if old_msrc:
+                                    it["media_src"] = old_msrc
+                        else:
+                            it["media_path"] = old_mpath
+                            if old_msrc:
+                                it["media_src"] = old_msrc
+                            if cands:
+                                best_tier = media_mod._image_variant_tier(cands[0])
+                                if old_msrc:
+                                    old_tier: Optional[int] = media_mod._image_variant_tier(old_msrc)
+                                else:
+                                    base_stem = os.path.splitext(os.path.basename(old_mpath))[0].lower()
+                                    if base_stem.endswith("_t"):
+                                        old_tier = 2
+                                    elif base_stem.endswith("_h"):
+                                        old_tier = 0
+                                    else:
+                                        old_tier = None
+                                if old_tier is not None:
+                                    if best_tier < old_tier:
+                                        better = [p for p in cands if media_mod._image_variant_tier(p) < old_tier]
+                                        rel_p, src_name = self._save_image_from_variants(
+                                            better, stem_fn, allow_degraded=False
+                                        )
+                                        if rel_p:
+                                            it["media_path"] = rel_p
+                                            it["media_src"] = src_name
+                                            self.stats["media_ok"] += 1
+                                            changed = True
+                                            changes.append((old_mpath, rel_p))
+                                elif best_tier in (0, 1):
+                                    better = [p for p in cands if media_mod._image_variant_tier(p) in (0, 1)]
+                                    try:
+                                        old_size = os.path.getsize(os.path.join(self.out_dir, old_mpath))
+                                    except OSError:
+                                        old_size = 0
+                                    rel_p, src_name = self._save_image_from_variants(
+                                        better, stem_fn, allow_degraded=False, min_bytes=old_size
+                                    )
+                                    if rel_p:
+                                        it["media_path"] = rel_p
+                                        it["media_src"] = src_name
+                                        self.stats["media_ok"] += 1
+                                        changed = True
+                                        changes.append((old_mpath, rel_p))
                 elif kind == "video":
-                    src = self.rec_index.find_video(slot, idx_key, did)
-                    if src and os.path.exists(src):
-                        if os.path.getsize(src) > self.max_media_bytes:
-                            self.stats["media_skipped"] += 1
-                        else:
-                            ext = os.path.splitext(src)[1] or ".mp4"
-                            dst = media_mod.copy_media(src, self.media_dir,
-                                                       "%s_%s%s" % (tag, idx_key, ext))
-                            it["media_path"] = os.path.relpath(dst, self.out_dir)
-                            self.stats["media_ok"] += 1
+                    if is_heal and self._is_healthy_media_file(old_mpath):
+                        it["media_path"] = old_mpath
+                    else:
+                        src = self.rec_index.find_video(slot, idx_key, did)
+                        if src and os.path.exists(src):
+                            if os.path.getsize(src) > self.max_media_bytes:
+                                self.stats["media_skipped"] += 1
+                                if old_mpath:
+                                    it["media_path"] = old_mpath
+                            else:
+                                ext = os.path.splitext(src)[1] or ".mp4"
+                                dst = media_mod.copy_media(src, self.media_dir,
+                                                           "%s_%s%s" % (tag, idx_key, ext))
+                                rel_p = os.path.relpath(dst, self.out_dir)
+                                it["media_path"] = rel_p
+                                self.stats["media_ok"] += 1
+                                if not is_heal or rel_p != old_mpath or not old_mpath:
+                                    changed = True
+                                    changes.append((old_mpath, rel_p))
+                        elif old_mpath:
+                            it["media_path"] = old_mpath
                 elif kind == "file":
-                    fname = it.get("title") or ""
-                    src = self.rec_index.find_file(slot, talker_md5, idx_key, did, fname)
-                    if not src and fname:
-                        src = media_mod.find_file(self.account, fname, ts, index=self._file_index)
-                    if src and os.path.exists(src):
-                        if os.path.getsize(src) > self.max_media_bytes:
-                            self.stats["media_skipped"] += 1
-                        else:
-                            dst = media_mod.copy_media(
-                                src, self.media_dir,
-                                "%s_%s" % (tag, _safe_filename(fname or os.path.basename(src), 60)))
-                            it["media_path"] = os.path.relpath(dst, self.out_dir)
-                            self.stats["media_ok"] += 1
+                    if is_heal and self._is_healthy_media_file(old_mpath):
+                        it["media_path"] = old_mpath
+                    else:
+                        fname = it.get("title") or ""
+                        src = self.rec_index.find_file(slot, talker_md5, idx_key, did, fname)
+                        if not src and fname:
+                            src = media_mod.find_file(self.account, fname, ts, index=self._file_index)
+                        if src and os.path.exists(src):
+                            if os.path.getsize(src) > self.max_media_bytes:
+                                self.stats["media_skipped"] += 1
+                                if old_mpath:
+                                    it["media_path"] = old_mpath
+                            else:
+                                dst = media_mod.copy_media(
+                                    src, self.media_dir,
+                                    "%s_%s" % (tag, _safe_filename(fname or os.path.basename(src), 60)))
+                                rel_p = os.path.relpath(dst, self.out_dir)
+                                it["media_path"] = rel_p
+                                self.stats["media_ok"] += 1
+                                if not is_heal or rel_p != old_mpath or not old_mpath:
+                                    changed = True
+                                    changes.append((old_mpath, rel_p))
+                        elif old_mpath:
+                            it["media_path"] = old_mpath
                 it.pop("dataid", None)
                 it.pop("fullmd5", None)
                 it.pop("thumbfullmd5", None)
 
-        _walk(rec)
+        _walk(rec, old_rec)
+        return changed, changes
 
     # ---------------------------------------------------------------- FTS & 名称同步
     def _update_fts_row(self, msg_rowid: int, uid: str, fts_text: str, talker_name: str) -> None:
@@ -436,11 +685,40 @@ class Builder:
 
         ensure_fts_aligned(self.cur)
 
-        existing: Dict[str, Tuple[int, str, str, str, str]] = {}
-        for rowid, uid, kind, text, tname, mpath in self.cur.execute(
-            "select rowid, uid, kind, text, talker_name, media_path from messages"
+        existing: Dict[str, Tuple[int, str, str, str, str, str]] = {}
+        media_ref_counts: Dict[str, int] = {}
+        for rowid, uid, kind, text, tname, mpath, extra in self.cur.execute(
+            "select rowid, uid, kind, text, talker_name, media_path, extra from messages"
         ):
-            existing[uid] = (rowid, kind or "", text or "", tname or "", mpath or "")
+            mpath = mpath or ""
+            extra = extra or ""
+            existing[uid] = (rowid, kind or "", text or "", tname or "", mpath, extra)
+            if mpath:
+                media_ref_counts[mpath] = media_ref_counts.get(mpath, 0) + 1
+            if extra and (kind or "") == "record":
+                try:
+                    for rp in _collect_record_media_paths(json.loads(extra)):
+                        media_ref_counts[rp] = media_ref_counts.get(rp, 0) + 1
+                except Exception:  # noqa: BLE001
+                    pass
+
+        existing_media: Dict[str, Tuple[str, int, str]] = {}
+        for m_uid, m_src, m_size, m_status in self.cur.execute(
+            "select uid, src, size, status from media"
+        ):
+            existing_media[m_uid] = (m_src or "", int(m_size or 0), m_status or "")
+
+        def _update_media_refs(old_p: str, new_p: str) -> None:
+            if new_p:
+                media_ref_counts[new_p] = media_ref_counts.get(new_p, 0) + 1
+            if old_p:
+                left = media_ref_counts.get(old_p, 0) - 1
+                if left <= 0:
+                    media_ref_counts.pop(old_p, None)
+                else:
+                    media_ref_counts[old_p] = left
+                if new_p != old_p and left <= 0:
+                    self._safe_remove_orphan_media(old_p)
 
         for shard_idx, msg_db in shards:
             src = sqlite3.connect(msg_db)
@@ -483,18 +761,69 @@ class Builder:
 
                         exists = existing.get(uid)
                         if exists:
-                            msg_rowid, old_kind, old_text, old_tname, old_media_path = exists
+                            msg_rowid, old_kind, old_text, old_tname, old_media_path, old_extra = exists
                             # 旧语音后来在微信里点过「转文字」时，增量同步顺便补齐正文
                             if info["kind"] == "voice" and len(info["text"]) > len(old_text):
                                 self.cur.execute("update messages set text=? where uid=?", (info["text"], uid))
                                 fts_text = info["text"] + ("\n" + info["quoted"] if info.get("quoted") else "")
                                 self._update_fts_row(msg_rowid, uid, fts_text, talker_name)
-                                existing[uid] = (msg_rowid, old_kind, info["text"], talker_name, old_media_path)
-                            elif info["kind"] in ("image", "video", "file") and not old_media_path:
+                                existing[uid] = (msg_rowid, old_kind, info["text"], talker_name, old_media_path, old_extra)
+                            elif info["kind"] == "image":
+                                is_healthy = self._is_healthy_direct_image(old_media_path)
+                                new_mpath: Optional[str] = None
+                                new_msrc = ""
+                                if not is_healthy:
+                                    new_mpath, new_msrc = self._save_image(
+                                        uid, talker, ts, packed or b"", info["md5"],
+                                        info.get("hdmd5", ""), allow_degraded=True,
+                                    )
+                                else:
+                                    variants = self._find_image_candidates(
+                                        talker, ts, packed or b"", info["md5"], info.get("hdmd5", ""),
+                                    )
+                                    if variants:
+                                        best_tier = media_mod._image_variant_tier(variants[0])
+                                        old_msrc = existing_media.get(uid, ("", 0, ""))[0]
+                                        if old_msrc:
+                                            old_tier = media_mod._image_variant_tier(old_msrc)
+                                            if best_tier < old_tier:
+                                                better = [
+                                                    p for p in variants
+                                                    if media_mod._image_variant_tier(p) < old_tier
+                                                ]
+                                                new_mpath, new_msrc = self._save_image(
+                                                    uid, talker, ts, packed or b"", info["md5"],
+                                                    info.get("hdmd5", ""), variants=better,
+                                                    allow_degraded=False,
+                                                )
+                                        elif best_tier in (0, 1):
+                                            better = [
+                                                p for p in variants
+                                                if media_mod._image_variant_tier(p) in (0, 1)
+                                            ]
+                                            try:
+                                                old_size = os.path.getsize(os.path.join(self.out_dir, old_media_path))
+                                            except OSError:
+                                                old_size = 0
+                                            new_mpath, new_msrc = self._save_image(
+                                                uid, talker, ts, packed or b"", info["md5"],
+                                                info.get("hdmd5", ""), variants=better,
+                                                allow_degraded=False, min_bytes=old_size,
+                                            )
+                                if new_mpath:
+                                    self.cur.execute(
+                                        "update messages set media_path=?, media_kind='image' where uid=?",
+                                        (new_mpath, uid),
+                                    )
+                                    self._record_media_status(uid, info, new_mpath, new_msrc)
+                                    abs_new = os.path.join(self.out_dir, new_mpath)
+                                    new_size = os.path.getsize(abs_new) if os.path.exists(abs_new) else 0
+                                    existing_media[uid] = (new_msrc, new_size, "ok")
+                                    existing[uid] = (msg_rowid, old_kind, old_text, old_tname, new_mpath, old_extra)
+                                    _update_media_refs(old_media_path, new_mpath)
+                            elif info["kind"] in ("video", "file") and not old_media_path:
                                 media_path, media_src = None, ""
-                                if info["kind"] == "image":
-                                    media_path, media_src = self._save_image(uid, talker, ts, packed or b"", info["md5"])
-                                elif info["kind"] == "video":
+                                if info["kind"] == "video":
                                     media_path, media_src = self._save_video(uid, ts, info["md5"], packed or b"")
                                 elif info["kind"] == "file":
                                     media_path, media_src = self._save_file(uid, ts, info["title"])
@@ -504,26 +833,57 @@ class Builder:
                                         (media_path, info["kind"], uid),
                                     )
                                     self._record_media_status(uid, info, media_path, media_src)
-                                    existing[uid] = (msg_rowid, old_kind, old_text, old_tname, media_path)
+                                    abs_new = os.path.join(self.out_dir, media_path)
+                                    new_size = os.path.getsize(abs_new) if os.path.exists(abs_new) else 0
+                                    existing_media[uid] = (media_src, new_size, "ok")
+                                    existing[uid] = (msg_rowid, old_kind, old_text, old_tname, media_path, old_extra)
+                                    _update_media_refs("", media_path)
                                 elif media_src:
-                                    old_m = self.cur.execute(
-                                        "select status from media where uid=?", (uid,)
-                                    ).fetchone()
-                                    if not old_m or old_m[0] != "skipped":
+                                    old_m_status = existing_media.get(uid, ("", 0, ""))[2]
+                                    if old_m_status != "skipped":
                                         self._record_media_status(uid, info, None, media_src)
+                                        s_size = os.path.getsize(media_src) if os.path.exists(media_src) else 0
+                                        existing_media[uid] = (media_src, s_size, "skipped")
+                            elif info["kind"] == "record" and info.get("record"):
+                                old_rec_obj: Dict = {}
+                                if old_extra:
+                                    try:
+                                        parsed_old = json.loads(old_extra)
+                                        if isinstance(parsed_old, dict):
+                                            old_rec_obj = parsed_old
+                                    except Exception:  # noqa: BLE001
+                                        old_rec_obj = {}
+                                rec_changed, rec_changes = self._resolve_record_media(
+                                    uid, md5, lid, ts, packed or b"", info["record"], old_rec=old_rec_obj,
+                                )
+                                if rec_changed:
+                                    new_extra = json.dumps(info["record"], ensure_ascii=False)
+                                    self.cur.execute(
+                                        "update messages set extra=? where uid=?",
+                                        (new_extra, uid),
+                                    )
+                                    existing[uid] = (msg_rowid, old_kind, old_text, old_tname, old_media_path, new_extra)
+                                    for old_p, new_p in rec_changes:
+                                        _update_media_refs(old_p, new_p)
                             self.stats["dup"] += 1
                             continue
 
                         media_path, media_src = "", ""
                         extra_json = ""
+                        rec_new_paths: List[str] = []
                         if info["kind"] == "image":
-                            media_path, media_src = self._save_image(uid, talker, ts, packed or b"", info["md5"])
+                            media_path, media_src = self._save_image(
+                                uid, talker, ts, packed or b"", info["md5"], info.get("hdmd5", ""),
+                            )
                         elif info["kind"] == "video":
                             media_path, media_src = self._save_video(uid, ts, info["md5"], packed or b"")
                         elif info["kind"] == "file":
                             media_path, media_src = self._save_file(uid, ts, info["title"])
                         elif info["kind"] == "record" and info.get("record"):
-                            self._resolve_record_media(uid, md5, lid, ts, packed or b"", info["record"])
+                            _, rec_changes = self._resolve_record_media(
+                                uid, md5, lid, ts, packed or b"", info["record"],
+                            )
+                            rec_new_paths = [new_p for _, new_p in rec_changes if new_p]
                             extra_json = json.dumps(info["record"], ensure_ascii=False)
 
                         is_media_kind = info["kind"] in ("image", "video", "file")
@@ -541,10 +901,23 @@ class Builder:
                         self.cur.execute(
                             "insert into msg_fts(rowid,text,talker_name,uid) values(?,?,?,?)",
                             (msg_rowid, fts_text, talker_name, uid))
-                        existing[uid] = (msg_rowid, info["kind"], info["text"], talker_name, media_path or "")
+                        existing[uid] = (msg_rowid, info["kind"], info["text"], talker_name, media_path or "", extra_json)
+                        if media_path:
+                            media_ref_counts[media_path] = media_ref_counts.get(media_path, 0) + 1
+                        for rp in rec_new_paths:
+                            media_ref_counts[rp] = media_ref_counts.get(rp, 0) + 1
 
                         if is_media_kind:
                             self._record_media_status(uid, info, media_path, media_src)
+                            if media_path:
+                                abs_new = os.path.join(self.out_dir, media_path)
+                                m_size = os.path.getsize(abs_new) if os.path.exists(abs_new) else 0
+                                existing_media[uid] = (media_src, m_size, "ok")
+                            elif media_src:
+                                m_size = os.path.getsize(media_src) if os.path.exists(media_src) else 0
+                                existing_media[uid] = (media_src, m_size, "skipped")
+                            else:
+                                existing_media[uid] = ("", 0, "missing")
                         self.stats["new"] += 1
             finally:
                 src.close()

@@ -45,12 +45,14 @@ from Crypto.Cipher import AES
 MAGIC = {
     b"\xff\xd8\xff": "jpg",
     b"\x89PNG\r\n\x1a\n": "png",
-    b"GIF8": "gif",
+    b"GIF87a": "gif",
+    b"GIF89a": "gif",
     b"wxgf": "wxgf",
 }
 V2_SIG = b"\x07\x08V2\x08\x07"
 V1_SIG = b"\x07\x08V1\x08\x07"
 HEX32 = re.compile(r"[0-9a-f]{32}")
+HEX32_FULL = re.compile(r"^[0-9a-f]{32}$")
 
 
 @dataclass
@@ -110,7 +112,7 @@ def _test_key(sample: str, key: MediaKey) -> bool:
     if len(seg) < 16:
         return False
     pt = AES.new(key.aes, AES.MODE_ECB).decrypt(seg[:16])
-    return any(pt.startswith(m) for m in MAGIC)
+    return detect_ext(pt) != "bin"
 
 
 def derive_media_key(account) -> Optional[MediaKey]:
@@ -151,6 +153,8 @@ def detect_ext(data: bytes) -> str:
     for magic, ext in MAGIC.items():
         if data.startswith(magic):
             return ext
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
     return "bin"
 
 
@@ -189,6 +193,12 @@ def decrypt_dat(path: str, key: Optional[MediaKey] = None) -> Tuple[bytes, str]:
         k_jpg = data[0] ^ 0xFF
         if bytes(b ^ k_jpg for b in data[:3]) == b"\xff\xd8\xff" and 0xC0 <= (data[3] ^ k_jpg) <= 0xFE:
             pt = bytes(b ^ k_jpg for b in data)
+            return pt, detect_ext(pt)
+    if len(data) >= 12:
+        k_webp = data[0] ^ ord("R")
+        if (bytes(b ^ k_webp for b in data[:4]) == b"RIFF"
+                and bytes(b ^ k_webp for b in data[8:12]) == b"WEBP"):
+            pt = bytes(b ^ k_webp for b in data)
             return pt, detect_ext(pt)
     return data, detect_ext(data)
 
@@ -234,40 +244,75 @@ def _is_safe_regular_file(path: str, root_dir: str) -> bool:
     return os.path.isfile(real_path)
 
 
+def _find_hevc_payload_offsets(data: bytes) -> List[int]:
+    """扫描 Annex-B 3/4 字节起始码，优先返回紧跟合法 HEVC 参数集/关键帧 NAL 头的载荷偏移。"""
+    first_any: Optional[int] = None
+    first_hevc: Optional[int] = None
+    pos = 0
+    n = len(data)
+    while pos < n:
+        idx = data.find(b"\x00\x00\x01", pos)
+        if idx < 0:
+            break
+        payload_off = idx + 3
+        if first_any is None:
+            first_any = payload_off
+        if payload_off < n:
+            nal_b0 = data[payload_off]
+            if (nal_b0 & 0x80) == 0 and ((nal_b0 >> 1) & 0x3F) in (32, 33, 34, 19, 20):
+                first_hevc = payload_off
+                break
+        pos = payload_off
+    offsets: List[int] = []
+    if first_hevc is not None:
+        offsets.append(first_hevc)
+    if first_any is not None and first_any not in offsets:
+        offsets.append(first_any)
+    return offsets
+
+
 def wxgf_to_image(data: bytes, out_path_noext: str, timeout: int = 15) -> Optional[str]:
     """wxgf 是微信自研容器，里面是 HEVC。有 ffmpeg 就抽首帧。"""
     if shutil.which("ffmpeg") is None:
         return None
-    idx = data.find(b"\x00\x00\x00\x01")
-    if idx < 0:
+    offsets = _find_hevc_payload_offsets(data)
+    if not offsets:
         return None
     hevc = out_path_noext + ".hevc"
     png = out_path_noext + ".png"
-    try:
-        with open(hevc, "wb") as f:
-            f.write(data[idx:])
-        r = subprocess.run(
-            ["ffmpeg", "-y", "-loglevel", "error", "-f", "hevc",
-             "-i", hevc, "-frames:v", "1", png],
-            capture_output=True,
-            stdin=subprocess.DEVNULL,
-            timeout=timeout,
-        )
-        if r.returncode == 0 and os.path.isfile(png) and os.path.getsize(png) > 0:
-            return png
-    except (subprocess.TimeoutExpired, OSError):
-        pass
-    finally:
-        if os.path.exists(hevc):
+    tmp_png = out_path_noext + ".wxgf_tmp.png"
+    existed_before = os.path.exists(png)
+
+    def _safe_rm(p: str) -> None:
+        if os.path.exists(p):
             try:
-                os.remove(hevc)
+                os.remove(p)
             except OSError:
                 pass
-    if os.path.exists(png):
+
+    for payload_off in offsets:
+        _safe_rm(tmp_png)
         try:
-            os.remove(png)
-        except OSError:
+            with open(hevc, "wb") as f:
+                f.write(b"\x00\x00\x00\x01")
+                f.write(data[payload_off:])
+            r = subprocess.run(
+                ["ffmpeg", "-y", "-loglevel", "error", "-f", "hevc",
+                 "-i", hevc, "-frames:v", "1", tmp_png],
+                capture_output=True,
+                stdin=subprocess.DEVNULL,
+                timeout=timeout,
+            )
+            if r.returncode == 0 and os.path.isfile(tmp_png) and os.path.getsize(tmp_png) > 0:
+                os.replace(tmp_png, png)
+                return png
+        except (subprocess.SubprocessError, OSError):
             pass
+        finally:
+            _safe_rm(hevc)
+            _safe_rm(tmp_png)
+    if not existed_before:
+        _safe_rm(png)
     return None
 
 
@@ -350,38 +395,113 @@ def _month_dir(ts: int) -> str:
         return "0000-00"
 
 
+def _image_variant_tier(path_or_name: str) -> int:
+    """统一图片画质等级：0=高清(_h.dat/_h)，1=标准原图(.dat/Rec原图等)，2=缩略图(_t.dat/_t)。"""
+    base = os.path.basename(path_or_name or "").lower()
+    if base.endswith("_h.dat") or base.endswith("_h"):
+        return 0
+    if base.endswith("_t.dat") or base.endswith("_t"):
+        return 2
+    return 1
+
+
+def _resolve_chat_attach_dir(account, talker: str) -> str:
+    chat_root = account.chat_attach_dir(talker)
+    if not os.path.isdir(chat_root) and talker and HEX32_FULL.match(talker):
+        attach_dir = getattr(account, "attach_dir", "")
+        if attach_dir:
+            fallback = os.path.join(attach_dir, talker)
+            if os.path.isdir(fallback):
+                return fallback
+    return chat_root
+
+
+class ChatImageIndex:
+    """单轮归档内按会话目录惰性构建的安全图片 .dat 文件索引（跳过 Rec 子目录）。"""
+
+    def __init__(self) -> None:
+        self._by_root: Dict[str, Dict[str, List[str]]] = {}
+
+    def get(self, chat_root: str, filename: str) -> List[str]:
+        idx = self._by_root.get(chat_root)
+        if idx is None:
+            idx = {}
+            if chat_root and os.path.isdir(chat_root):
+                for base, dirs, files in os.walk(chat_root):
+                    if "Rec" in dirs:
+                        dirs.remove("Rec")
+                    for fn in files:
+                        if not fn.endswith(".dat"):
+                            continue
+                        p = os.path.join(base, fn)
+                        if _is_safe_regular_file(p, chat_root):
+                            idx.setdefault(fn, []).append(p)
+            self._by_root[chat_root] = idx
+        return idx.get(filename) or []
+
+
 def find_image_variants(account, talker: str, ts: int,
-                        packed_hex: List[str]) -> List[str]:
+                        packed_hex: List[str],
+                        index: Optional[ChatImageIndex] = None) -> List[str]:
     """返回同一张图的候选文件（按质量从高到低：_h > 原图 > _t）。"""
     if not packed_hex:
         return []
-    chat_root = account.chat_attach_dir(talker)
-    base = os.path.join(chat_root, _month_dir(ts), "Img")
-    cands: List[str] = []
-    if not os.path.isdir(base):
-        # 月份目录可能对不上，退到会话目录下搜索明确 Hash 文件名，但显式跳过 Rec 子目录
-        base = chat_root
-        if not os.path.isdir(base):
-            return cands
-    names = set()
+    hashes: List[str] = []
+    seen_h = set()
     for h in packed_hex:
-        if not h:
-            continue
-        for suffix in ("_h", "", "_t"):
-            names.add(h + suffix + ".dat")
-    if not names:
+        nh = (h or "").strip().lower()
+        if nh and nh not in seen_h:
+            seen_h.add(nh)
+            hashes.append(nh)
+    if not hashes:
         return []
-    for base2, dirs, files in os.walk(base):
-        if "Rec" in dirs:
-            dirs.remove("Rec")
+
+    chat_root = _resolve_chat_attach_dir(account, talker)
+    if not os.path.isdir(chat_root):
+        return []
+
+    names: List[str] = []
+    hash_order: Dict[str, int] = {}
+    for h_idx, h in enumerate(hashes):
+        for suffix in ("_h", "", "_t"):
+            name = h + suffix + ".dat"
+            if name not in hash_order:
+                hash_order[name] = h_idx
+                names.append(name)
+
+    cands: List[str] = []
+    month_img = os.path.join(chat_root, _month_dir(ts), "Img")
+    if os.path.isdir(month_img):
         for name in names:
-            if name in files:
-                p = os.path.join(base2, name)
-                if _is_safe_regular_file(p, chat_root):
-                    cands.append(p)
-    order = {"_h.dat": 0, ".dat": 1, "_t.dat": 2}
-    return sorted(set(cands), key=lambda p: next(
-        (v for k, v in order.items() if os.path.basename(p).endswith(k)), 9))
+            p = os.path.join(month_img, name)
+            if _is_safe_regular_file(p, chat_root):
+                cands.append(p)
+
+    need_fallback = (
+        not os.path.isdir(month_img)
+        or not cands
+        or min(_image_variant_tier(p) for p in cands) >= 2
+    )
+    if need_fallback:
+        if index is not None:
+            for name in names:
+                cands.extend(index.get(chat_root, name))
+        else:
+            name_set = set(names)
+            for base2, dirs, files in os.walk(chat_root):
+                if "Rec" in dirs:
+                    dirs.remove("Rec")
+                file_set = set(files)
+                for name in name_set:
+                    if name in file_set:
+                        p = os.path.join(base2, name)
+                        if _is_safe_regular_file(p, chat_root):
+                            cands.append(p)
+
+    return sorted(
+        set(cands),
+        key=lambda p: (_image_variant_tier(p), hash_order.get(os.path.basename(p), 999999), p),
+    )
 
 
 class MediaDirIndex:
@@ -589,9 +709,34 @@ class RecIndex:
                 u1, u2 = dir2id.get(d1), dir2id.get(d2)
                 if not (md5 and fname and u1 and u2):
                     continue
-                p = os.path.join(account.attach_dir, u1, u2, "Img", fname)
+                md5_key = str(md5).strip().lower()
+                if not md5_key:
+                    continue
+                img_dir = os.path.join(account.attach_dir, u1, u2, "Img")
+                p = os.path.join(img_dir, fname)
+                bucket = self.hardlink_img.get(md5_key)
                 if _is_safe_regular_file(p, account.attach_dir):
-                    self.hardlink_img.setdefault(md5, []).append(p)
+                    if bucket is None:
+                        bucket = []
+                        self.hardlink_img[md5_key] = bucket
+                    bucket.append(p)
+                    if "/" not in fname and "\\" not in fname and "\x00" not in fname:
+                        low_fn = fname.lower()
+                        if low_fn.endswith("_h.dat") or low_fn.endswith("_t.dat"):
+                            stem = fname[:-6]
+                        elif low_fn.endswith(".dat"):
+                            stem = fname[:-4]
+                        else:
+                            stem = ""
+                        if stem:
+                            for sib_name in (stem + "_h.dat", stem + ".dat", stem + "_t.dat"):
+                                sib_p = os.path.join(img_dir, sib_name)
+                                if _is_safe_regular_file(sib_p, account.attach_dir):
+                                    bucket.append(sib_p)
+            for md5_key, paths in list(self.hardlink_img.items()):
+                self.hardlink_img[md5_key] = sorted(
+                    set(paths), key=lambda x: (_image_variant_tier(x), x)
+                )
         except Exception:  # noqa: BLE001
             pass
         finally:
@@ -600,6 +745,27 @@ class RecIndex:
                     con.close()
                 except Exception:  # noqa: BLE001
                     pass
+
+    def find_hardlink_images(self, md5s) -> List[str]:
+        """按候选 md5 列表查询 hardlink.db 图片路径，去重并按画质等级稳定排序。"""
+        if not md5s:
+            return []
+        first_order: Dict[str, int] = {}
+        seen_m = set()
+        order_idx = 0
+        for raw_m in md5s:
+            m = (raw_m or "").strip().lower()
+            if not m or m in seen_m:
+                continue
+            seen_m.add(m)
+            for p in self.hardlink_img.get(m) or ():
+                if p not in first_order:
+                    first_order[p] = order_idx
+            order_idx += 1
+        return sorted(
+            first_order.keys(),
+            key=lambda p: (_image_variant_tier(p), first_order[p], p),
+        )
 
     def get_slot(self, talker_md5: str, packed: bytes):
         for h16 in hex16_in(packed):
@@ -613,22 +779,29 @@ class RecIndex:
 
     def find_image(self, slot, bslot, idx_key: str, dataid: str = "",
                    md5s: Tuple[str, ...] = ()) -> List[str]:
-        cands: List[str] = []
+        ranked: Dict[str, Tuple[int, int, str]] = {}
         if slot:
             for k in (idx_key, dataid):
                 if k and k in slot["img"]:
-                    cands.extend(slot["img"][k])
+                    for p in slot["img"][k]:
+                        key = (_image_variant_tier(p), 0, p)
+                        if p not in ranked or key < ranked[p]:
+                            ranked[p] = key
                     break
-        if cands:
-            return sorted(cands, key=lambda p: (1 if os.path.basename(p).endswith("_t") else 0, p))
-        for m in md5s:
-            if m and m in self.hardlink_img:
-                return list(self.hardlink_img[m])
+        for p in self.find_hardlink_images(md5s):
+            key = (_image_variant_tier(p), 1, p)
+            if p not in ranked or key < ranked[p]:
+                ranked[p] = key
         if bslot:
             for k in (idx_key, dataid):
                 if k and k in bslot:
-                    return [bslot[k]]
-        return []
+                    p = bslot[k]
+                    tier = 2 if ranked else _image_variant_tier(p)
+                    key = (tier, 2, p)
+                    if p not in ranked or key < ranked[p]:
+                        ranked[p] = key
+                    break
+        return [p for p, _ in sorted(ranked.items(), key=lambda kv: kv[1])]
 
     def find_video(self, slot, idx_key: str, dataid: str = "") -> Optional[str]:
         if not slot:
