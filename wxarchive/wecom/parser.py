@@ -17,6 +17,7 @@ import xml.etree.ElementTree as ET
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from . import pb
+from ..parser import sanitize_http_url
 
 URL_RE = re.compile(r"https?://[^\s\u4e00-\u9fff<>\"'`]+", re.I)
 HEX32_RE = re.compile(r"^[0-9a-fA-F]{32}$")
@@ -141,8 +142,9 @@ def _parse_media_payload(blob: bytes, default_kind: str = "") -> Optional[Dict[s
     for fno in (3, 26, 7):
         for v in fmap.get(fno, []):
             s = pb.decode_utf8(v)
-            if s and s.strip().startswith(("http://", "https://")):
-                url = s.strip()
+            s_url = sanitize_http_url(s or "")
+            if s_url:
+                url = s_url
                 break
         if url:
             break
@@ -425,7 +427,7 @@ def _parse_forward_tree(blob: bytes, fallback_title: str = "聊天记录",
                     "kind": mk,
                     "title": mtitle,
                     "text": disp,
-                    "url": m.get("url") or "",
+                    "url": sanitize_http_url(m.get("url") or ""),
                     "media_meta": m,
                 }))
         elif body_text and not nested_records:
@@ -530,6 +532,8 @@ def _parse_xml_message(xml_str: str) -> Tuple[str, str, str]:
             elif tag == "url" and not url:
                 url = val_clean
 
+    url = sanitize_http_url(url)
+
     low = cleaned.lower()
     if "<img" in low:
         return "image", "[图片]", ""
@@ -609,7 +613,7 @@ def parse_message(ctype: int, raw_content: Any, raw_extra: Any = None) -> Dict[s
             kind, txt, url = _parse_xml_message(stripped)
             out["kind"] = kind
             out["text"] = txt
-            out["url"] = url
+            out["url"] = sanitize_http_url(url)
             return out
         if ctype in (0, 2, 80) or not pb.looks_like_pb(blob):
             if re.fullmatch(r"\d+(?:;\d+){2,}", stripped):
@@ -705,7 +709,7 @@ def parse_message(ctype: int, raw_content: Any, raw_extra: Any = None) -> Dict[s
         tag = "[文档] " if ctype == 13 else ("[链接] " if url else "[卡片] ")
         out["kind"] = "link" if url else "app"
         out["title"] = title[:160]
-        out["url"] = url
+        out["url"] = sanitize_http_url(url)
         body = tag + (title or "应用卡片")
         if desc:
             body += "\n" + desc[:400]

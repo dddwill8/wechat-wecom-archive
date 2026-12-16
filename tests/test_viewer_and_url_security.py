@@ -1,0 +1,338 @@
+"""离线浏览界面与双端解析器安全回归测试（纯离线合成样本）。"""
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from wxarchive import parser as wx_parser
+from wxarchive import viewer
+from wxarchive.archive import SCHEMA
+from wxarchive.wecom import parser as wecom_parser
+
+
+def _create_archive_db(db_path: Path, with_media_status: bool = True) -> None:
+    con = sqlite3.connect(str(db_path))
+    if with_media_status:
+        con.executescript(SCHEMA)
+    else:
+        # 兼容旧库：media 表不含 status 列
+        con.executescript(
+            SCHEMA.replace("    size   INTEGER,\n    status TEXT", "    size   INTEGER")
+        )
+    con.close()
+
+
+class ParserUrlSecurityTest(unittest.TestCase):
+    """H-01: 双端 parser URL 协议白名单校验。"""
+
+    def test_sanitize_http_url(self) -> None:
+        self.assertEqual(
+            wx_parser.sanitize_http_url("  HTTPS://Example.com/a?b=1 "),
+            "HTTPS://Example.com/a?b=1",
+        )
+        self.assertEqual(
+            wx_parser.sanitize_http_url("http://localhost:8080/x"),
+            "http://localhost:8080/x",
+        )
+        for bad in (
+            "javascript:alert(1)",
+            "  JaVaScRiPt:alert(document.cookie)",
+            "data:text/html,<script>alert(1)</script>",
+            "vbscript:msgbox(1)",
+            "file:///etc/passwd",
+            "//evil.example.com/x.js",
+            "",
+        ):
+            with self.subTest(bad=bad):
+                self.assertEqual(wx_parser.sanitize_http_url(bad), "")
+
+    def test_wechat_appmsg_and_recordinfo_url_filtering(self) -> None:
+        # 1) appmsg type=5 恶意协议过滤
+        bad_link_xml = (
+            "<msg><appmsg><title>恶意卡片</title><des>desc</des>"
+            "<type>5</type><url>javascript:alert(1)</url></appmsg></msg>"
+        )
+        res = wx_parser.parse(49, bad_link_xml)
+        self.assertEqual(res["url"], "")
+
+        # 2) appmsg type=5 正常 https 保留
+        good_link_xml = (
+            "<msg><appmsg><title>正常卡片</title><des>desc</des>"
+            "<type>5</type><url>https://example.com/post?id=1</url></appmsg></msg>"
+        )
+        res_good = wx_parser.parse(49, good_link_xml)
+        self.assertEqual(res_good["url"], "https://example.com/post?id=1")
+
+        # 3) recordinfo datatype=5 与 datatype=32 恶意/正常混合
+        rec_xml = (
+            "<msg><appmsg><title>聊天记录</title><type>19</type>"
+            "<recorditem><![CDATA[<recordinfo><title>转发</title><datalist>"
+            "<dataitem datatype=\"5\"><sourcename>A</sourcename>"
+            "<datatitle>XSS链接</datatitle>"
+            "<link>data:text/html,&lt;script&gt;alert(1)&lt;/script&gt;</link>"
+            "</dataitem>"
+            "<dataitem datatype=\"32\"><sourcename>B</sourcename>"
+            "<datatitle>恶意音频</datatitle>"
+            "<streamweburl>javascript:alert(2)</streamweburl>"
+            "</dataitem>"
+            "<dataitem datatype=\"5\"><sourcename>C</sourcename>"
+            "<datatitle>正常链接</datatitle>"
+            "<link>http://example.com/ok</link>"
+            "</dataitem>"
+            "</datalist></recordinfo>]]></recorditem></appmsg></msg>"
+        )
+        rec_res = wx_parser.parse(49, rec_xml)
+        items = rec_res["record"]["items"]
+        self.assertEqual(items[0]["url"], "")
+        self.assertEqual(items[1]["url"], "")
+        self.assertEqual(items[2]["url"], "http://example.com/ok")
+
+    def test_wecom_xml_message_url_filtering(self) -> None:
+        bad_xml = (
+            "<msg><appmsg><title>企微恶意卡片</title>"
+            "<url>javascript:alert(1)</url></appmsg></msg>"
+        )
+        res = wecom_parser.parse_message(10, bad_xml)
+        self.assertEqual(res["url"], "")
+        self.assertEqual(res["kind"], "app")
+
+        bad_data_xml = (
+            "<msg><appmsg><title>Data卡片</title>"
+            "<url>data:text/html,hi</url></appmsg></msg>"
+        )
+        self.assertEqual(wecom_parser.parse_message(10, bad_data_xml)["url"], "")
+
+        good_xml = (
+            "<msg><appmsg><title>正常链接</title>"
+            "<url>https://work.weixin.qq.com/test</url></appmsg></msg>"
+        )
+        res_good = wecom_parser.parse_message(10, good_xml)
+        self.assertEqual(res_good["url"], "https://work.weixin.qq.com/test")
+        self.assertEqual(res_good["kind"], "link")
+
+
+class ViewerBuildAndCollectTest(unittest.TestCase):
+    """M-02 / M-03 / H-01 / H-02 / L-02c: viewer 采集、JSON 转义与前端脚本安全逻辑。"""
+
+    def test_collect_media_status_and_legacy_db_compat(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            db_new = tmp_dir / "new.db"
+            _create_archive_db(db_new, with_media_status=True)
+            con = sqlite3.connect(str(db_new))
+            con.execute(
+                "insert into sessions(talker,name,msg_count,first_ts,last_ts) values (?,?,?,?,?)",
+                ("t1", "测试群", 3, 1700000000, 1700000200),
+            )
+            con.executemany(
+                "insert into messages(uid,talker,talker_name,sender_name,is_self,ts,kind,text,url,media_path,quoted,extra) "
+                "values (?,?,?,?,?,?,?,?,?,?,?,?)",
+                [
+                    ("u1", "t1", "测试群", "张三", 0, 1700000000, "image", "[图片]", "", "media/a.jpg", "", ""),
+                    ("u2", "t1", "测试群", "李四", 0, 1700000100, "file", "[文件] big.zip", "", "", "", ""),
+                    ("u3", "t1", "测试群", "王五", 0, 1700000200, "video", "[视频]", "", "", "", ""),
+                ],
+            )
+            con.executemany(
+                "insert into media(id,uid,kind,name,src,out,size,status) values (?,?,?,?,?,?,?,?)",
+                [
+                    ("id1", "u1", "image", "a.jpg", "", "media/a.jpg", 100, "ok"),
+                    ("id2", "u2", "file", "big.zip", "", "", 999999999, "skipped"),
+                    ("id3", "u3", "video", "v.mp4", "", "", 500, "missing"),
+                ],
+            )
+            con.commit()
+            con.close()
+
+            data = viewer.collect(str(db_new), base_dir=str(tmp_dir))
+            by_uid = {m["uid"]: m for m in data["messages"]}
+            self.assertEqual(by_uid["u1"]["media_status"], "ok")
+            self.assertEqual(by_uid["u2"]["media_status"], "skipped")
+            self.assertEqual(by_uid["u3"]["media_status"], "missing")
+
+            # 旧库（media 无 status 列）也必须兼容
+            db_old = tmp_dir / "old.db"
+            _create_archive_db(db_old, with_media_status=False)
+            con_old = sqlite3.connect(str(db_old))
+            con_old.execute(
+                "insert into sessions(talker,name,msg_count,first_ts,last_ts) values (?,?,?,?,?)",
+                ("t1", "旧库群", 1, 1700000000, 1700000000),
+            )
+            con_old.execute(
+                "insert into messages(uid,talker,talker_name,sender_name,is_self,ts,kind,text,url,media_path,quoted,extra) "
+                "values (?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("u1", "t1", "旧库群", "张三", 0, 1700000000, "image", "[图片]", "", "", "", ""),
+            )
+            con_old.execute(
+                "insert into media(id,uid,kind,name,src,out,size) values (?,?,?,?,?,?,?)",
+                ("id1", "u1", "image", "a.jpg", "", "", 100),
+            )
+            con_old.commit()
+            con_old.close()
+
+            old_data = viewer.collect(str(db_old), base_dir=str(tmp_dir))
+            self.assertEqual(old_data["messages"][0]["media_kind"], "image")
+            self.assertEqual(old_data["messages"][0]["media_status"], "")
+
+    def test_build_escapes_all_lt_in_payload_and_frontend_security(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            db_path = tmp_dir / "archive.db"
+            out_html = tmp_dir / "index.html"
+            _create_archive_db(db_path, with_media_status=True)
+            con = sqlite3.connect(str(db_path))
+            con.execute(
+                "insert into sessions(talker,name,msg_count,first_ts,last_ts) values (?,?,?,?,?)",
+                ("t1", "XSS</script><!--test", 1, 1700000000, 1700000000),
+            )
+            con.execute(
+                "insert into messages(uid,talker,talker_name,sender_name,is_self,ts,kind,text,url,media_path,quoted,extra) "
+                "values (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    "u1",
+                    "t1",
+                    "XSS</script><!--test",
+                    "<!--attacker-->",
+                    0,
+                    1700000000,
+                    "text",
+                    "payload </script><!-- <img src=x onerror=alert(1)>",
+                    "",
+                    "",
+                    "",
+                    "",
+                ),
+            )
+            con.commit()
+            con.close()
+
+            viewer.build(str(db_path), str(out_html))
+            html_text = out_html.read_text(encoding="utf-8")
+
+            m = re.search(
+                r'<script id="payload" type="application/json">(.*?)</script>',
+                html_text,
+                re.S,
+            )
+            self.assertIsNotNone(m)
+            payload_raw = m.group(1)
+            self.assertNotIn("<", payload_raw)
+            self.assertIn("\\u003c/script>", payload_raw)
+            self.assertIn("\\u003c!--", payload_raw)
+            decoded = json.loads(payload_raw)
+            self.assertIn("</script><!--", decoded["messages"][0]["text"])
+
+            node_bin = shutil.which("node")
+            if not node_bin:
+                self.skipTest("node runtime not available")
+
+            # 提取主 <script> 块并在沙箱 DOM 中执行关键前端函数
+            scripts = re.findall(r"<script>(.*?)</script>", html_text, re.S)
+            self.assertTrue(scripts)
+            main_js = scripts[-1]
+
+            # 截断到事件绑定前，注入模拟 DOM 与 DATA
+            init_idx = main_js.index("// ---------------- 事件绑定 ----------------")
+            defs_js = main_js[:init_idx]
+
+            js_test = r"""
+const assert = require('assert');
+const elements = {};
+function makeEl(id){
+  if (!elements[id]) elements[id] = {
+    id, textContent: '', innerHTML: '', value: '', style: {},
+    classList: { _s: new Set(), add(c){this._s.add(c)}, remove(c){this._s.delete(c)}, contains(c){return this._s.has(c)} },
+    scrollTop: 0,
+  };
+  return elements[id];
+}
+const document = {
+  getElementById(id){ return makeEl(id); },
+  querySelector(){ return null; },
+  addEventListener(){},
+};
+makeEl('payload').textContent = JSON.stringify({
+  platform: 'wecom',
+  wxid: '1688850012345678',
+  base_dir: '/tmp/wecom_data/1688850012345678',
+  sessions: [{talker: 't1', name: "room$(whoami)`id`'x'$500", msg_count: 1}],
+  messages: [],
+  generated: '2026-01-01 00:00',
+});
+""" + defs_js + r"""
+// 1) shQuote
+assert.strictEqual(shQuote("a'b$(whoami)`id`$500"), "'a'\\''b$(whoami)`id`$500'");
+
+// 2) safeHttpUrl & safeMediaHref
+assert.strictEqual(safeHttpUrl('javascript:alert(1)'), '');
+assert.strictEqual(safeHttpUrl('data:text/html,1'), '');
+assert.strictEqual(safeHttpUrl(' https://example.com/a '), 'https://example.com/a');
+assert.strictEqual(safeMediaHref('javascript:alert(1)'), '');
+assert.strictEqual(safeMediaHref('//evil.com/a.png'), '');
+assert.strictEqual(safeMediaHref('media/a.png'), 'media/a.png');
+
+// 3) linkify
+const l1 = linkify('<https://example.com>');
+assert(l1.includes('href="https://example.com"'), l1);
+assert(!l1.includes('example.com>'), l1);
+const l2 = linkify('"https://example.com"');
+assert(l2.includes('href="https://example.com"'), l2);
+const l3 = linkify('访问 https://example.com/path。');
+assert(l3.includes('href="https://example.com/path"'), l3);
+assert(l3.endsWith('。'), l3);
+
+// 4) renderBody 媒体状态提示
+const bSkipped = renderBody({kind: 'file', text: '[文件]', media_path: '', media_kind: 'file', media_status: 'skipped'});
+assert(bSkipped.includes('超出体积上限'), bSkipped);
+const bMissing = renderBody({kind: 'image', text: '[图片]', media_path: '', media_kind: '', media_status: ''});
+assert(bMissing.includes('本地未缓存该媒体文件'), bMissing);
+
+// 5) renderModal 不对 javascript: 生成 <a>
+recordStack = [{title: '转发', items: [{sender: 'A', time: '10:00', kind: 'link', text: 'xss', url: 'javascript:alert(1)'}]}];
+renderModal();
+const modalHtml = makeEl('recBody').innerHTML;
+assert(!modalHtml.includes('href="javascript:'), modalHtml);
+assert(modalHtml.includes('javascript:alert(1)'), modalHtml);
+
+// 6) openExportModal 命令前缀、-w 父目录裁剪与 shQuote 参数
+cur = 't1';
+dateFrom = '2026-01-01';
+dateTo = '2026-01-31';
+kw = "bad$(id)'quote";
+openExportModal([{uid: 'u1', talker: 't1', time: '2026-01-02 10:00', text: 'hi'}]);
+const cmd = makeEl('expCliCmd').textContent;
+assert(cmd.startsWith('python3 -m wxarchive '), cmd);
+assert(cmd.includes("-w '/tmp/wecom_data'"), cmd);
+assert(cmd.includes("--vid '1688850012345678'"), cmd);
+assert(cmd.includes("--talker 'room$(whoami)`id`'\\''x'\\''$500'"), cmd);
+assert(cmd.includes("--keyword 'bad$(id)'\\''quote'"), cmd);
+assert(!cmd.includes('"'), cmd);
+
+// 7) buildRowsMarkdown 本地时间格式 + 过滤非法 url
+const md = buildRowsMarkdown([
+  {uid: 'u1', talker: 't1', talker_name: '测试', sender_name: 'A', is_self: 0, time: '2026-01-02 10:00', kind: 'link', text: 'hi', url: 'javascript:alert(1)'},
+  {uid: 'u2', talker: 't1', talker_name: '测试', sender_name: 'B', is_self: 0, time: '2026-01-02 10:01', kind: 'link', text: 'ok', url: 'https://example.com/ok'},
+], 'rel', '测试');
+assert(!md.includes('<javascript:'), md);
+assert(md.includes('<https://example.com/ok>'), md);
+assert(/导出时间\*\*：\d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(md), md);
+console.log('JS_OK');
+"""
+            proc = subprocess.run(
+                [node_bin, "-e", js_test],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr + "\n" + proc.stdout)
+            self.assertIn("JS_OK", proc.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()
