@@ -180,6 +180,33 @@ class ParserUrlSecurityTest(unittest.TestCase):
                 self.assertEqual(wx_parser.extract_urls(text), expected)
                 self.assertEqual(wecom_parser.extract_urls(text), expected)
 
+    def test_wecom_extract_urls_and_card_url_sanitization(self) -> None:
+        # 1) extract_urls 过滤非法端口、反斜杠、控制字符与 CDN
+        self.assertEqual(
+            wecom_parser.extract_urls(
+                "坏 https://example.com:99999/bad https://example.com\\evil "
+                "https://wwcdn.weixin.qq.com/a.png 好 https://example.com/ok\x01tail"
+            ),
+            ["https://example.com/ok"],
+        )
+
+        # 2) _first_url_in_bytes 不吞入后续 PB tag/varint 字节
+        raw_pb_url = b"\x0a\x18https://example.com/path\x12\x05hello\x82\x01\xff"
+        self.assertEqual(wecom_parser._first_url_in_bytes(raw_pb_url), "https://example.com/path")
+
+        # 3) 卡片 URL 清洗为空时不得标 kind="link"
+        bad_card_json = '{"title": "审批单", "url": "https://example.com:99999/bad"}'
+        res_bad = wecom_parser.parse_message(10, bad_card_json)
+        self.assertEqual(res_bad["kind"], "app")
+        self.assertEqual(res_bad["url"], "")
+        self.assertIn("[卡片] 审批单", res_bad["text"])
+
+        good_card_json = '{"title": "审批单", "jump_url": "https:\\/\\/example.com\\/approve?id=1"}'
+        res_good = wecom_parser.parse_message(10, good_card_json)
+        self.assertEqual(res_good["kind"], "link")
+        self.assertEqual(res_good["url"], "https://example.com/approve?id=1")
+        self.assertIn("[链接] 审批单", res_good["text"])
+
 
 class ViewerBuildAndCollectTest(unittest.TestCase):
     """M-02 / M-03 / H-01 / H-02 / L-02c: viewer 采集、JSON 转义与前端脚本安全逻辑。"""
