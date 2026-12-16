@@ -1,11 +1,15 @@
 import hashlib
 import os
 import sqlite3
+import stat
 import struct
 import tempfile
 import unittest
 import warnings
 from pathlib import Path
+from unittest import mock
+
+from Crypto.Cipher import AES
 
 from wxarchive.wecom import builder as wecom_builder
 from wxarchive.wecom import crypto as wecom_crypto
@@ -13,11 +17,66 @@ from wxarchive.wecom import media as wecom_media
 from wxarchive.wecom.paths import WeComAccount
 
 
-def _make_wal_header(magic: int, salt: bytes, page_size: int = 4096) -> bytes:
+def _make_wal_header(magic: int, salt: bytes, page_size: int = 4096,
+                     version: int = 3007000) -> bytes:
     big_endian = magic == 0x377F0683
-    hdr24 = struct.pack(">IIII", magic, 3007000, page_size, 1) + salt[:8]
+    hdr24 = struct.pack(">IIII", magic, version, page_size, 1) + salt[:8]
     s1, s2 = wecom_crypto._wal_checksum(hdr24, big_endian)
     return hdr24 + struct.pack(">II", s1, s2)
+
+
+def _count_committed_wal_frames(wal: bytes, page_size: int = 4096) -> int:
+    """测试辅助：按 SQLite WAL 校验和规则统计截至最后一次 commit > 0 的帧数。"""
+    if len(wal) < 32:
+        return 0
+    magic = int.from_bytes(wal[:4], "big")
+    if magic not in (0x377F0682, 0x377F0683):
+        return 0
+    if int.from_bytes(wal[4:8], "big") != 3007000:
+        return 0
+    big_endian = magic == 0x377F0683
+    ps = int.from_bytes(wal[8:12], "big")
+    if ps == 1:
+        ps = 65536
+    if ps != page_size:
+        return 0
+    s1, s2 = wecom_crypto._wal_checksum(wal[:24], big_endian)
+    if (s1, s2) != struct.unpack(">II", wal[24:32]):
+        return 0
+    salt = wal[16:24]
+    frame_sz = 24 + page_size
+    off = 32
+    idx = 0
+    last_commit = -1
+    while off + frame_sz <= len(wal):
+        fhdr = wal[off:off + 24]
+        pgno = int.from_bytes(fhdr[:4], "big")
+        commit = int.from_bytes(fhdr[4:8], "big")
+        if pgno < 1 or fhdr[8:16] != salt:
+            break
+        fpage = wal[off + 24:off + frame_sz]
+        s1, s2 = wecom_crypto._wal_checksum(fhdr[:8], big_endian, s1, s2)
+        s1, s2 = wecom_crypto._wal_checksum(fpage, big_endian, s1, s2)
+        if (s1, s2) != struct.unpack(">II", fhdr[16:24]):
+            break
+        if commit > 0:
+            last_commit = idx
+        idx += 1
+        off += frame_sz
+    return last_commit + 1 if last_commit >= 0 else 0
+
+
+def _list_wal_frames_meta(wal: bytes, page_size: int = 4096) -> list[tuple[int, int]]:
+    """测试辅助：返回 WAL 已提交范围内所有帧的 (pgno, commit) 列表。"""
+    n = _count_committed_wal_frames(wal, page_size=page_size)
+    frame_sz = 24 + page_size
+    out = []
+    for idx in range(n):
+        off = 32 + idx * frame_sz
+        pgno = int.from_bytes(wal[off:off + 4], "big")
+        commit = int.from_bytes(wal[off + 4:off + 8], "big")
+        out.append((pgno, commit))
+    return out
 
 
 def _make_wal_frame(magic: int, pgno: int, commit: int, salt: bytes,
@@ -97,8 +156,8 @@ class WeComCryptoWalTest(unittest.TestCase):
                 raw_wal = wf.read()
 
             # 原生 WAL 应能通过累积校验和并解析出全部已提交帧
-            committed = wecom_crypto._wal_committed_frames(raw_wal)
-            self.assertGreater(len(committed), 0)
+            committed_n = _count_committed_wal_frames(raw_wal)
+            self.assertGreater(committed_n, 0)
 
             # 构造加密库 + 加密 WAL，并追加一个未提交残留帧 + 篡改帧
             _encrypt_plain_wal(plain_wal, enc_wal, raw_key)
@@ -113,7 +172,7 @@ class WeComCryptoWalTest(unittest.TestCase):
 
             status, wal_n = wecom_crypto.decrypt_file(enc_db, dec_db, raw_key, apply_wal=True)
             self.assertEqual(status, "ok")
-            self.assertEqual(wal_n, len(committed))
+            self.assertEqual(wal_n, committed_n)
 
             dcon = sqlite3.connect(dec_db)
             self.assertEqual(dcon.execute("PRAGMA integrity_check").fetchone()[0], "ok")
@@ -280,12 +339,535 @@ class WeComCryptoWalTest(unittest.TestCase):
             self.assertEqual(Path(dst_db).read_bytes(), old_bytes)
 
     def test_wal_header_checksum_mismatch_rejected(self):
-        salt = b"\x01\x02\x03\x04\x05\x06\x07\x08"
-        hdr = _make_wal_header(0x377F0682, salt)
-        s1, s2 = struct.unpack(">II", hdr[24:32])
-        f1, _, _ = _make_wal_frame(0x377F0682, 1, 1, salt, b"\x00" * 4096, s1, s2)
-        bad_hdr = hdr[:24] + b"\xff\xff\xff\xff\xff\xff\xff\xff"
-        self.assertEqual(wecom_crypto._wal_committed_frames(bad_hdr + f1), [])
+        self.assertFalse(hasattr(wecom_crypto, "_wal_committed_frames"))
+        with tempfile.TemporaryDirectory() as tmp:
+            plain_db = os.path.join(tmp, "plain.db")
+            dec_db = os.path.join(tmp, "dec.db")
+            con = sqlite3.connect(plain_db)
+            con.execute("PRAGMA page_size=4096")
+            con.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+            con.execute("INSERT INTO t VALUES(1, 'orig')")
+            con.commit()
+            con.close()
+            orig_bytes = Path(plain_db).read_bytes()
+
+            salt = b"\x01\x02\x03\x04\x05\x06\x07\x08"
+            hdr = _make_wal_header(0x377F0682, salt)
+            s1, s2 = struct.unpack(">II", hdr[24:32])
+            f1, _, _ = _make_wal_frame(0x377F0682, 1, 1, salt, orig_bytes[:4096], s1, s2)
+            bad_hdr = hdr[:24] + b"\xff\xff\xff\xff\xff\xff\xff\xff"
+            Path(plain_db + "-wal").write_bytes(bad_hdr + f1)
+
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                status, wal_n = wecom_crypto.decrypt_file(plain_db, dec_db, None, apply_wal=True)
+            self.assertEqual(status, "plain")
+            self.assertEqual(wal_n, 0)
+            self.assertTrue(any("WAL" in str(w.message) for w in caught))
+            self.assertEqual(Path(dec_db).read_bytes(), orig_bytes)
+
+    def test_malicious_wal_bounds_and_header_db_size_mismatch_rejected(self):
+        """验收 1：恶意 WAL（超大 pgno/commit、伪造 commit、in_header_db_size 失配）全部拦截告警并无损回退。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            plain_db = os.path.join(tmp, "plain.db")
+            dec_db = os.path.join(tmp, "dec.db")
+            con = sqlite3.connect(plain_db)
+            con.execute("PRAGMA page_size=4096")
+            con.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, body TEXT)")
+            for i in range(15):
+                con.execute("INSERT INTO t VALUES(?, ?)", (i, "V" * 400))
+            con.commit()
+            con.close()
+            orig_bytes = Path(plain_db).read_bytes()
+            orig_size = len(orig_bytes)
+            orig_pages = orig_size // 4096
+            self.assertGreaterEqual(orig_pages, 3)
+
+            magic = 0x377F0682
+            salt = b"\x31\x32\x33\x34\x35\x36\x37\x38"
+            page2 = orig_bytes[4096:8192]
+
+            cases = [
+                ("pgno_0x7FFFFFFE", 0x7FFFFFFE, orig_pages),
+                ("commit_0x7FFFFFFE", 2, 0x7FFFFFFE),
+                ("pgno_0xFFFFFFFF", 0xFFFFFFFF, orig_pages),
+                ("commit_0xFFFFFFFF", 2, 0xFFFFFFFF),
+                ("forged_commit_over_bound", 2, orig_pages + 50),
+                # 在第一层上界 (orig_pages + 1 + 1) 以内，但与 Page 1 头 in_header_db_size 失配
+                ("header_db_size_mismatch", 2, orig_pages + 1),
+            ]
+            for label, pgno, commit in cases:
+                with self.subTest(case=label):
+                    hdr = _make_wal_header(magic, salt)
+                    s1, s2 = struct.unpack(">II", hdr[24:32])
+                    f1, _, _ = _make_wal_frame(magic, pgno, commit, salt, page2, s1, s2)
+                    Path(plain_db + "-wal").write_bytes(hdr + f1)
+
+                    with warnings.catch_warnings(record=True) as caught:
+                        warnings.simplefilter("always")
+                        status, wal_n = wecom_crypto.decrypt_file(plain_db, dec_db, None, apply_wal=True)
+                    self.assertEqual(status, "plain")
+                    self.assertEqual(wal_n, 0)
+                    self.assertTrue(any("WAL" in str(w.message) for w in caught), label)
+                    self.assertEqual(os.path.getsize(dec_db), orig_size)
+                    self.assertEqual(Path(dec_db).read_bytes(), orig_bytes)
+                    # 无临时文件残留
+                    self.assertEqual([n for n in os.listdir(tmp) if n.endswith(".tmp")], [])
+
+    def test_real_sqlite_wal_vacuum_grow_shrink_and_auto_vacuum_full_zero_false_positive(self):
+        """验收 2：真实 SQLite WAL 缩容、先增后缩、auto_vacuum=FULL 同事务先增后删（含 pgno > tx_commit）均 0 误杀。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            # 场景 A：先增后删 + VACUUM 缩容（真实 SQLite WAL 缩容帧 + 原始大主库）
+            db_vac = os.path.join(tmp, "vac.db")
+            dec_vac = os.path.join(tmp, "dec_vac.db")
+            con = sqlite3.connect(db_vac)
+            con.execute("PRAGMA page_size=4096")
+            con.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, body TEXT)")
+            for i in range(40):
+                con.execute("INSERT INTO t VALUES(?, ?)", (i, "G" * 500))
+            con.commit()
+            orig_vac_bytes = Path(db_vac).read_bytes()
+            orig_vac_size = len(orig_vac_bytes)
+            self.assertGreater(orig_vac_size, 2 * 4096)
+
+            con.execute("PRAGMA journal_mode=WAL")
+            con.execute("PRAGMA wal_autocheckpoint=0")
+            # 先增
+            for i in range(40, 80):
+                con.execute("INSERT INTO t VALUES(?, ?)", (i, "H" * 500))
+            con.commit()
+            # 再大幅删并 VACUUM 缩容
+            con.execute("DELETE FROM t WHERE id >= 2")
+            con.commit()
+            con.execute("VACUUM")
+            wal_vac_bytes = Path(db_vac + "-wal").read_bytes()
+            con.close()
+
+            # 组合未 checkpoint 的原始大主库与真实先增后 VACUUM 缩容的 WAL
+            vac_snap = os.path.join(tmp, "vac_snap.db")
+            Path(vac_snap).write_bytes(orig_vac_bytes)
+            Path(vac_snap + "-wal").write_bytes(wal_vac_bytes)
+
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                status, wal_n = wecom_crypto.decrypt_file(vac_snap, dec_vac, None, apply_wal=True)
+            self.assertEqual(status, "plain")
+            self.assertGreater(wal_n, 0)
+            self.assertEqual(caught, [])
+            self.assertLess(os.path.getsize(dec_vac), orig_vac_size)
+            dcon = sqlite3.connect(dec_vac)
+            self.assertEqual(dcon.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+            self.assertEqual(dcon.execute("SELECT COUNT(*) FROM t").fetchone()[0], 2)
+            dcon.close()
+
+            # 场景 B：auto_vacuum=FULL 同事务先增后删，产生合法 pgno > tx_commit 帧
+            db_av = os.path.join(tmp, "autovac.db")
+            dec_av = os.path.join(tmp, "dec_autovac.db")
+            acon = sqlite3.connect(db_av)
+            acon.execute("PRAGMA page_size=4096")
+            acon.execute("PRAGMA auto_vacuum=FULL")
+            acon.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, body TEXT)")
+            for i in range(10):
+                acon.execute("INSERT INTO t VALUES(?, ?)", (i, "A" * 500))
+            acon.commit()
+            acon.execute("PRAGMA journal_mode=WAL")
+            acon.execute("PRAGMA wal_autocheckpoint=0")
+            acon.execute("PRAGMA cache_size=5")
+            # 单事务内先大量写入触发 cache spill（高页号帧先落入 WAL），再删除触发 auto_vacuum=FULL 回收尾部页
+            acon.execute("BEGIN")
+            for i in range(10, 120):
+                acon.execute("INSERT INTO t VALUES(?, ?)", (i, "B" * 800))
+            acon.execute("DELETE FROM t WHERE id >= 5")
+            acon.commit()
+
+            wal_bytes = Path(db_av + "-wal").read_bytes()
+            metas = _list_wal_frames_meta(wal_bytes, page_size=4096)
+            self.assertGreater(len(metas), 0)
+            last_commit_pages = [c for _p, c in metas if c > 0][-1]
+            # 确认样本中确实出现 pgno > last_commit_pages 或历史更高页号帧
+            self.assertTrue(any(p > last_commit_pages for p, _c in metas))
+
+            with warnings.catch_warnings(record=True) as caught_av:
+                warnings.simplefilter("always")
+                status_av, wal_n_av = wecom_crypto.decrypt_file(db_av, dec_av, None, apply_wal=True)
+            acon.close()
+            self.assertEqual(status_av, "plain")
+            self.assertEqual(wal_n_av, len(metas))
+            self.assertEqual(caught_av, [])
+            dcon = sqlite3.connect(dec_av)
+            self.assertEqual(dcon.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+            self.assertEqual(dcon.execute("SELECT COUNT(*) FROM t").fetchone()[0], 5)
+            dcon.close()
+
+    def test_private_tmp_0600_symlink_tmp_safety_early_exit_and_oserror_contract(self):
+        """验收 3：产物权限 0o600、预置 dst+'.tmp' 软链不覆写靶标、skip/badkey 不误删 .tmp、OSError 返回 err:* 且零残留。"""
+        raw_key = b"0123456789abcdef"
+        wrong_key = b"fedcba9876543210"
+        with tempfile.TemporaryDirectory() as tmp:
+            plain_db = os.path.join(tmp, "plain.db")
+            enc_db = os.path.join(tmp, "enc.db")
+            out_dir = os.path.join(tmp, "out")
+            os.makedirs(out_dir, exist_ok=True)
+            dst_db = os.path.join(out_dir, "dst.db")
+
+            con = sqlite3.connect(plain_db)
+            con.execute("PRAGMA page_size=4096")
+            con.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+            con.execute("INSERT INTO t VALUES(1, 'secret')")
+            con.commit()
+            con.close()
+            _encrypt_plain_db(plain_db, enc_db, raw_key)
+
+            # 预置 dst + ".tmp" 软链指向哨兵文件，解密后哨兵不得被覆写或删除
+            sentinel = os.path.join(tmp, "sentinel.txt")
+            Path(sentinel).write_bytes(b"KEEP_ME_INTACT")
+            fixed_tmp_link = dst_db + ".tmp"
+            os.symlink(sentinel, fixed_tmp_link)
+
+            status, wal_n = wecom_crypto.decrypt_file(enc_db, dst_db, raw_key, apply_wal=True)
+            self.assertEqual(status, "ok")
+            self.assertEqual(wal_n, 0)
+            self.assertEqual(stat.S_IMODE(os.stat(dst_db).st_mode), 0o600)
+            self.assertEqual(Path(sentinel).read_bytes(), b"KEEP_ME_INTACT")
+            self.assertTrue(os.path.islink(fixed_tmp_link))
+
+            # skip / badkey 早退不误删既有 .tmp
+            concurrent_tmp = os.path.join(out_dir, "other.db.tmp")
+            Path(concurrent_tmp).write_bytes(b"CONCURRENT")
+            small_file = os.path.join(tmp, "small.bin")
+            Path(small_file).write_bytes(b"not a db")
+            st_skip, _ = wecom_crypto.decrypt_file(small_file, os.path.join(out_dir, "other.db"), raw_key)
+            self.assertEqual(st_skip, "skip")
+            self.assertEqual(Path(concurrent_tmp).read_bytes(), b"CONCURRENT")
+
+            st_bad, _ = wecom_crypto.decrypt_file(enc_db, os.path.join(out_dir, "other.db"), wrong_key)
+            self.assertEqual(st_bad, "badkey")
+            self.assertEqual(Path(concurrent_tmp).read_bytes(), b"CONCURRENT")
+
+            # OSError 契约：src 是目录 -> 返回 ("err:*", 0)
+            st_dir_src, n_dir_src = wecom_crypto.decrypt_file(out_dir, os.path.join(out_dir, "x.db"), raw_key)
+            self.assertTrue(st_dir_src.startswith("err:"), st_dir_src)
+            self.assertEqual(n_dir_src, 0)
+
+            # OSError 契约：dst 是已存在目录导致 os.replace 失败 -> 返回 ("err:*", 0) 且无新 .tmp 残留
+            dst_is_dir = os.path.join(out_dir, "dst_as_dir")
+            os.makedirs(dst_is_dir, exist_ok=True)
+            before_tmps = {n for n in os.listdir(out_dir) if n.endswith(".tmp")}
+            st_dir_dst, n_dir_dst = wecom_crypto.decrypt_file(enc_db, dst_is_dir, raw_key)
+            self.assertTrue(st_dir_dst.startswith("err:"), st_dir_dst)
+            self.assertEqual(n_dir_dst, 0)
+            after_tmps = {n for n in os.listdir(out_dir) if n.endswith(".tmp")}
+            self.assertEqual(after_tmps, before_tmps)
+
+    def test_small_and_non_4096_plain_sqlite_and_wal_support(self):
+        """验收 4：<4096B 明文库（512/1024/2048）支持、6144B 不膨胀、1024/2048/8192 带 WAL 完整合并。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1) <4096B 合法明文库（page_size = 512 / 1024 / 2048）在 decrypt_file 与 decrypt_account 均成功
+            container = os.path.join(tmp, "container")
+            data_root = os.path.join(container, "WXWork", "Data", "1688850000000009")
+            profile_dir = os.path.join(container, "Profiles", "B" * 32)
+            acc = WeComAccount(
+                vid="1688850000000009",
+                container=container,
+                data_root=data_root,
+                profile_id="B" * 32,
+                profile_dir=profile_dir,
+            )
+            os.makedirs(acc.data_dir, exist_ok=True)
+            os.makedirs(acc.cache_mapping_dir, exist_ok=True)
+
+            for ps in (512, 1024, 2048):
+                src_db = os.path.join(acc.cache_mapping_dir, f"small_{ps}.db")
+                dst_db = os.path.join(tmp, f"dec_small_{ps}.db")
+                con = sqlite3.connect(src_db)
+                con.execute(f"PRAGMA page_size={ps}")
+                if ps < 2048:
+                    con.execute("CREATE TABLE kv(k TEXT, v TEXT)")
+                    con.execute("INSERT INTO kv VALUES('a', 'b')")
+                    con.commit()
+                else:
+                    # 2048B 单页空库（总大小 2048B < 4096B）
+                    con.execute("PRAGMA user_version=7")
+                    con.commit()
+                con.close()
+                orig_len = os.path.getsize(src_db)
+                self.assertLess(orig_len, 4096)
+
+                st, wn = wecom_crypto.decrypt_file(src_db, dst_db, None, apply_wal=True)
+                self.assertEqual(st, "plain")
+                self.assertEqual(wn, 0)
+                self.assertEqual(os.path.getsize(dst_db), orig_len)
+                dcon = sqlite3.connect(dst_db)
+                self.assertEqual(dcon.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+                if ps < 2048:
+                    self.assertEqual(dcon.execute("SELECT k, v FROM kv").fetchall(), [("a", "b")])
+                else:
+                    self.assertEqual(dcon.execute("PRAGMA user_version").fetchone()[0], 7)
+                dcon.close()
+
+            acc_out = os.path.join(tmp, "acc_out")
+            ok_cnt, failed = wecom_crypto.decrypt_account(acc, acc_out, None, verbose=False)
+            self.assertEqual(ok_cnt, 3)
+            self.assertEqual(failed, [])
+
+            # 2) 非 4096 倍数明文库（6144 B，page_size=2048 共 3 页）保持原长度不膨胀
+            db_6144 = os.path.join(tmp, "p2048_3pages.db")
+            dec_6144 = os.path.join(tmp, "dec_6144.db")
+            con = sqlite3.connect(db_6144)
+            con.execute("PRAGMA page_size=2048")
+            con.execute("CREATE TABLE t1(id INTEGER PRIMARY KEY, v TEXT)")
+            con.execute("CREATE TABLE t2(id INTEGER PRIMARY KEY, v TEXT)")
+            con.execute("INSERT INTO t1 VALUES(1, 'hello')")
+            con.execute("INSERT INTO t2 VALUES(1, 'world')")
+            con.commit()
+            con.close()
+            self.assertEqual(os.path.getsize(db_6144), 6144)
+            st, _ = wecom_crypto.decrypt_file(db_6144, dec_6144, None, apply_wal=True)
+            self.assertEqual(st, "plain")
+            self.assertEqual(os.path.getsize(dec_6144), 6144)
+
+            # 3) page_size=1024 / 2048 / 8192 明文库带 WAL 完整保留全部事务
+            for ps in (1024, 2048, 8192):
+                with self.subTest(page_size=ps):
+                    wdb = os.path.join(tmp, f"wal_{ps}.db")
+                    wdec = os.path.join(tmp, f"dec_wal_{ps}.db")
+                    con = sqlite3.connect(wdb)
+                    con.execute(f"PRAGMA page_size={ps}")
+                    con.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, body TEXT)")
+                    for i in range(5):
+                        con.execute("INSERT INTO t VALUES(?, ?)", (i, "P" * 200))
+                    con.commit()
+                    con.execute("PRAGMA journal_mode=WAL")
+                    con.execute("PRAGMA wal_autocheckpoint=0")
+                    for i in range(5, 25):
+                        con.execute("INSERT INTO t VALUES(?, ?)", (i, "W" * 200))
+                    con.commit()
+
+                    st, wn = wecom_crypto.decrypt_file(wdb, wdec, None, apply_wal=True)
+                    con.close()
+                    self.assertEqual(st, "plain")
+                    self.assertGreater(wn, 0)
+                    dcon = sqlite3.connect(wdec)
+                    self.assertEqual(dcon.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+                    self.assertEqual(dcon.execute("SELECT COUNT(*) FROM t").fetchone()[0], 25)
+                    dcon.close()
+
+            # 4) 明文库非整页截断返回 err:truncated_page
+            trunc_plain = os.path.join(tmp, "trunc_plain.db")
+            Path(trunc_plain).write_bytes(Path(db_6144).read_bytes()[:-100])
+            st_tp, _ = wecom_crypto.decrypt_file(trunc_plain, os.path.join(tmp, "dec_tp.db"), None)
+            self.assertEqual(st_tp, "err:truncated_page")
+
+    def test_encrypted_truncated_page_bad_wal_headers_and_decrypt_page_hardening(self):
+        """验收 5：加密库截断残页不补零、WAL ver/损坏头告警（0B 静默）、decrypt_page/page_iv/page_key 收口。"""
+        raw_key = b"0123456789abcdef"
+        with tempfile.TemporaryDirectory() as tmp:
+            plain_db = os.path.join(tmp, "plain.db")
+            enc_db = os.path.join(tmp, "enc.db")
+            dec_db = os.path.join(tmp, "dec.db")
+            con = sqlite3.connect(plain_db)
+            con.execute("PRAGMA page_size=4096")
+            con.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+            con.execute("INSERT INTO t VALUES(1, 'ok')")
+            con.commit()
+            con.close()
+            _encrypt_plain_db(plain_db, enc_db, raw_key)
+            orig_bytes = Path(plain_db).read_bytes()
+            enc_bytes = Path(enc_db).read_bytes()
+
+            # 1) 加密库尾部截断残页返回 err:truncated_page_* 不补零
+            trunc_enc = os.path.join(tmp, "trunc_enc.db")
+            Path(trunc_enc).write_bytes(enc_bytes + b"\xaa" * 123)
+            st_te, wn_te = wecom_crypto.decrypt_file(trunc_enc, dec_db, raw_key, apply_wal=False)
+            self.assertTrue(st_te.startswith("err:truncated_page_"), st_te)
+            self.assertEqual(wn_te, 0)
+            self.assertFalse(os.path.exists(dec_db))
+
+            # 2) 0 B WAL 静默无告警
+            Path(enc_db + "-wal").write_bytes(b"")
+            with warnings.catch_warnings(record=True) as caught_empty:
+                warnings.simplefilter("always")
+                st0, wn0 = wecom_crypto.decrypt_file(enc_db, dec_db, raw_key, apply_wal=True)
+            self.assertEqual(st0, "ok")
+            self.assertEqual(wn0, 0)
+            self.assertEqual(caught_empty, [])
+
+            # 3) ver != 3007000、截断头、非法 magic、页大小不匹配均被拒且产生含 "WAL" 告警
+            salt = b"\x41\x42\x43\x44\x45\x46\x47\x48"
+            bad_wal_cases = [
+                ("bad_ver", _make_wal_header(0x377F0682, salt, page_size=4096, version=3007001)),
+                ("trunc_hdr", b"\x37\x7f\x06\x82" + b"\x00" * 10),
+                ("bad_magic", _make_wal_header(0x12345678, salt, page_size=4096)),
+                ("bad_ps", _make_wal_header(0x377F0682, salt, page_size=2048)),
+            ]
+            for label, wal_data in bad_wal_cases:
+                with self.subTest(bad_wal=label):
+                    Path(enc_db + "-wal").write_bytes(wal_data)
+                    with warnings.catch_warnings(record=True) as caught_bad:
+                        warnings.simplefilter("always")
+                        st_b, wn_b = wecom_crypto.decrypt_file(enc_db, dec_db, raw_key, apply_wal=True)
+                    self.assertEqual(st_b, "ok")
+                    self.assertEqual(wn_b, 0)
+                    self.assertTrue(any("WAL" in str(w.message) for w in caught_bad), label)
+                    self.assertEqual(Path(dec_db).read_bytes(), orig_bytes)
+
+            # 4) decrypt_page / page_iv / page_key 收口
+            with self.assertRaises(ValueError):
+                wecom_crypto.decrypt_page(raw_key, b"\x00" * 100, 2)
+            with self.assertRaises(ValueError):
+                wecom_crypto.decrypt_page(raw_key, b"\x00" * 4096, 1)  # 缺失 has_wecom_shape
+            for bad_pno in (0, -1, 0x100000000):
+                with self.assertRaises(ValueError):
+                    wecom_crypto.page_iv(bad_pno)
+                with self.assertRaises(ValueError):
+                    wecom_crypto.page_key(raw_key, bad_pno)
+
+            # 5) 裸 AES-CBC 加密的 WAL 第 1 帧（非 has_wecom_shape）在 decrypt_file 中被拦截告警并回退主库
+            raw_cbc_p1 = AES.new(
+                wecom_crypto.page_key(raw_key, 1),
+                AES.MODE_CBC,
+                wecom_crypto.page_iv(1),
+            ).encrypt(orig_bytes[:4096])
+            self.assertFalse(wecom_crypto.has_wecom_shape(raw_cbc_p1))
+            hdr = _make_wal_header(0x377F0682, salt)
+            s1, s2 = struct.unpack(">II", hdr[24:32])
+            f1, _, _ = _make_wal_frame(0x377F0682, 1, len(orig_bytes) // 4096, salt, raw_cbc_p1, s1, s2)
+            Path(enc_db + "-wal").write_bytes(hdr + f1)
+            with warnings.catch_warnings(record=True) as caught_cbc:
+                warnings.simplefilter("always")
+                st_c, wn_c = wecom_crypto.decrypt_file(enc_db, dec_db, raw_key, apply_wal=True)
+            self.assertEqual(st_c, "ok")
+            self.assertEqual(wn_c, 0)
+            self.assertTrue(any("WAL" in str(w.message) for w in caught_cbc))
+            self.assertEqual(Path(dec_db).read_bytes(), orig_bytes)
+
+    def test_symlink_blocking_and_live_db_stat_change_retry_and_fallback(self):
+        """验收 6：src/wal_path/decrypt_account 软链拦截、活库 stat 变动重试与最终安全回退。"""
+        raw_key = b"0123456789abcdef"
+        with tempfile.TemporaryDirectory() as tmp:
+            plain_db = os.path.join(tmp, "plain.db")
+            enc_db = os.path.join(tmp, "enc.db")
+            dec_db = os.path.join(tmp, "dec.db")
+            con = sqlite3.connect(plain_db)
+            con.execute("PRAGMA page_size=4096")
+            con.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, body TEXT)")
+            for i in range(5):
+                con.execute("INSERT INTO t VALUES(?, ?)", (i, "S" * 400))
+            con.commit()
+            _encrypt_plain_db(plain_db, enc_db, raw_key)
+            orig_bytes = Path(plain_db).read_bytes()
+
+            # 生成真实 WAL 样本
+            con.execute("PRAGMA journal_mode=WAL")
+            con.execute("PRAGMA wal_autocheckpoint=0")
+            for i in range(5, 15):
+                con.execute("INSERT INTO t VALUES(?, ?)", (i, "W" * 400))
+            con.commit()
+            plain_wal = plain_db + "-wal"
+            _encrypt_plain_wal(plain_wal, enc_db + "-wal", raw_key)
+            con.close()
+
+            # 1) src 软链被 decrypt_file 与 test_key 拦截
+            src_link = os.path.join(tmp, "src_link.db")
+            os.symlink(enc_db, src_link)
+            self.assertFalse(wecom_crypto.test_key(src_link, raw_key))
+            st_sl, wn_sl = wecom_crypto.decrypt_file(src_link, dec_db, raw_key)
+            self.assertTrue(st_sl.startswith("err:"), st_sl)
+            self.assertEqual(wn_sl, 0)
+
+            # 2) wal_path 软链被拦截、发告警并回退主库
+            real_wal = os.path.join(tmp, "real.wal")
+            os.replace(enc_db + "-wal", real_wal)
+            os.symlink(real_wal, enc_db + "-wal")
+            with warnings.catch_warnings(record=True) as caught_wl:
+                warnings.simplefilter("always")
+                st_wl, wn_wl = wecom_crypto.decrypt_file(enc_db, dec_db, raw_key, apply_wal=True)
+            self.assertEqual(st_wl, "ok")
+            self.assertEqual(wn_wl, 0)
+            self.assertTrue(any("WAL" in str(w.message) for w in caught_wl))
+            self.assertEqual(Path(dec_db).read_bytes(), orig_bytes)
+            os.unlink(enc_db + "-wal")
+            os.replace(real_wal, enc_db + "-wal")
+
+            # 3) decrypt_account 跳过软链源库，仅解密普通源库
+            container = os.path.join(tmp, "container")
+            data_root = os.path.join(container, "WXWork", "Data", "1688850000000010")
+            profile_dir = os.path.join(container, "Profiles", "C" * 32)
+            os.makedirs(os.path.join(data_root, "Data"), exist_ok=True)
+            os.makedirs(os.path.join(profile_dir, "Caches", "CacheMapping"), exist_ok=True)
+            acc = WeComAccount(
+                vid="1688850000000010",
+                container=container,
+                data_root=data_root,
+                profile_id="C" * 32,
+                profile_dir=profile_dir,
+            )
+            os.symlink(enc_db, os.path.join(acc.data_dir, "sym_secret.db"))
+            normal_db = os.path.join(acc.data_dir, "normal.db")
+            Path(normal_db).write_bytes(Path(enc_db).read_bytes())
+            acc_out = os.path.join(tmp, "acc_sym_out")
+            ok_cnt, failed = wecom_crypto.decrypt_account(
+                acc, acc_out, {"db_key": raw_key.hex()}, verbose=False
+            )
+            self.assertEqual(ok_cnt, 1)
+            self.assertEqual(failed, [])
+            self.assertFalse(os.path.exists(os.path.join(acc_out, "data", "sym_secret.db")))
+            self.assertTrue(os.path.exists(os.path.join(acc_out, "data", "normal.db")))
+
+            # 4) 活库主库 stat 变动：首次变动触发重试，次轮稳定则成功合并 WAL
+            real_stat = os.stat
+            stat_calls = {"n": 0}
+
+            def stat_flaky_once(path, *args, **kwargs):
+                st = real_stat(path, *args, **kwargs)
+                if path == enc_db and kwargs.get("follow_symlinks") is False:
+                    stat_calls["n"] += 1
+                    if stat_calls["n"] == 1:
+                        # 模拟首次应用 WAL 前主库 mtime 变动
+                        return os.stat_result(
+                            (st.st_mode, st.st_ino, st.st_dev, st.st_nlink, st.st_uid,
+                             st.st_gid, st.st_size, st.st_atime, st.st_mtime + 1, st.st_ctime)
+                        )
+                return st
+
+            with mock.patch("wxarchive.wecom.crypto.os.stat", side_effect=stat_flaky_once):
+                with warnings.catch_warnings(record=True) as caught_retry:
+                    warnings.simplefilter("always")
+                    st_r, wn_r = wecom_crypto.decrypt_file(enc_db, dec_db, raw_key, apply_wal=True)
+            self.assertEqual(st_r, "ok")
+            self.assertGreater(wn_r, 0)
+            self.assertEqual(caught_retry, [])
+            self.assertGreaterEqual(stat_calls["n"], 3)
+            dcon = sqlite3.connect(dec_db)
+            self.assertEqual(dcon.execute("SELECT COUNT(*) FROM t").fetchone()[0], 15)
+            dcon.close()
+
+            # 5) 活库主库 stat 持续变动（超过最多 2 次重试）：放弃 WAL 合并、发告警并安全回退主库
+            always_calls = {"n": 0}
+
+            def stat_always_changing(path, *args, **kwargs):
+                st = real_stat(path, *args, **kwargs)
+                if path == enc_db and kwargs.get("follow_symlinks") is False:
+                    always_calls["n"] += 1
+                    return os.stat_result(
+                        (st.st_mode, st.st_ino, st.st_dev, st.st_nlink, st.st_uid,
+                         st.st_gid, st.st_size, st.st_atime, st.st_mtime + always_calls["n"], st.st_ctime)
+                    )
+                return st
+
+            with mock.patch("wxarchive.wecom.crypto.os.stat", side_effect=stat_always_changing):
+                with warnings.catch_warnings(record=True) as caught_fb:
+                    warnings.simplefilter("always")
+                    st_f, wn_f = wecom_crypto.decrypt_file(enc_db, dec_db, raw_key, apply_wal=True)
+            self.assertEqual(st_f, "ok")
+            self.assertEqual(wn_f, 0)
+            self.assertEqual(always_calls["n"], 3)  # 初始 + 2 次重试
+            self.assertTrue(any("WAL" in str(w.message) for w in caught_fb))
+            self.assertEqual(Path(dec_db).read_bytes(), orig_bytes)
+            dcon = sqlite3.connect(dec_db)
+            self.assertEqual(dcon.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+            self.assertEqual(dcon.execute("SELECT COUNT(*) FROM t").fetchone()[0], 5)
+            dcon.close()
 
 
 class WeComBuilderDedupAndHealTest(unittest.TestCase):
