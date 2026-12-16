@@ -17,8 +17,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from wxarchive import cli, keycap, paths
+from wxarchive import archive as archive_mod
+from wxarchive import cli, keycap, paths, viewer
 from wxarchive.archive import SCHEMA
+from wxarchive.wecom import builder as wecom_builder
 from wxarchive.wecom import crypto as wecom_crypto
 from wxarchive.wecom import keycap as wecom_keycap
 from wxarchive.wecom.paths import WeComAccount
@@ -716,6 +718,7 @@ class CliRoutingAndArgsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             acc = SimpleNamespace(wxid="wxid_1", message_db="/fake/msg.db", db_storage="/fake/db")
             mock_builder = mock.MagicMock()
+            mock_builder.__enter__.return_value = mock_builder
             mock_builder.run.return_value = {"new": 1, "dup": 0, "media_ok": 0, "media_miss": 0, "media_skipped": 0}
             mock_builder.export_jsonl.return_value = 1
             mock_builder.export_markdown.return_value = 1
@@ -744,6 +747,7 @@ class CliRoutingAndArgsTest(unittest.TestCase):
             dec_dir.mkdir(parents=True)
             (dec_dir / "message.db").write_bytes(b"")
             mock_builder = mock.MagicMock()
+            mock_builder.__enter__.return_value = mock_builder
             mock_builder.run.return_value = {"new": 0, "dup": 0, "media_ok": 0, "media_miss": 0, "media_skipped": 0}
             mock_builder.export_jsonl.return_value = 0
             mock_builder.export_markdown.return_value = 0
@@ -817,6 +821,7 @@ class CliRoutingAndArgsTest(unittest.TestCase):
             # 2) decrypted/message 仅有 message_2.db（无 message_0.db）时，_wx_export 正常放行
             (dec_msg / "message_2.db").write_bytes(b"dec_shard2")
             mock_builder = mock.MagicMock()
+            mock_builder.__enter__.return_value = mock_builder
             mock_builder.run.return_value = {"new": 2, "dup": 0, "media_ok": 0, "media_miss": 0, "media_skipped": 0}
             mock_builder.export_jsonl.return_value = 2
             mock_builder.export_markdown.return_value = 1
@@ -868,10 +873,496 @@ class CliRoutingAndArgsTest(unittest.TestCase):
             args_none = SimpleNamespace(platform="wecom", workdir=vid_dir, wxid=None)
             self.assertEqual(cli._resolve_archive_base(args_none), os.path.abspath(vid_dir))
 
-            # -w 指向根目录且传 --vid：走 pick_account 拼接
+            # -w 指向根目录且传 --vid：离线优先命中本地 archive.db，不依赖 pick_account
             args_root = SimpleNamespace(platform="wecom", workdir=tmpdir, wxid="168885123456")
-            with mock.patch("wxarchive.cli.wecom_paths.pick_account", return_value=SimpleNamespace(vid="168885123456")):
+            with mock.patch("wxarchive.cli.wecom_paths.pick_account", side_effect=AssertionError("should not call pick_account")):
                 self.assertEqual(cli._resolve_archive_base(args_root), os.path.abspath(vid_dir))
+
+
+class CliHardeningAndAtomicWriteTest(unittest.TestCase):
+    """覆盖 Issue #56：NUL 拦截、CLI 容错、数值边界、离线企微路由与原子 0600/0700 写盘。"""
+
+    def _create_sample_archive(self, tmpdir: str, extra_rows=None, extra_sessions=None) -> str:
+        adb = os.path.join(tmpdir, "archive.db")
+        con = sqlite3.connect(adb)
+        con.executescript(SCHEMA)
+        sessions = extra_sessions or [
+            ("wxid_alice", "Alice", 2, 1700000000, 1700003600),
+            ("wxid_bob", "Bob", 1, 1700000100, 1700000100),
+        ]
+        for row in sessions:
+            con.execute(
+                "INSERT INTO sessions(talker, name, msg_count, first_ts, last_ts) VALUES(?,?,?,?,?)",
+                row,
+            )
+        rows = extra_rows or [
+            ("u1", "wxid_alice", "Alice", "wxid_alice", "Alice", 0, 1700000000, 1, "text", "foo hello", "", "", ""),
+            ("u2", "wxid_bob", "Bob", "wxid_bob", "Bob", 0, 1700000100, 1, "text", "bar world", "", "", ""),
+        ]
+        for uid, talker, tname, sender, sname, is_self, ts, ltype, kind, text, url, quoted, mpath in rows:
+            con.execute(
+                "INSERT INTO messages(uid, talker, talker_name, sender, sender_name, is_self, ts,"
+                " local_type, kind, text, url, quoted, media_path)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (uid, talker, tname, sender, sname, is_self, ts, ltype, kind, text, url, quoted, mpath),
+            )
+            fts_text = (text or "") + ("\n" + quoted if quoted else "")
+            con.execute("INSERT INTO msg_fts(text, talker_name, uid) VALUES(?,?,?)", (fts_text, tname or "", uid))
+        con.commit()
+        con.close()
+        return adb
+
+    def test_nul_byte_rejected_in_search_and_export_segment_markdown(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            adb = self._create_sample_archive(tmpdir)
+            for bad in ("\x00", "\x00\x00\x00", "\x00hello", "foo\x00NOTEXIST"):
+                buf = io.StringIO()
+                args = SimpleNamespace(platform="wechat", workdir=tmpdir, wxid=None, keyword=bad, limit=30)
+                with contextlib.redirect_stdout(buf):
+                    rc = cli.cmd_search(args)
+                self.assertEqual(rc, 1, msg=repr(bad))
+                self.assertIn("NUL", buf.getvalue())
+
+                with self.assertRaises(SystemExit) as ctx_kw:
+                    archive_mod.export_segment_markdown(
+                        adb, tmpdir, os.path.join(tmpdir, "out_kw.md"), keyword=bad, copy_media=False
+                    )
+                self.assertIn("NUL", str(ctx_kw.exception))
+
+                with self.assertRaises(SystemExit) as ctx_tk:
+                    archive_mod.export_segment_markdown(
+                        adb, tmpdir, os.path.join(tmpdir, "out_tk.md"), talker=bad, copy_media=False
+                    )
+                self.assertIn("NUL", str(ctx_tk.exception))
+
+    def test_load_keys_and_save_keys_security_and_backup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # 1) symlink keys.json：load_keys 与 save_keys 均拒绝
+            ext_file = os.path.join(tmpdir, "outside.json")
+            Path(ext_file).write_text('{"k": 1}', encoding="utf-8")
+            work_sym = os.path.join(tmpdir, "w_sym")
+            os.makedirs(work_sym)
+            os.symlink(ext_file, os.path.join(work_sym, "keys.json"))
+            with self.assertRaises(SystemExit):
+                cli.load_keys(work_sym)
+            with self.assertRaises(SystemExit):
+                cli.save_keys(work_sym, {"wxid_1": {"db_key": "aa" * 32}})
+            self.assertEqual(Path(ext_file).read_text(encoding="utf-8"), '{"k": 1}')
+
+            # 2) 目录型 keys.json：load_keys 与 save_keys 均拒绝
+            work_dir = os.path.join(tmpdir, "w_dir")
+            os.makedirs(os.path.join(work_dir, "keys.json"))
+            with self.assertRaises(SystemExit):
+                cli.load_keys(work_dir)
+            with self.assertRaises(SystemExit):
+                cli.save_keys(work_dir, {"wxid_1": {"db_key": "aa" * 32}})
+
+            # 3) 损坏 JSON 与非 dict JSON：load_keys 告警并返回 {}；save_keys 覆盖前自动生成 0o600 备份
+            work_bad = os.path.join(tmpdir, "w_bad")
+            os.makedirs(work_bad)
+            kp = Path(work_bad) / "keys.json"
+            kp.write_text("{corrupt json", encoding="utf-8")
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                self.assertEqual(cli.load_keys(work_bad), {})
+            self.assertIn("告警", buf.getvalue())
+
+            buf2 = io.StringIO()
+            with contextlib.redirect_stdout(buf2):
+                cli.save_keys(work_bad, {"wxid_1": {"db_key": "ab" * 32, "kdf_rounds": 256000}})
+            baks = [p for p in Path(work_bad).iterdir() if p.name.startswith("keys.json.bak.")]
+            self.assertEqual(len(baks), 1)
+            self.assertEqual(stat.S_IMODE(baks[0].stat().st_mode), 0o600)
+            self.assertEqual(baks[0].read_text(encoding="utf-8"), "{corrupt json")
+            self.assertIn("备份", buf2.getvalue())
+
+            # 非 dict 顶层同样容错并备份
+            kp.write_text("[1, 2, 3]", encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.load_keys(work_bad), {})
+                cli.save_keys(work_bad, {"wxid_2": {"db_key": "cd" * 32}})
+            baks2 = [p for p in Path(work_bad).iterdir() if p.name.startswith("keys.json.bak.")]
+            self.assertEqual(len(baks2), 2)
+
+            # 4) _parse_wx_key_record 对非 dict、非法 db_key、非法 kdf_rounds 容错
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertIsNone(cli._parse_wx_key_record("not-a-dict"))
+                self.assertIsNone(cli._parse_wx_key_record({"db_key": "zz" * 32}))
+                self.assertIsNone(cli._parse_wx_key_record({"db_key": "aa" * 16}))
+                parsed_bool = cli._parse_wx_key_record({"db_key": "aa" * 32, "kdf_rounds": True})
+                parsed_neg = cli._parse_wx_key_record({"db_key": "aa" * 32, "kdf_rounds": -5})
+            self.assertIsNotNone(parsed_bool)
+            self.assertEqual(parsed_bool[1], 256000)
+            self.assertIsNotNone(parsed_neg)
+            self.assertEqual(parsed_neg[1], 256000)
+
+    def test_wx_run_aborts_when_decrypt_ok_zero(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cli.save_keys(tmpdir, {"wxid_1": {"db_key": "11" * 32, "kdf_rounds": 256000}})
+            acc = SimpleNamespace(wxid="wxid_1", message_db="/fake/msg.db", db_storage="/fake/db")
+            buf = io.StringIO()
+            with (
+                mock.patch("wxarchive.cli.paths.pick_account", return_value=acc),
+                mock.patch("wxarchive.cli.sqlcipher.test_key", return_value=True),
+                mock.patch("wxarchive.cli.sqlcipher.decrypt_storage", return_value=(0, [("msg.db", "bad")])),
+                mock.patch("wxarchive.cli.archive_mod.Builder") as m_builder,
+                contextlib.redirect_stdout(buf),
+            ):
+                rc = cli.main(["--workdir", tmpdir, "run", "--no-capture"])
+            self.assertEqual(rc, 1)
+            m_builder.assert_not_called()
+            self.assertIn("解密失败", buf.getvalue())
+
+    def test_cmd_list_and_search_handle_extreme_ms_null_zero_timestamps_and_strip_ansi(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sessions = [
+                ("wxid_bad_ts", "\x1b[31m红名\x1b[0m\r\x07\x9b2J", None, 10 ** 18, 1700000000000),
+                ("wxid_null_ts", "\x1b]0;title\x07Null名", 2, None, 0),
+            ]
+            rows = [
+                (
+                    "u_huge", "wxid_bad_ts", "\x1b[31m群\x1b[0m", "s1", "\x1b]0;hack\x07张三\r",
+                    0, 10 ** 18, 1, "text", "测试\x1b[2J正文\x85清理", "", "引用\x1b[32m绿色\x1b[0m", "media/a\x07.png",
+                ),
+                ("u_ms", "wxid_bad_ts", "毫秒群", "s2", "李四", 0, 1700000000000, 1, "text", "测试毫秒时间戳", "", "", ""),
+                ("u_null", "wxid_null_ts", "空时间群", "s3", "王五", 0, None, 1, "text", "测试空时间戳", "", "", ""),
+                ("u_zero", "wxid_null_ts", "零时间群", "s4", "赵六", 0, 0, 1, "text", "测试零时间戳", "", "", ""),
+            ]
+            self._create_sample_archive(tmpdir, extra_rows=rows, extra_sessions=sessions)
+
+            expected_day = archive_mod._safe_fmt_ts(1700000000, "%Y-%m-%d")
+
+            buf_list = io.StringIO()
+            with contextlib.redirect_stdout(buf_list):
+                rc_list = cli.cmd_list(SimpleNamespace(platform="wechat", workdir=tmpdir, wxid=None))
+            self.assertEqual(rc_list, 0)
+            out_list = buf_list.getvalue()
+            self.assertIn("未知", out_list)
+            self.assertIn(expected_day, out_list)
+            self.assertNotIn("\x1b", out_list)
+            self.assertNotIn("\r", out_list)
+            self.assertNotIn("\x07", out_list)
+            self.assertNotIn("\x9b", out_list)
+            self.assertNotIn("2J", out_list)
+
+            buf_search = io.StringIO()
+            with contextlib.redirect_stdout(buf_search):
+                rc_s = cli.cmd_search(SimpleNamespace(platform="wechat", workdir=tmpdir, wxid=None, keyword="测试", limit=30))
+            self.assertEqual(rc_s, 0)
+            out_s = buf_search.getvalue()
+            self.assertIn("共 4 条", out_s)
+            self.assertNotIn("[None]", out_s)
+            self.assertIn("[未知]", out_s)
+            self.assertIn(expected_day, out_s)
+            self.assertNotIn("\x1b", out_s)
+            self.assertNotIn("\r", out_s)
+            self.assertNotIn("\x07", out_s)
+            self.assertNotIn("\x85", out_s)
+
+            # 歧义会话提示同样剥离 ANSI
+            adb = os.path.join(tmpdir, "archive.db")
+            con = sqlite3.connect(adb)
+            con.execute("INSERT INTO sessions(talker, name, msg_count, first_ts, last_ts) VALUES(?,?,?,?,?)",
+                        ("dup_1", "\x1b[31m项目群A\x1b[0m", 1, 1700000000, 1700000000))
+            con.execute("INSERT INTO sessions(talker, name, msg_count, first_ts, last_ts) VALUES(?,?,?,?,?)",
+                        ("dup_2", "\x1b]0;x\x07项目群B", 1, 1700000000, 1700000000))
+            con.commit()
+            con.close()
+            with self.assertRaises(SystemExit) as ctx_amb:
+                archive_mod.export_segment_markdown(adb, tmpdir, os.path.join(tmpdir, "amb.md"), talker="项目群")
+            self.assertNotIn("\x1b", str(ctx_amb.exception))
+            self.assertIn("项目群A", str(ctx_amb.exception))
+
+    def test_corrupt_archive_db_and_cmd_md_path_conflicts_friendly_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            adb = Path(tmpdir) / "archive.db"
+            adb.write_bytes(b"not a sqlite db at all")
+
+            buf_doc = io.StringIO()
+            with contextlib.redirect_stdout(buf_doc):
+                cli._print_archive_summary(str(adb))
+            self.assertIn("无法读取", buf_doc.getvalue())
+
+            for fn, ns in (
+                (cli.cmd_list, SimpleNamespace(platform="wechat", workdir=tmpdir, wxid=None)),
+                (cli.cmd_search, SimpleNamespace(platform="wechat", workdir=tmpdir, wxid=None, keyword="a", limit=10)),
+                (cli.cmd_md, SimpleNamespace(platform="wechat", workdir=tmpdir, wxid=None, talker=None,
+                                             date_from=None, date_to=None, keyword=None, out=None, no_copy_media=False)),
+            ):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = fn(ns)
+                self.assertEqual(rc, 1)
+                self.assertIn("无法读取", buf.getvalue())
+
+            # 重建合法库，测 --out 文件/目录及 <media_sub> 冲突
+            adb.unlink()
+            self._create_sample_archive(tmpdir)
+
+            # 1) out 不以 .md 结尾但指向普通文件
+            existing_file = os.path.join(tmpdir, "already_file")
+            Path(existing_file).write_text("hi", encoding="utf-8")
+            buf1 = io.StringIO()
+            with contextlib.redirect_stdout(buf1):
+                rc1 = cli.cmd_md(SimpleNamespace(
+                    platform="wechat", workdir=tmpdir, wxid=None, talker=None,
+                    date_from=None, date_to=None, keyword=None, out=existing_file, no_copy_media=False,
+                ))
+            self.assertEqual(rc1, 1)
+            self.assertIn("不是目录", buf1.getvalue())
+
+            # 2) out 以 .md 结尾但指向已有目录
+            existing_md_dir = os.path.join(tmpdir, "dir_named.md")
+            os.makedirs(existing_md_dir)
+            buf2 = io.StringIO()
+            with contextlib.redirect_stdout(buf2):
+                rc2 = cli.cmd_md(SimpleNamespace(
+                    platform="wechat", workdir=tmpdir, wxid=None, talker=None,
+                    date_from=None, date_to=None, keyword=None, out=existing_md_dir, no_copy_media=False,
+                ))
+            self.assertEqual(rc2, 1)
+            self.assertIn("目录", buf2.getvalue())
+
+            # 3) out 为目录但其下 chat.md 已是目录
+            dir_with_chat_dir = os.path.join(tmpdir, "bundle_bad_chat")
+            os.makedirs(os.path.join(dir_with_chat_dir, "chat.md"))
+            buf3 = io.StringIO()
+            with contextlib.redirect_stdout(buf3):
+                rc3 = cli.cmd_md(SimpleNamespace(
+                    platform="wechat", workdir=tmpdir, wxid=None, talker=None,
+                    date_from=None, date_to=None, keyword=None, out=dir_with_chat_dir, no_copy_media=False,
+                ))
+            self.assertEqual(rc3, 1)
+            self.assertIn("目录", buf3.getvalue())
+
+            # 4) copy_media=True 时 <media_sub> 已是普通文件
+            bundle_bad_media = os.path.join(tmpdir, "bundle_bad_media")
+            os.makedirs(bundle_bad_media)
+            Path(bundle_bad_media, "media").write_text("file", encoding="utf-8")
+            buf4 = io.StringIO()
+            with contextlib.redirect_stdout(buf4):
+                rc4 = cli.cmd_md(SimpleNamespace(
+                    platform="wechat", workdir=tmpdir, wxid=None, talker=None,
+                    date_from=None, date_to=None, keyword=None, out=bundle_bad_media, no_copy_media=False,
+                ))
+            self.assertEqual(rc4, 1)
+            self.assertIn("不是目录", buf4.getvalue())
+
+    def test_build_parser_numeric_bounds_and_max_media_mb_zero_unlimited(self) -> None:
+        parser = cli.build_parser()
+        invalid_argvs = [
+            ["search", "hi", "--limit", "0"],
+            ["search", "hi", "--limit", "-1"],
+            ["key", "--seconds", "0"],
+            ["run", "--seconds", "-60"],
+            ["export", "--viewer-limit", "-1"],
+            ["key", "--max-dump-mb", "-5"],
+            ["export", "--max-media-mb", "-1"],
+            ["run", "--max-media-mb", "-2"],
+        ]
+        for argv in invalid_argvs:
+            with contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit, msg=repr(argv)) as ctx:
+                    parser.parse_args(argv)
+            self.assertEqual(ctx.exception.code, 2, msg=repr(argv))
+
+        ns = parser.parse_args(["export", "--max-media-mb", "0", "--viewer-limit", "0"])
+        self.assertEqual(ns.max_media_mb, 0)
+        self.assertEqual(ns.viewer_limit, 0)
+
+        # 验证双端 Builder 对 max_media_mb < 0 抛 ValueError，对 0 不限体积全拷贝
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            acc_wx = paths.Account(root=str(base / "wx_acc"), container=str(base), wxid="wxid_u")
+            with self.assertRaises(ValueError):
+                archive_mod.Builder(acc_wx, str(base / "dec"), str(base / "out"), str(base / "out" / "a.db"), max_media_mb=-1)
+
+            # 个人微信 Builder max_media_mb=0 拷贝非空文件不跳过
+            file_dir = base / "wx_acc" / "msg" / "file" / "2023-11"
+            file_dir.mkdir(parents=True)
+            sample_doc = file_dir / "report.pdf"
+            sample_doc.write_bytes(b"PDF" * 100)
+            with archive_mod.Builder(acc_wx, str(base / "dec"), str(base / "out"),
+                                     str(base / "out" / "archive.db"), max_media_mb=0) as b_wx:
+                rel, src = b_wx._save_file("Msg_a:1", 1700000000, "report.pdf")
+                self.assertTrue(rel)
+                self.assertEqual(b_wx.stats["media_skipped"], 0)
+
+            # 企业微信 WeComBuilder max_media_mb < 0 报错，0 不限体积全拷贝
+            wc_root = base / "wc_data" / "1688850000000001"
+            wc_cache = wc_root / "Caches" / "Files" / "2023-11"
+            wc_cache.mkdir(parents=True)
+            wc_file = wc_cache / "spec.pdf"
+            wc_file.write_bytes(b"WECOM" * 100)
+            acc_wc = WeComAccount(
+                vid="1688850000000001", container=str(base), data_root=str(wc_root),
+                profile_id="", profile_dir="",
+            )
+            with self.assertRaises(ValueError):
+                wecom_builder.WeComBuilder(acc_wc, str(base / "wc_dec"), str(base / "wc_out"),
+                                           str(base / "wc_out" / "a.db"), max_media_mb=-1)
+            with wecom_builder.WeComBuilder(acc_wc, str(base / "wc_dec"), str(base / "wc_out"),
+                                            str(base / "wc_out" / "archive.db"), max_media_mb=0) as b_wc:
+                with mock.patch.object(b_wc.media_index, "resolve", return_value=str(wc_file)):
+                    rel_wc, _src_wc = b_wc._save_media_meta(
+                        "u1", {"name": "spec.pdf", "size": wc_file.stat().st_size, "hashes": [], "kind": "file"}, 1700000000,
+                    )
+                self.assertTrue(rel_wc)
+                self.assertEqual(b_wc.stats["media_skipped"], 0)
+
+    def test_wecom_resolve_archive_base_offline_vid_rejects_traversal_and_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir) / "wecom_root"
+            root.mkdir()
+            # 1) 拒绝 ../evil 等非法 vid
+            for bad_vid in ("../evil", "a/b", "a\\b", "..", ".", "bad\x00vid"):
+                with self.assertRaises(SystemExit, msg=repr(bad_vid)):
+                    cli._resolve_archive_base(SimpleNamespace(platform="wecom", workdir=str(root), wxid=bad_vid))
+
+            # 2) 外部恶意库与软链目录 / 软链 archive.db 必须被跳过
+            outside = Path(tmpdir) / "outside_acc"
+            outside.mkdir()
+            self._create_sample_archive(str(outside))
+            os.symlink(str(outside), str(root / "sym_dir"))
+
+            real_with_sym_db = root / "sym_db_acc"
+            real_with_sym_db.mkdir()
+            os.symlink(str(outside / "archive.db"), str(real_with_sym_db / "archive.db"))
+
+            # 真实有效账号
+            good_acc = root / "168885999999"
+            good_acc.mkdir()
+            self._create_sample_archive(str(good_acc))
+
+            # 无 --vid 时自动扫描必须跳过 sym_dir 和 sym_db_acc，仅选中 good_acc
+            chosen = cli._resolve_archive_base(SimpleNamespace(platform="wecom", workdir=str(root), wxid=None))
+            self.assertEqual(chosen, os.path.abspath(str(good_acc)))
+
+            # 指定 --vid 指向软链目录时不直接离线命中，回退 pick_account
+            with mock.patch("wxarchive.cli.wecom_paths.pick_account", side_effect=SystemExit("fallback")) as m_pick:
+                with self.assertRaises(SystemExit):
+                    cli._resolve_archive_base(SimpleNamespace(platform="wecom", workdir=str(root), wxid="sym_dir"))
+                m_pick.assert_called_once()
+
+    def test_atomic_0600_writes_symlink_protection_existing_parent_perm_expanduser_and_md_tag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            out_dir = base / "wx_out"
+            out_dir.mkdir(mode=0o755)
+            os.chmod(out_dir, 0o755)
+            adb = out_dir / "archive.db"
+            acc_wx = paths.Account(root=str(base / "wx_acc"), container=str(base), wxid="wxid_p")
+
+            # 1) archive.db 新建为 0o600，且拒绝软链 archive.db
+            with archive_mod.Builder(acc_wx, str(base / "dec"), str(out_dir), str(adb)) as b:
+                b.cur.execute(
+                    "INSERT INTO sessions(talker, name, msg_count, first_ts, last_ts) VALUES(?,?,?,?,?)",
+                    ("wxid_a", "Alice", 1, 1700000000, 1700000000),
+                )
+                b.cur.execute(
+                    "INSERT INTO messages(uid, talker, talker_name, sender, sender_name, is_self, ts,"
+                    " local_type, kind, text, url, quoted, media_path)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    ("u1", "wxid_a", "Alice", "wxid_a", "Alice", 0, 1700000000, 1, "text", "hello", "", "", ""),
+                )
+                b.con.commit()
+                b.export_jsonl(str(out_dir / "export.jsonl"))
+                b.export_markdown(str(out_dir / "chats.md"))
+            viewer.build(str(adb), str(out_dir / "index.html"))
+
+            for fpath in (adb, out_dir / "export.jsonl", out_dir / "chats.md", out_dir / "index.html"):
+                self.assertEqual(stat.S_IMODE(fpath.stat().st_mode), 0o600, msg=str(fpath))
+
+            # 企业微信 chats.md 与 archive.db 同样为 0o600
+            wc_out = base / "wc_out"
+            wc_adb = wc_out / "archive.db"
+            acc_wc = WeComAccount(
+                vid="1688850000000002", container=str(base), data_root=str(base / "wc_d"),
+                profile_id="", profile_dir="",
+            )
+            with wecom_builder.WeComBuilder(acc_wc, str(base / "wc_dec"), str(wc_out), str(wc_adb)) as bwc:
+                bwc.export_markdown(str(wc_out / "chats.md"))
+            self.assertEqual(stat.S_IMODE(wc_adb.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE((wc_out / "chats.md").stat().st_mode), 0o600)
+
+            # 2) 防软链覆写：archive.db / index.html / export.jsonl / chats.md / chat.md
+            victim = base / "victim.txt"
+            victim.write_text("KEEP_ME", encoding="utf-8")
+            sym_db = base / "sym_archive.db"
+            os.symlink(victim, sym_db)
+            with self.assertRaises(OSError):
+                archive_mod.Builder(acc_wx, str(base / "dec"), str(out_dir), str(sym_db))
+            sym_html = out_dir / "sym.html"
+            os.symlink(victim, sym_html)
+            with self.assertRaises(OSError):
+                viewer.build(str(adb), str(sym_html))
+            sym_md = out_dir / "sym.md"
+            os.symlink(victim, sym_md)
+            with self.assertRaises(SystemExit):
+                archive_mod.export_segment_markdown(str(adb), str(out_dir), str(sym_md), copy_media=False)
+            self.assertEqual(victim.read_text(encoding="utf-8"), "KEEP_ME")
+
+            # 3) md -o <existing_dir>/notes.md 不修改既有父目录权限，且产物为 0o600
+            existing_parent = base / "user_desktop"
+            existing_parent.mkdir(mode=0o755)
+            os.chmod(existing_parent, 0o755)
+            notes_md = existing_parent / "notes.md"
+            archive_mod.export_segment_markdown(str(adb), str(out_dir), str(notes_md), copy_media=False)
+            self.assertEqual(stat.S_IMODE(existing_parent.stat().st_mode), 0o755)
+            self.assertEqual(stat.S_IMODE(notes_md.stat().st_mode), 0o600)
+
+            # 4) ~ 展开与 cmd_md 默认目录 _safe_name
+            fake_home = base / "fake_home"
+            fake_home.mkdir()
+            with mock.patch.dict(os.environ, {"HOME": str(fake_home)}):
+                wd = cli.workdir("~/my_wx_work")
+                self.assertEqual(wd, os.path.abspath(str(fake_home / "my_wx_work")))
+                self.assertEqual(stat.S_IMODE(Path(wd).stat().st_mode), 0o700)
+                self.assertEqual(stat.S_IMODE((Path(wd) / "decrypted").stat().st_mode), 0o700)
+                self.assertEqual(stat.S_IMODE((Path(wd) / "media").stat().st_mode), 0o700)
+
+                shutil.copy2(str(adb), os.path.join(wd, "archive.db"))
+                buf_md = io.StringIO()
+                with contextlib.redirect_stdout(buf_md):
+                    rc_md = cli.cmd_md(SimpleNamespace(
+                        platform="wechat", workdir="~/my_wx_work", wxid=None,
+                        talker="Alice", date_from=None, date_to=None, keyword=None,
+                        out="~/md_tilde_out.md", no_copy_media=True,
+                    ))
+                self.assertEqual(rc_md, 0)
+                tilde_md = fake_home / "md_tilde_out.md"
+                self.assertTrue(tilde_md.is_file())
+                self.assertEqual(stat.S_IMODE(tilde_md.stat().st_mode), 0o600)
+
+                # 默认目录 tag 使用 _safe_name（不含 .. 或特殊路径分隔）
+                con_t = sqlite3.connect(os.path.join(wd, "archive.db"))
+                con_t.execute("INSERT INTO sessions(talker, name, msg_count, first_ts, last_ts) VALUES(?,?,?,?,?)",
+                              ("t_evil", "../evil:name", 1, 1700000000, 1700000000))
+                con_t.execute(
+                    "INSERT INTO messages(uid, talker, talker_name, sender, sender_name, is_self, ts,"
+                    " local_type, kind, text, url, quoted, media_path)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    ("u_e", "t_evil", "../evil:name", "t_evil", "E", 0, 1700000000, 1, "text", "hi", "", "", ""),
+                )
+                con_t.commit()
+                con_t.close()
+                buf_def = io.StringIO()
+                with contextlib.redirect_stdout(buf_def):
+                    rc_def = cli.cmd_md(SimpleNamespace(
+                        platform="wechat", workdir="~/my_wx_work", wxid=None,
+                        talker="../evil:name", date_from=None, date_to=None, keyword=None,
+                        out=None, no_copy_media=True,
+                    ))
+                self.assertEqual(rc_def, 0)
+                md_exports = Path(wd) / "md_exports"
+                self.assertEqual(stat.S_IMODE(md_exports.stat().st_mode), 0o700)
+                sub_dirs = list(md_exports.iterdir())
+                self.assertEqual(len(sub_dirs), 1)
+                expected_tag = archive_mod._safe_name("../evil:name", limit=24)
+                self.assertTrue(sub_dirs[0].name.startswith(expected_tag + "_"))
+                self.assertNotIn(":", sub_dirs[0].name)
+                self.assertEqual(stat.S_IMODE(sub_dirs[0].stat().st_mode), 0o700)
+                self.assertEqual(stat.S_IMODE((sub_dirs[0] / "chat.md").stat().st_mode), 0o600)
 
 
 if __name__ == "__main__":

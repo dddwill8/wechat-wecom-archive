@@ -13,6 +13,7 @@
 """
 from __future__ import annotations
 
+import contextlib
 import datetime
 import filecmp
 import hashlib
@@ -22,6 +23,7 @@ import os
 import re
 import sqlite3
 import stat
+import tempfile
 from typing import Dict, List, Optional, Set, Tuple
 import urllib.parse
 
@@ -38,6 +40,113 @@ MAX_UNZSTD_BYTES = 16 * 1024 * 1024
 _MAX_RECORD_DEPTH = 16
 DIRECT_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".webp"}
 _MSG_TABLE_RE = re.compile(r"^Msg_[0-9a-fA-F]{32}$")
+_ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_ANSI_CSI_RE = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]")
+_ANSI_ESC_RE = re.compile(r"\x1b[@-Z\\-_]")
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def sanitize_terminal_text(s) -> str:
+    """剥离终端输出中的 ANSI CSI/OSC/ESC 序列、C1 控制符及危险 C0 控制符（含 \\r / \\x07）。"""
+    if s is None:
+        return ""
+    text = str(s)
+    text = _ANSI_OSC_RE.sub("", text)
+    text = _ANSI_CSI_RE.sub("", text)
+    text = _ANSI_ESC_RE.sub("", text)
+    text = _CTRL_CHARS_RE.sub("", text)
+    return text
+
+
+def ensure_dir_0700(path: str, chmod_if_existing: bool = False) -> bool:
+    """确保目录存在：仅对本次新创建的目录（及允许收敛的专属目录）设置 0o700，严禁修改既有父目录权限。"""
+    abs_p = os.path.abspath(os.path.expanduser(path))
+    if os.path.islink(abs_p):
+        return False
+    if os.path.isdir(abs_p):
+        if chmod_if_existing:
+            try:
+                os.chmod(abs_p, 0o700)
+            except OSError:
+                pass
+        return False
+    missing: List[str] = []
+    cur = abs_p
+    while cur and not os.path.lexists(cur):
+        missing.append(cur)
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    os.makedirs(abs_p, mode=0o700, exist_ok=True)
+    for d in reversed(missing):
+        if not os.path.islink(d) and os.path.isdir(d):
+            try:
+                os.chmod(d, 0o700)
+            except OSError:
+                pass
+    return True
+
+
+@contextlib.contextmanager
+def atomic_write_file(path: str, mode: int = 0o600, encoding: str = "utf-8"):
+    """同目录独占临时文件 + 0o600 + flush/fsync + os.replace 原子写盘，拒绝覆盖软链接与目录。"""
+    abs_path = os.path.abspath(os.path.expanduser(path))
+    if os.path.islink(abs_path):
+        raise OSError("拒绝覆盖软链接文件：%s" % abs_path)
+    if os.path.isdir(abs_path):
+        raise IsADirectoryError("目标路径已是目录：%s" % abs_path)
+    parent = os.path.dirname(abs_path) or "."
+    ensure_dir_0700(parent, chmod_if_existing=False)
+    fd, tmp_path = tempfile.mkstemp(
+        dir=parent,
+        prefix=".%s-" % (os.path.basename(abs_path) or "out"),
+        suffix=".tmp",
+    )
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding=encoding) as f:
+            fd = -1
+            yield f
+            f.flush()
+            os.fsync(f.fileno())
+        if os.path.islink(abs_path):
+            raise OSError("拒绝覆盖软链接文件：%s" % abs_path)
+        os.replace(tmp_path, abs_path)
+    except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _prepare_archive_db_path(archive_db: str) -> str:
+    """校验 archive.db 非软链非目录；新建时以 0o600 独占预创建以消除权限窗口。"""
+    abs_db = os.path.abspath(os.path.expanduser(archive_db))
+    if os.path.islink(abs_db):
+        raise OSError("归档数据库路径不能为软链接：%s" % abs_db)
+    if os.path.isdir(abs_db):
+        raise IsADirectoryError("归档数据库路径不能为目录：%s" % abs_db)
+    parent = os.path.dirname(abs_db) or "."
+    ensure_dir_0700(parent, chmod_if_existing=False)
+    if not os.path.exists(abs_db):
+        try:
+            fd = os.open(abs_db, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+        except FileExistsError:
+            if os.path.islink(abs_db):
+                raise OSError("归档数据库路径不能为软链接：%s" % abs_db)
+        else:
+            try:
+                os.fchmod(fd, 0o600)
+            finally:
+                os.close(fd)
+    return abs_db
 
 
 def _quote_ident(ident: str) -> str:
@@ -258,11 +367,15 @@ def _escape_like(s: str) -> str:
 
 
 def _format_ambiguous_talker_error(talker: str, sessions: List[sqlite3.Row]) -> str:
+    safe_talker = sanitize_terminal_text(talker).replace("\n", " ")
     cands = "\n".join(
-        "  - %s (%s)" % (r["talker"], r["name"] or r["talker"])
+        "  - %s (%s)" % (
+            sanitize_terminal_text(r["talker"]).replace("\n", " "),
+            sanitize_terminal_text(r["name"] or r["talker"]).replace("\n", " "),
+        )
         for r in sessions
     )
-    return "匹配到多个会话（%s），请改用精确 talker ID 指定：\n%s" % (talker, cands)
+    return "匹配到多个会话（%s），请改用精确 talker ID 指定：\n%s" % (safe_talker, cands)
 
 
 def _safe_name(s: str, limit: int = 40) -> str:
@@ -329,14 +442,16 @@ def ensure_fts_aligned(cur: sqlite3.Cursor) -> bool:
 class Builder:
     def __init__(self, account, decrypted_dir: str, out_dir: str,
                  archive_db: str, media_key=None, max_media_mb: int = 50):
+        if isinstance(max_media_mb, bool) or not isinstance(max_media_mb, int) or max_media_mb < 0:
+            raise ValueError("max_media_mb 必须为 >= 0 的整数，收到：%r" % (max_media_mb,))
         self.account = account
-        self.dec = decrypted_dir
-        self.out_dir = out_dir
-        self.media_dir = os.path.join(out_dir, "media")
-        self.db_path = archive_db
+        self.dec = os.path.expanduser(decrypted_dir)
+        self.out_dir = os.path.expanduser(out_dir)
+        self.media_dir = os.path.join(self.out_dir, "media")
+        self.db_path = _prepare_archive_db_path(archive_db)
         self.key = media_key
         self._closed = True
-        self.con = sqlite3.connect(archive_db)
+        self.con = sqlite3.connect(self.db_path)
         self._closed = False
         try:
             self.con.executescript(SCHEMA)
@@ -565,7 +680,7 @@ class Builder:
             src_size = os.path.getsize(src)
         except OSError:
             return None, ""
-        if src_size > self.max_media_bytes:
+        if self.max_media_bytes > 0 and src_size > self.max_media_bytes:
             self.stats["media_skipped"] += 1
             return None, src
         stem, ext = os.path.splitext(os.path.basename(src))
@@ -584,7 +699,7 @@ class Builder:
             src_size = os.path.getsize(src)
         except OSError:
             return None, ""
-        if src_size > self.max_media_bytes:
+        if self.max_media_bytes > 0 and src_size > self.max_media_bytes:
             self.stats["media_skipped"] += 1
             return None, src
         name = "%s_%s" % (_uid_tag(uid), _safe_filename(title, 60))
@@ -746,7 +861,7 @@ class Builder:
                                 if src_size < 0:
                                     if old_mpath:
                                         it["media_path"] = old_mpath
-                                elif src_size > self.max_media_bytes:
+                                elif self.max_media_bytes > 0 and src_size > self.max_media_bytes:
                                     self.stats["media_skipped"] += 1
                                     if old_mpath:
                                         it["media_path"] = old_mpath
@@ -786,7 +901,7 @@ class Builder:
                                 if src_size < 0:
                                     if old_mpath:
                                         it["media_path"] = old_mpath
-                                elif src_size > self.max_media_bytes:
+                                elif self.max_media_bytes > 0 and src_size > self.max_media_bytes:
                                     self.stats["media_skipped"] += 1
                                     if old_mpath:
                                         it["media_path"] = old_mpath
@@ -1246,8 +1361,7 @@ class Builder:
             q += " limit ?"
             params = (limit,)
         n = 0
-        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-        with open(path, "w", encoding="utf-8") as f:
+        with atomic_write_file(path, mode=0o600) as f:
             for row in self.con.execute(q, params):
                 rec = {
                     "uid": row[0], "talker": row[1], "talker_name": row[2],
@@ -1272,10 +1386,9 @@ class Builder:
 
     def export_markdown(self, path: str) -> int:
         """按会话导出可读的 markdown，方便直接归档或喂给别的工具。"""
-        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         sessions = list(self.con.execute(
             "select talker,name,msg_count,first_ts,last_ts from sessions order by last_ts desc"))
-        with open(path, "w", encoding="utf-8") as f:
+        with atomic_write_file(path, mode=0o600) as f:
             f.write("# 微信聊天归档\n\n")
             f.write("导出时间：%s\n\n" % datetime.datetime.now().strftime("%Y-%m-%d %H:%M"))
             for talker, name, cnt, first, last in sessions:
@@ -1394,8 +1507,14 @@ def export_segment_markdown(
     chat.md + media/（只拷贝本段用到的媒体）；若 out_path 以 .md 结尾，则在同目录建
     <stem>_media/ 存放本段媒体。
     """
-    con = _open_ro_sqlite(archive_db)
+    if talker is not None and "\x00" in talker:
+        raise SystemExit("会话筛选条件不能包含非法空字符（NUL）")
+    if keyword is not None and "\x00" in keyword:
+        raise SystemExit("关键词不能包含非法空字符（NUL）")
+
+    con = None
     try:
+        con = _open_ro_sqlite(archive_db)
         con.row_factory = sqlite3.Row
         cols = {r[1] for r in con.execute("pragma table_info(messages)")}
         has_extra = "extra" in cols
@@ -1423,7 +1542,8 @@ def export_segment_markdown(
                     (pat, pat),
                 ).fetchall()
                 if not sessions:
-                    raise SystemExit("找不到匹配的会话：%s（可先运行 list 查看会话名）" % talker)
+                    safe_tk = sanitize_terminal_text(talker).replace("\n", " ")
+                    raise SystemExit("找不到匹配的会话：%s（可先运行 list 查看会话名）" % safe_tk)
                 if len(sessions) > 1:
                     raise SystemExit(_format_ambiguous_talker_error(talker, sessions))
             matched_sessions = [dict(r) for r in sessions]
@@ -1450,24 +1570,43 @@ def export_segment_markdown(
             sql += " where " + " and ".join(where)
         sql += " order by ts asc"
         rows = [dict(r) for r in con.execute(sql, params).fetchall()]
+    except sqlite3.Error as exc:
+        raise SystemExit("归档数据库无法读取（%s）：%s" % (archive_db, exc))
     finally:
-        con.close()
+        if con is not None:
+            con.close()
 
     if not rows:
         raise SystemExit("所选条件下没有匹配的消息。")
 
-    out_abs = os.path.abspath(out_path)
+    out_abs = os.path.abspath(os.path.expanduser(out_path))
     if out_abs.lower().endswith(".md"):
+        if os.path.islink(out_abs):
+            raise SystemExit("输出文件不能为软链接：%s" % out_abs)
+        if os.path.isdir(out_abs):
+            raise SystemExit("输出路径是已有目录，无法写入 Markdown 文件：%s" % out_abs)
         md_file = out_abs
-        out_root = os.path.dirname(md_file)
+        out_root = os.path.dirname(md_file) or "."
+        if os.path.lexists(out_root) and not os.path.isdir(out_root):
+            raise SystemExit("输出父路径不是有效目录：%s" % out_root)
         stem = os.path.splitext(os.path.basename(md_file))[0]
         media_sub = stem + "_media"
     else:
+        if os.path.lexists(out_abs) and (os.path.islink(out_abs) or not os.path.isdir(out_abs)):
+            raise SystemExit("输出路径已存在且不是目录（或为软链接）：%s" % out_abs)
         out_root = out_abs
         md_file = os.path.join(out_root, "chat.md")
+        if os.path.islink(md_file):
+            raise SystemExit("目标 Markdown 文件不能为软链接：%s" % md_file)
+        if os.path.isdir(md_file):
+            raise SystemExit("目标 Markdown 路径已是目录，无法写入：%s" % md_file)
         media_sub = "media"
-    os.makedirs(out_root, exist_ok=True)
     media_dst_dir = os.path.join(out_root, media_sub)
+    if copy_media and os.path.lexists(media_dst_dir) and (
+        os.path.islink(media_dst_dir) or not os.path.isdir(media_dst_dir)
+    ):
+        raise SystemExit("媒体输出路径已存在且不是目录（或为软链接）：%s" % media_dst_dir)
+    ensure_dir_0700(out_root, chmod_if_existing=False)
 
     copied = 0
     copied_cache: Dict[str, str] = {}
@@ -1528,6 +1667,7 @@ def export_segment_markdown(
                 continue
             break
         try:
+            ensure_dir_0700(media_dst_dir, chmod_if_existing=False)
             media_mod.copy_media(src, media_dst_dir, cand_name)
         except (OSError, ValueError):
             return ""
@@ -1594,8 +1734,11 @@ def export_segment_markdown(
                 lines.append(md_media_line(mref))
                 lines.append("")
 
-    with open(md_file, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines).rstrip() + "\n")
+    try:
+        with atomic_write_file(md_file, mode=0o600) as f:
+            f.write("\n".join(lines).rstrip() + "\n")
+    except OSError as exc:
+        raise SystemExit("写入 Markdown 失败（%s）：%s" % (md_file, exc))
 
     return {"md": md_file, "messages": len(rows), "media": copied,
             "media_dir": media_dst_dir if (copy_media and copied) else ""}

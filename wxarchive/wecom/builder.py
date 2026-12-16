@@ -168,14 +168,16 @@ def _msg_fingerprint(
 class WeComBuilder:
     def __init__(self, account, decrypted_dir: str, out_dir: str,
                  archive_db: str, max_media_mb: int = 50):
+        if isinstance(max_media_mb, bool) or not isinstance(max_media_mb, int) or max_media_mb < 0:
+            raise ValueError("max_media_mb 必须为 >= 0 的整数，收到：%r" % (max_media_mb,))
         self.account = account
-        self.dec = decrypted_dir
-        self.out_dir = out_dir
-        self.media_dir = os.path.join(out_dir, "media")
-        self.db_path = archive_db
+        self.dec = os.path.expanduser(decrypted_dir)
+        self.out_dir = os.path.expanduser(out_dir)
+        self.media_dir = os.path.join(self.out_dir, "media")
+        self.db_path = archive_mod._prepare_archive_db_path(archive_db)
         self.warnings: List[str] = []
         self._closed = True
-        self.con = sqlite3.connect(archive_db)
+        self.con = sqlite3.connect(self.db_path)
         self._closed = False
         try:
             self.con.executescript(archive_mod.SCHEMA)
@@ -459,7 +461,7 @@ class WeComBuilder:
         if not src or not os.path.isfile(src):
             return "", ""
         sz = _safe_file_size(src)
-        if sz > self.max_media_bytes:
+        if self.max_media_bytes > 0 and sz > self.max_media_bytes:
             self.stats["media_skipped"] += 1
             return "", src
         out_name = wecom_media.normalize_target_filename(src, meta.get("name") or "", uid_tag)
@@ -1180,11 +1182,10 @@ class WeComBuilder:
         return archive_mod.Builder.export_jsonl(self, path, limit=limit)  # type: ignore[arg-type]
 
     def export_markdown(self, path: str) -> int:
-        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         sessions = list(self.con.execute(
             "SELECT talker, name, msg_count, first_ts, last_ts FROM sessions ORDER BY last_ts DESC"
         ))
-        with open(path, "w", encoding="utf-8") as f:
+        with archive_mod.atomic_write_file(path, mode=0o600) as f:
             f.write("# 企业微信聊天归档（账号 %s）\n\n" % self.account.vid)
             f.write("导出时间：%s\n\n" % datetime.datetime.now().strftime("%Y-%m-%d %H:%M"))
             for talker, name, cnt, first, last in sessions:
