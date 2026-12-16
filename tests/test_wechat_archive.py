@@ -753,6 +753,7 @@ class WechatArchiveTest(unittest.TestCase):
                 "INSERT INTO sessions(talker, name, msg_count, first_ts, last_ts)"
                 " VALUES('wxid_ghost', '幽灵会话', 5, 1767225000, 1767225100)"
             )
+            b1.con.commit()
             b1.close()
 
             b2 = Builder(acc, str(dec_dir), str(out_dir), str(archive_db))
@@ -1307,6 +1308,599 @@ class WechatArchiveTest(unittest.TestCase):
                 wx_paths.pick_account(wxid="wxid_a_b", container=str(special_c))
             self.assertIn("wxid_a_b_8a1e", str(cm_amb.exception))
             self.assertIn("wxid_a_b_9f00", str(cm_amb.exception))
+
+    def test_builder_init_failure_closes_connection_and_context_manager_idempotent(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            acc_root = base / "xwechat_files" / "wxid_me"
+            dec_dir = base / "decrypted"
+            out_dir = base / "out"
+            out_dir.mkdir(parents=True)
+            acc = Account(root=str(acc_root), container=tmp, wxid="wxid_me")
+
+            # 1) 损坏 DB 导致 __init__ 失败时自动关闭连接，不泄漏
+            bad_db = out_dir / "corrupt.db"
+            bad_db.write_bytes(b"NOT A SQLITE DATABASE HEADER" * 8)
+            opened_cons: list[sqlite3.Connection] = []
+            orig_connect = sqlite3.connect
+
+            def _track_connect(*args, **kwargs):
+                c = orig_connect(*args, **kwargs)
+                opened_cons.append(c)
+                return c
+
+            with mock.patch("wxarchive.archive.sqlite3.connect", side_effect=_track_connect):
+                with self.assertRaises(sqlite3.DatabaseError):
+                    Builder(acc, str(dec_dir), str(out_dir), str(bad_db))
+            self.assertEqual(len(opened_cons), 1)
+            with self.assertRaises(sqlite3.ProgrammingError):
+                opened_cons[0].execute("SELECT 1")
+
+            # 2) RecIndex 初始化异常时同样自动关闭连接
+            good_db = out_dir / "rec_fail.db"
+            opened_cons.clear()
+            with mock.patch("wxarchive.archive.sqlite3.connect", side_effect=_track_connect):
+                with mock.patch("wxarchive.media.RecIndex", side_effect=RuntimeError("boom rec")):
+                    with self.assertRaisesRegex(RuntimeError, "boom rec"):
+                        Builder(acc, str(dec_dir), str(out_dir), str(good_db))
+            self.assertEqual(len(opened_cons), 1)
+            with self.assertRaises(sqlite3.ProgrammingError):
+                opened_cons[0].execute("SELECT 1")
+
+            # 3) 旧库缺少 extra 列时，__init__ 迁移后立即 close() 仍保留 extra 列
+            legacy_db = out_dir / "legacy.db"
+            con = sqlite3.connect(str(legacy_db))
+            con.execute(
+                "CREATE TABLE messages("
+                "uid TEXT PRIMARY KEY, talker TEXT, talker_name TEXT, sender TEXT,"
+                "sender_name TEXT, is_self INTEGER DEFAULT 0, ts INTEGER, local_type INTEGER,"
+                "kind TEXT, text TEXT, url TEXT, quoted TEXT, media_path TEXT,"
+                "media_kind TEXT, src_table TEXT)"
+            )
+            con.commit()
+            con.close()
+
+            with Builder(acc, str(dec_dir), str(out_dir), str(legacy_db)) as b:
+                # 幂等 close：显式多次调用不抛异常
+                b.close()
+                b.close()
+            # __exit__ 再次调用 close() 也安全幂等
+
+            con2 = sqlite3.connect(str(legacy_db))
+            cols = {r[1] for r in con2.execute("PRAGMA table_info(messages)")}
+            con2.close()
+            self.assertIn("extra", cols)
+
+    def test_builder_run_rollback_preserves_db_and_old_media_on_failure(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            acc_root = base / "xwechat_files" / "wxid_me"
+            dec_dir = base / "decrypted"
+            out_dir = base / "out"
+            archive_db = out_dir / "archive.db"
+            out_dir.mkdir(parents=True)
+
+            acc = Account(root=str(acc_root), container=tmp, wxid="wxid_me")
+            talker = "wxid_rb"
+            tbl = "Msg_" + acc.md5(talker)
+            ts0 = 1767225600
+            month = media_mod._month_dir(ts0)
+            h_img = "11111111222222223333333344444444"
+            img_xml = f'<msg><img md5="{h_img}" /></msg>'
+
+            img_dir = Path(acc.attach_dir) / acc.md5(talker) / month / "Img"
+            img_dir.mkdir(parents=True, exist_ok=True)
+            thumb_jpg = b"\xff\xd8\xff\xe0\x00\x10JFIF" + b"\x00" * 32
+            (img_dir / f"{h_img}_t.dat").write_bytes(thumb_jpg)
+
+            _init_contact_db(
+                dec_dir / "contact" / "contact.db",
+                [("wxid_me", "", "Me"), (talker, "初始名", "Init")],
+            )
+            _init_session_db(dec_dir / "session" / "session.db", [talker])
+            _init_msg_db(
+                dec_dir / "message" / "message_0.db",
+                [(1, talker)],
+                tbl,
+                [(1, 10, 3, ts0, img_xml, b"", 0, 1)],
+            )
+
+            with Builder(acc, str(dec_dir), str(out_dir), str(archive_db)) as b1:
+                b1.run(verbose=False)
+
+            con = sqlite3.connect(str(archive_db))
+            old_mpath = con.execute("SELECT media_path FROM messages WHERE uid=?", (f"{tbl}:1",)).fetchone()[0]
+            con.close()
+            old_abs = out_dir / old_mpath
+            self.assertTrue(old_abs.is_file())
+
+            # 第二轮：更新联系人名 + 提供高清图（触发替换旧图）+ 新增一条消息，但在 _rebuild_sessions 中途抛异常
+            hd_png = b"\x89PNG\r\n\x1a\n" + b"H" * 128
+            (img_dir / f"{h_img}_h.dat").write_bytes(hd_png)
+            _init_contact_db(
+                dec_dir / "contact" / "contact.db",
+                [("wxid_me", "", "Me"), (talker, "变更后名", "New"), ("wxid_new", "新联系人", "N")],
+            )
+            _init_msg_db(
+                dec_dir / "message" / "message_0.db",
+                [(1, talker)],
+                tbl,
+                [
+                    (1, 10, 3, ts0, img_xml, b"", 0, 1),
+                    (2, 11, 1, ts0 + 60, "新消息不应提交", b"", 0, 1),
+                ],
+            )
+
+            b2 = Builder(acc, str(dec_dir), str(out_dir), str(archive_db))
+            try:
+                with mock.patch.object(b2, "_rebuild_sessions", side_effect=RuntimeError("mid-run crash")):
+                    with self.assertRaisesRegex(RuntimeError, "mid-run crash"):
+                        b2.run(verbose=False)
+            finally:
+                b2.close()
+
+            # 验证事务完全回滚：contacts / messages / sessions 均保持第一轮一致，且旧图未被提前删除
+            con = sqlite3.connect(str(archive_db))
+            contacts = con.execute("SELECT username, name FROM contacts ORDER BY username").fetchall()
+            msgs = con.execute("SELECT uid, media_path FROM messages ORDER BY uid").fetchall()
+            sessions = con.execute("SELECT talker, name, msg_count FROM sessions").fetchall()
+            con.close()
+            self.assertEqual(contacts, [("wxid_me", "Me"), (talker, "初始名")])
+            self.assertEqual(msgs, [(f"{tbl}:1", old_mpath)])
+            self.assertEqual(sessions, [(talker, "初始名", 1)])
+            self.assertTrue(old_abs.is_file())
+            self.assertEqual(old_abs.read_bytes(), thumb_jpg)
+
+    def test_builder_orphan_cleanup_apfs_case_equiv_revive_and_inode_replace(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            acc_root = base / "xwechat_files" / "wxid_me"
+            dec_dir = base / "decrypted"
+            out_dir = base / "out"
+            media_dir = out_dir / "media"
+            media_dir.mkdir(parents=True)
+            archive_db = out_dir / "archive.db"
+
+            acc = Account(root=str(acc_root), container=tmp, wxid="wxid_me")
+            talker = "wxid_ref"
+            tbl = "Msg_" + acc.md5(talker)
+            ts0 = 1767225600
+            month = media_mod._month_dir(ts0)
+            img_dir = Path(acc.attach_dir) / acc.md5(talker) / month / "Img"
+            img_dir.mkdir(parents=True, exist_ok=True)
+
+            h1 = "aaaa1111aaaa1111aaaa1111aaaa1111"
+            h2 = "bbbb2222bbbb2222bbbb2222bbbb2222"
+            h3 = "cccc3333cccc3333cccc3333cccc3333"
+            h4 = "dddd4444dddd4444dddd4444dddd4444"
+            h5 = "eeee5555eeee5555eeee5555eeee5555"
+
+            # 构造物理共享文件（APFS 大小写变体 & 等价路径）
+            shared_case = media_dir / "SharedCase.PNG"
+            shared_case.write_bytes(b"\x89PNG\r\n\x1a\n" + b"S" * 24)
+            # 检测当前文件系统是否大小写不敏感；若是大小写敏感则创建硬链接模拟同 inode 变体
+            case_variant_p = media_dir / "sharedcase.png"
+            if not case_variant_p.exists():
+                os.link(str(shared_case), str(case_variant_p))
+
+            equiv_file = media_dir / "equiv.jpg"
+            equiv_file.write_bytes(b"\xff\xd8\xff\xe0\x00\x10JFIF" + b"\x01" * 24)
+
+            revive_file = media_dir / "revive_me.jpg"
+            revive_file.write_bytes(b"\xff\xd8\xff\xe0\x00\x10JFIF" + b"\x02" * 24)
+
+            # 同名 os.replace 升级换 inode 目标文件
+            tag5 = f"{tbl[:16]}_5"
+            same_name_target = media_dir / f"{tag5}_{h5[:12]}.png"
+            same_name_target.write_bytes(b"\x89PNG\r\n\x1a\n" + b"O" * 16)
+            old_same_ino = os.lstat(str(same_name_target)).st_ino
+
+            # 候选源：
+            # h1 升级成新图（原指 media/SharedCase.PNG，另一条指 media/sharedcase.png）
+            (img_dir / f"{h1}_h.dat").write_bytes(b"\x89PNG\r\n\x1a\n" + b"1" * 96)
+            # h2 升级成新图（原指 ./media/equiv.jpg，另一条指 media//equiv.jpg）
+            (img_dir / f"{h2}_h.dat").write_bytes(b"\x89PNG\r\n\x1a\n" + b"2" * 96)
+            # h3 升级成新图（原指 media/revive_me.jpg），但同轮消息 4 新增又引用了 media/revive_me.jpg（先归零后复活）
+            (img_dir / f"{h3}_h.dat").write_bytes(b"\x89PNG\r\n\x1a\n" + b"3" * 96)
+            # h5 同名 os.replace 升级为更大 PNG（不带后缀的 h5.dat 产生同名 {tag5}_{h5[:12]}.png）
+            new_same_png = b"\x89PNG\r\n\x1a\n" + b"N" * 256
+            (img_dir / f"{h5}.dat").write_bytes(new_same_png)
+
+            _init_contact_db(
+                dec_dir / "contact" / "contact.db",
+                [("wxid_me", "", "Me"), (talker, "引用测试", "Ref")],
+            )
+            _init_session_db(dec_dir / "session" / "session.db", [talker])
+
+            # 预置历史 archive.db
+            con = sqlite3.connect(str(archive_db))
+            con.executescript(SCHEMA)
+            preset = [
+                (f"{tbl}:1", "media/SharedCase.PNG", f"{h1}_t.dat"),
+                (f"{tbl}:10", "media/sharedcase.png", f"{h1}_h.dat"),
+                (f"{tbl}:2", "./media/equiv.jpg", f"{h2}_t.dat"),
+                (f"{tbl}:20", "media//equiv.jpg", f"{h2}_h.dat"),
+                (f"{tbl}:3", "media/revive_me.jpg", f"{h3}_t.dat"),
+                (f"{tbl}:5", f"media/{same_name_target.name}", f"{h5}_t.dat"),
+            ]
+            for idx, (uid, mpath, msrc) in enumerate(preset, start=1):
+                con.execute(
+                    "INSERT INTO messages(uid,talker,talker_name,sender,sender_name,is_self,"
+                    "ts,local_type,kind,text,url,quoted,media_path,media_kind,src_table,extra)"
+                    " VALUES(?,?,?,?,?,0,?,3,'image','[图片]','','',?,'image',?,'')",
+                    (uid, talker, "引用测试", talker, "引用测试", ts0 + idx, mpath, tbl),
+                )
+                con.execute(
+                    "INSERT INTO media(id,uid,kind,name,src,out,size,status) VALUES(?,?,?,?,?,?,?,?)",
+                    (uid, uid, "image", os.path.basename(mpath), msrc, mpath, 32, "ok"),
+                )
+            con.commit()
+            con.close()
+
+            _init_msg_db(
+                dec_dir / "message" / "message_0.db",
+                [(1, talker)],
+                tbl,
+                [
+                    (1, 1, 3, ts0 + 1, f'<msg><img md5="{h1}" /></msg>', b"", 0, 1),
+                    (2, 2, 3, ts0 + 2, f'<msg><img md5="{h2}" /></msg>', b"", 0, 1),
+                    (3, 3, 3, ts0 + 3, f'<msg><img md5="{h3}" /></msg>', b"", 0, 1),
+                    (4, 4, 3, ts0 + 4, f'<msg><img md5="{h4}" /></msg>', b"", 0, 1),
+                    (5, 5, 3, ts0 + 5, f'<msg><img md5="{h5}" /></msg>', b"", 0, 1),
+                ],
+            )
+
+            with Builder(acc, str(dec_dir), str(out_dir), str(archive_db)) as b:
+                orig_save = b._save_image
+
+                def _save_with_revive(uid, *args, **kwargs):
+                    if uid == f"{tbl}:4":
+                        # 模拟同轮新消息复活引用 media/revive_me.jpg
+                        return "media/revive_me.jpg", "revive.dat"
+                    return orig_save(uid, *args, **kwargs)
+
+                with mock.patch.object(b, "_save_image", side_effect=_save_with_revive):
+                    b.run(verbose=False)
+
+            # 1) 大小写共享文件未被误删
+            self.assertTrue(shared_case.is_file())
+            # 2) 等价路径共享文件未被误删
+            self.assertTrue(equiv_file.is_file())
+            # 3) 先归零后复活引用的文件未被误删
+            self.assertTrue(revive_file.is_file())
+            # 4) 同名 os.replace 升级换 inode 后新图完好保留且 inode 已更新
+            self.assertTrue(same_name_target.is_file())
+            self.assertEqual(same_name_target.read_bytes(), new_same_png)
+            self.assertNotEqual(os.lstat(str(same_name_target)).st_ino, old_same_ino)
+
+    def test_builder_sql_injection_table_filter_ro_uri_and_jsonl_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # 路径包含 ? # % 特殊字符，验证只读 URI 编码兼容
+            base = Path(tmp) / "dir?a=1#frag%20space"
+            acc_root = base / "xwechat_files" / "wxid_me"
+            dec_dir = base / "decrypted"
+            out_dir = base / "out"
+            archive_db = out_dir / "archive.db"
+            out_dir.mkdir(parents=True)
+
+            acc = Account(root=str(acc_root), container=str(base), wxid="wxid_me")
+            talker = "wxid_safe"
+            valid_tbl = "Msg_" + acc.md5(talker)
+            ts0 = 1767225600
+
+            _init_contact_db(
+                dec_dir / "contact" / "contact.db",
+                [("wxid_me", "", "Me"), (talker, "安全好友", "Safe")],
+            )
+            _init_session_db(dec_dir / "session" / "session.db", [talker])
+
+            msg_db = dec_dir / "message" / "message_0.db"
+            _init_msg_db(
+                msg_db,
+                [(1, talker)],
+                valid_tbl,
+                [
+                    (1, 10, 1, ts0, "第一条合法消息", b"", 0, 1),
+                    (2, 11, 1, ts0 + 10, "第二条合法消息", b"", 0, 1),
+                    (3, 12, 1, ts0 + 20, "第三条合法消息", b"", 0, 1),
+                ],
+            )
+
+            # 注入恶意表名、非 32 位 hex 杂表与小写前缀表，并开启 WAL 模式
+            con = sqlite3.connect(str(msg_db))
+            con.execute("PRAGMA journal_mode=WAL")
+            evil_tbl = "Msg_deadbeef] UNION SELECT 99,99,1,1767225600,'INJECTED',X'',0,1 --"
+            con.execute(f'CREATE TABLE "{evil_tbl}"(x TEXT)')
+            con.execute(f'INSERT INTO "{evil_tbl}" VALUES(\'secret\')')
+            con.execute(
+                "CREATE TABLE [Msg_short]("
+                "local_id INTEGER, server_id INTEGER, local_type INTEGER,"
+                "create_time INTEGER, message_content BLOB, packed_info_data BLOB,"
+                "WCDB_CT_message_content INTEGER, real_sender_id INTEGER)"
+            )
+            con.execute("INSERT INTO [Msg_short] VALUES(1,1,1,1767225600,'杂表',X'',0,1)")
+            con.execute(
+                f"CREATE TABLE [msg_{acc.md5('wxid_lower')}]("
+                "local_id INTEGER, server_id INTEGER, local_type INTEGER,"
+                "create_time INTEGER, message_content BLOB, packed_info_data BLOB,"
+                "WCDB_CT_message_content INTEGER, real_sender_id INTEGER)"
+            )
+            con.execute(
+                f"INSERT INTO [msg_{acc.md5('wxid_lower')}] VALUES(1,1,1,1767225600,'小写前缀',X'',0,1)"
+            )
+            con.commit()
+            con.close()
+
+            # 将 message 目录设为只读（0o555），验证 WAL 库能自动回退 immutable=1 只读打开
+            msg_dir = msg_db.parent
+            os.chmod(str(msg_dir), 0o555)
+            try:
+                with Builder(acc, str(dec_dir), str(out_dir), str(archive_db)) as b:
+                    stats = b.run(verbose=False)
+                    self.assertEqual(stats["new"], 3)
+
+                    # export_jsonl limit 正数生效，0/负数/bool 不拼接非法 SQL
+                    j_pos = out_dir / "lim2.jsonl"
+                    self.assertEqual(b.export_jsonl(str(j_pos), limit=2), 2)
+                    self.assertEqual(len(j_pos.read_text(encoding="utf-8").splitlines()), 2)
+
+                    j_zero = out_dir / "lim0.jsonl"
+                    self.assertEqual(b.export_jsonl(str(j_zero), limit=0), 3)
+
+                    j_neg = out_dir / "limneg.jsonl"
+                    self.assertEqual(b.export_jsonl(str(j_neg), limit=-5), 3)
+
+                    j_bool = out_dir / "limbool.jsonl"
+                    self.assertEqual(b.export_jsonl(str(j_bool), limit=True), 3)
+            finally:
+                os.chmod(str(msg_dir), 0o755)
+
+            con = sqlite3.connect(str(archive_db))
+            sessions = con.execute("SELECT talker, msg_count FROM sessions").fetchall()
+            texts = [r[0] for r in con.execute("SELECT text FROM messages ORDER BY ts")]
+            con.close()
+            self.assertEqual(sessions, [(talker, 3)])
+            self.assertEqual(texts, ["第一条合法消息", "第二条合法消息", "第三条合法消息"])
+
+            # 验证 export_segment_markdown 也能以只读模式打开含特殊字符路径的 WAL 归档库
+            con = sqlite3.connect(str(archive_db))
+            con.execute("PRAGMA journal_mode=WAL")
+            con.commit()
+            con.close()
+            os.chmod(str(out_dir), 0o555)
+            try:
+                md_out = base / "md_export" / "seg.md"
+                res = export_segment_markdown(
+                    str(archive_db), str(out_dir), str(md_out), talker=talker, copy_media=False
+                )
+                self.assertEqual(res["messages"], 3)
+                self.assertTrue(md_out.is_file())
+            finally:
+                os.chmod(str(out_dir), 0o755)
+
+    def test_builder_degraded_image_state_machine_no_downgrade_and_platform_meta(self) -> None:
+        import json
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            acc_root = base / "xwechat_files" / "wxid_me"
+            dec_dir = base / "decrypted"
+            out_dir = base / "out"
+            archive_db = out_dir / "archive.db"
+            out_dir.mkdir(parents=True)
+
+            acc = Account(root=str(acc_root), container=tmp, wxid="wxid_me")
+            talker = "wxid_deg"
+            tbl = "Msg_" + acc.md5(talker)
+            ts0 = 1767225600
+            month = media_mod._month_dir(ts0)
+            img_dir = Path(acc.attach_dir) / acc.md5(talker) / month / "Img"
+            img_dir.mkdir(parents=True, exist_ok=True)
+
+            h_wxgf = "10101010101010101010101010101010"
+            h_bin = "20202020202020202020202020202020"
+            h_rec_wxgf = "30303030303030303030303030303030"
+            h_rec_bin = "40404040404040404040404040404040"
+
+            wxgf_bytes = b"wxgf" + b"\x00\x00\x01\x40" + b"W" * 32
+            bin_bytes = b"UNKNOWN_RAW_PAYLOAD_" + b"B" * 24
+
+            (img_dir / f"{h_wxgf}.dat").write_bytes(wxgf_bytes)
+            (img_dir / f"{h_bin}.dat").write_bytes(bin_bytes)
+
+            # 合并转发记录里的两张降级子图（.wxgf 与 .bin），经 hardlink.db 定位
+            hl_db = dec_dir / "hardlink" / "hardlink.db"
+            hl_db.parent.mkdir(parents=True, exist_ok=True)
+            rec_img_dir = Path(acc.attach_dir) / "u1" / "u2" / "Img"
+            rec_img_dir.mkdir(parents=True, exist_ok=True)
+            (rec_img_dir / f"{h_rec_wxgf}.dat").write_bytes(wxgf_bytes)
+            (rec_img_dir / f"{h_rec_bin}.dat").write_bytes(bin_bytes)
+
+            hl_con = sqlite3.connect(str(hl_db))
+            hl_con.execute("CREATE TABLE dir2id(rowid INTEGER PRIMARY KEY, username TEXT)")
+            hl_con.execute(
+                "CREATE TABLE image_hardlink_info_v4(md5 TEXT, file_name TEXT, dir1 INTEGER, dir2 INTEGER)"
+            )
+            hl_con.execute("INSERT INTO dir2id(rowid, username) VALUES(1, 'u1'), (2, 'u2')")
+            hl_con.execute(
+                "INSERT INTO image_hardlink_info_v4(md5, file_name, dir1, dir2) VALUES(?, ?, 1, 2)",
+                (h_rec_wxgf, f"{h_rec_wxgf}.dat"),
+            )
+            hl_con.execute(
+                "INSERT INTO image_hardlink_info_v4(md5, file_name, dir1, dir2) VALUES(?, ?, 1, 2)",
+                (h_rec_bin, f"{h_rec_bin}.dat"),
+            )
+            hl_con.commit()
+            hl_con.close()
+
+            rec_xml = (
+                "<msg><appmsg><type>19</type><title>降级图转发</title>"
+                "<recorditem><![CDATA[<recordinfo><title>降级图转发</title><datalist>"
+                f"<dataitem datatype=\"2\" dataid=\"d1\"><fullmd5>{h_rec_wxgf}</fullmd5></dataitem>"
+                f"<dataitem datatype=\"2\" dataid=\"d2\"><fullmd5>{h_rec_bin}</fullmd5></dataitem>"
+                "</datalist></recordinfo>]]></recorditem></appmsg></msg>"
+            )
+
+            _init_contact_db(
+                dec_dir / "contact" / "contact.db",
+                [("wxid_me", "", "Me"), (talker, "降级测试", "Deg")],
+            )
+            _init_session_db(dec_dir / "session" / "session.db", [talker])
+            _init_msg_db(
+                dec_dir / "message" / "message_0.db",
+                [(1, talker)],
+                tbl,
+                [
+                    (1, 1, 3, ts0, f'<msg><img md5="{h_wxgf}" /></msg>', b"", 0, 1),
+                    (2, 2, 3, ts0 + 1, f'<msg><img md5="{h_bin}" /></msg>', b"", 0, 1),
+                    (3, 3, 49, ts0 + 2, rec_xml, b"", 0, 1),
+                ],
+            )
+
+            with mock.patch("wxarchive.media.shutil.which", return_value=None):
+                with Builder(acc, str(dec_dir), str(out_dir), str(archive_db)) as b1:
+                    s1 = b1.run(verbose=False)
+                self.assertEqual(s1["media_ok"], 4)
+
+                con = sqlite3.connect(str(archive_db))
+                meta = dict(con.execute("SELECT k, v FROM meta").fetchall())
+                m1 = con.execute("SELECT media_path FROM messages WHERE uid=?", (f"{tbl}:1",)).fetchone()[0]
+                m2 = con.execute("SELECT media_path FROM messages WHERE uid=?", (f"{tbl}:2",)).fetchone()[0]
+                ex3 = json.loads(con.execute("SELECT extra FROM messages WHERE uid=?", (f"{tbl}:3",)).fetchone()[0])
+                con.close()
+                self.assertEqual(meta.get("platform"), "wechat")
+                self.assertTrue(m1.endswith(".wxgf"))
+                self.assertTrue(m2.endswith(".bin"))
+                rec_m1 = ex3["items"][0]["media_path"]
+                rec_m2 = ex3["items"][1]["media_path"]
+                self.assertTrue(rec_m1.endswith(".wxgf"))
+                self.assertTrue(rec_m2.endswith(".bin"))
+
+                ino_before = {
+                    p: os.lstat(str(out_dir / p)).st_ino for p in (m1, m2, rec_m1, rec_m2)
+                }
+
+                # 第二轮无 ffmpeg 增量重跑：media_ok 必须为 0，且 4 个文件均不被覆写
+                with Builder(acc, str(dec_dir), str(out_dir), str(archive_db)) as b2:
+                    s2 = b2.run(verbose=False)
+                self.assertEqual(s2["media_ok"], 0)
+                for p, old_ino in ino_before.items():
+                    self.assertEqual(os.lstat(str(out_dir / p)).st_ino, old_ino)
+
+                # 第三轮：把 .wxgf 源退化为 .bin，把 .bin 源升档为 .wxgf
+                (img_dir / f"{h_wxgf}.dat").write_bytes(bin_bytes)
+                (rec_img_dir / f"{h_rec_wxgf}.dat").write_bytes(bin_bytes)
+                (img_dir / f"{h_bin}.dat").write_bytes(wxgf_bytes)
+                (rec_img_dir / f"{h_rec_bin}.dat").write_bytes(wxgf_bytes)
+
+                with Builder(acc, str(dec_dir), str(out_dir), str(archive_db)) as b3:
+                    s3 = b3.run(verbose=False)
+                # 仅 2 张 .bin -> .wxgf 严格升档，2 张健康 .wxgf 绝不退化为 .bin
+                self.assertEqual(s3["media_ok"], 2)
+
+                con = sqlite3.connect(str(archive_db))
+                m1_after = con.execute("SELECT media_path FROM messages WHERE uid=?", (f"{tbl}:1",)).fetchone()[0]
+                m2_after = con.execute("SELECT media_path FROM messages WHERE uid=?", (f"{tbl}:2",)).fetchone()[0]
+                ex3_after = json.loads(
+                    con.execute("SELECT extra FROM messages WHERE uid=?", (f"{tbl}:3",)).fetchone()[0]
+                )
+                con.close()
+                self.assertEqual(m1_after, m1)
+                self.assertEqual((out_dir / m1_after).read_bytes(), wxgf_bytes)
+                self.assertTrue(m2_after.endswith(".wxgf"))
+                self.assertEqual(ex3_after["items"][0]["media_path"], rec_m1)
+                self.assertEqual((out_dir / rec_m1).read_bytes(), wxgf_bytes)
+                self.assertTrue(ex3_after["items"][1]["media_path"].endswith(".wxgf"))
+
+    def test_builder_safe_name_control_chars_and_short_video_no_double_ext(self) -> None:
+        from unittest import mock
+        from wxarchive.archive import _safe_name
+
+        self.assertEqual(_safe_name("."), "x")
+        self.assertEqual(_safe_name(".."), "x")
+        self.assertEqual(_safe_name("..."), "...")
+        self.assertEqual(_safe_name("a\tb\nc"), "a_b_c")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            acc_root = base / "xwechat_files" / "wxid_me"
+            dec_dir = base / "decrypted"
+            out_dir = base / "out"
+            archive_db = out_dir / "archive.db"
+            out_dir.mkdir(parents=True)
+
+            acc = Account(root=str(acc_root), container=tmp, wxid="wxid_me")
+            talker = "wxid_ctrl"
+            tbl = "Msg_" + acc.md5(talker)
+            ts0 = 1767225600
+            month = media_mod._month_dir(ts0)
+
+            # 短视频名 a.mp4 与含 \t/\n 控制字符的媒体文件名
+            v_dir = Path(acc.video_dir) / month
+            v_dir.mkdir(parents=True, exist_ok=True)
+            short_vid = v_dir / "a.mp4"
+            short_vid.write_bytes(b"MP4_SHORT")
+            ctrl_vid = v_dir / "bad\tname\n1.mp4"
+            ctrl_vid.write_bytes(b"MP4_CTRL")
+
+            img_dir = Path(acc.attach_dir) / acc.md5(talker) / month / "Img"
+            img_dir.mkdir(parents=True, exist_ok=True)
+            h_ctrl = "50505050505050505050505050505050"
+            ctrl_img = img_dir / "bad\tname\n.dat"
+            ctrl_img.write_bytes(b"\x89PNG\r\n\x1a\n" + b"P" * 24)
+
+            _init_contact_db(
+                dec_dir / "contact" / "contact.db",
+                [("wxid_me", "", "Me"), (talker, "控制字符测试", "Ctrl")],
+            )
+            _init_session_db(dec_dir / "session" / "session.db", [talker])
+            _init_msg_db(
+                dec_dir / "message" / "message_0.db",
+                [(1, talker)],
+                tbl,
+                [
+                    (1, 1, 43, ts0, '<msg><videomsg md5="a" /></msg>', b"", 0, 1),
+                    (2, 2, 43, ts0 + 1, '<msg><videomsg md5="ctrlv" /></msg>', b"", 0, 1),
+                    (3, 3, 3, ts0 + 2, f'<msg><img md5="{h_ctrl}" /></msg>', b"", 0, 1),
+                ],
+            )
+
+            def _fake_find_video(_acc, names, _ts, index=None):
+                if "a" in names:
+                    return str(short_vid), None
+                if "ctrlv" in names:
+                    return str(ctrl_vid), None
+                return None, None
+
+            with (
+                mock.patch("wxarchive.media.find_video", side_effect=_fake_find_video),
+                mock.patch("wxarchive.media.find_image_variants", return_value=[str(ctrl_img)]),
+            ):
+                with Builder(acc, str(dec_dir), str(out_dir), str(archive_db)) as b:
+                    stats = b.run(verbose=False)
+            self.assertEqual(stats["new"], 3)
+            self.assertEqual(stats["media_ok"], 3)
+
+            con = sqlite3.connect(str(archive_db))
+            rows = dict(con.execute("SELECT uid, media_path FROM messages").fetchall())
+            con.close()
+            # 短视频名不产生 .mp4.mp4 双后缀
+            self.assertTrue(rows[f"{tbl}:1"].endswith(".mp4"))
+            self.assertFalse(rows[f"{tbl}:1"].endswith(".mp4.mp4"))
+            # 控制字符文件名成功净化落盘且不含 \t/\n
+            self.assertNotIn("\t", rows[f"{tbl}:2"])
+            self.assertNotIn("\n", rows[f"{tbl}:2"])
+            self.assertTrue((out_dir / rows[f"{tbl}:2"]).is_file())
+            self.assertNotIn("\t", rows[f"{tbl}:3"])
+            self.assertNotIn("\n", rows[f"{tbl}:3"])
+            self.assertTrue((out_dir / rows[f"{tbl}:3"]).is_file())
 
 
 if __name__ == "__main__":
