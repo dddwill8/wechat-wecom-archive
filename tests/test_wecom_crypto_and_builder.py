@@ -603,3 +603,263 @@ class WeComBuilderDedupAndHealTest(unittest.TestCase):
             self.assertEqual(idx.resolve(hashes=["6" * 32]), valid_jpg)
             for blocked_hash in ("1" * 32, "2" * 32, "3" * 32, "4" * 32, "5" * 32):
                 self.assertIsNone(idx.resolve(hashes=[blocked_hash]))
+
+    def test_non_positive_server_id_no_cross_session_drop_and_legacy_upgrade(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            acc = self._make_account(tmp)
+            dec_dir = os.path.join(tmp, "dec")
+            out_dir = os.path.join(tmp, "out")
+            os.makedirs(os.path.join(out_dir, "media"), exist_ok=True)
+            data_msg, _, _ = self._init_dec_dirs(dec_dir)
+            archive_db = os.path.join(out_dir, "archive.db")
+
+            # 预置 1 条历史遗留 wecom:R:1:svr:-1 记录（带本地媒体）
+            b_init = wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db)
+            local_img = os.path.join("media", "legacy_neg.jpg")
+            with open(os.path.join(out_dir, local_img), "wb") as f:
+                f.write(b"\xff\xd8\xff\xe0legacy")
+            b_init.cur.execute(
+                "INSERT INTO messages(uid, talker, talker_name, sender, sender_name,"
+                " is_self, ts, local_type, kind, text, url, quoted, media_path, media_kind, src_table, extra)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    "wecom:R:1:svr:-1", "R:1", "R:1", "2001", "2001",
+                    0, 1700000100, 2, "text", "遗留负一消息", "", "", local_img, "image", "data:message_table", "",
+                ),
+            )
+            b_init.cur.execute(
+                "INSERT INTO msg_fts(rowid, text, talker_name, uid) VALUES(1,?,?,?)",
+                ("遗留负一消息", "R:1", "wecom:R:1:svr:-1"),
+            )
+            b_init.cur.execute(
+                "INSERT INTO media(id, uid, kind, name, src, out, size, status) VALUES(?,?,?,?,?,?,?,?)",
+                ("wecom:R:1:svr:-1", "wecom:R:1:svr:-1", "image", "legacy_neg.jpg", "/tmp/l", local_img, 10, "ok"),
+            )
+            b_init.close()
+
+            # 源库跨多个会话包含 -1、"-99"、"0"、"" 与合法正整数 server_id
+            dcon = self._create_msg_table(data_msg)
+            rows = [
+                (10, "-1", "R:1", "2001", 1700000100, 2, "遗留负一消息"),
+                (11, "-1", "R:2", "2002", 1700000101, 2, "会话二负一消息"),
+                (12, "-1", "R:3", "2003", 1700000102, 2, "会话三负一消息"),
+                (13, "-99", "R:2", "2002", 1700000103, 2, "负九十九消息"),
+                (14, "0", "R:3", "2003", 1700000104, 2, "零占位消息"),
+                (15, "", "R:3", "2003", 1700000105, 2, "空串占位消息"),
+                (16, "8888", "R:1", "2001", 1700000106, 2, "正常服务端消息"),
+            ]
+            for mid, svrid, cid, sid, ts, ct, txt in rows:
+                dcon.execute(
+                    "INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)",
+                    (mid, svrid, cid, sid, ts, ct, txt, ""),
+                )
+            dcon.commit()
+            dcon.close()
+
+            b1 = wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db)
+            b1.run()
+            b1.close()
+
+            acon = sqlite3.connect(archive_db)
+            uids = [r[0] for r in acon.execute("SELECT uid FROM messages ORDER BY uid").fetchall()]
+            fts_uids = [r[0] for r in acon.execute("SELECT uid FROM msg_fts ORDER BY uid").fetchall()]
+            self.assertEqual(len(uids), 7)
+            self.assertNotIn("wecom:R:1:svr:-1", uids)
+            self.assertIn("wecom:data:R:1:10", uids)
+            self.assertIn("wecom:data:R:2:11", uids)
+            self.assertIn("wecom:data:R:3:12", uids)
+            self.assertIn("wecom:data:R:2:13", uids)
+            self.assertIn("wecom:data:R:3:14", uids)
+            self.assertIn("wecom:data:R:3:15", uids)
+            self.assertIn("wecom:R:1:svr:8888", uids)
+            self.assertEqual(uids, fts_uids)
+            # 原地升级保留既有本地 media_path 与 media 表记录
+            upgraded_mp = acon.execute(
+                "SELECT media_path FROM messages WHERE uid='wecom:data:R:1:10'"
+            ).fetchone()[0]
+            self.assertEqual(upgraded_mp, local_img)
+            m_row = acon.execute(
+                "SELECT status, out FROM media WHERE uid='wecom:data:R:1:10'"
+            ).fetchone()
+            self.assertEqual(m_row, ("ok", local_img))
+            acon.close()
+
+            # 再次增量运行应完全幂等（new == 0）
+            b2 = wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db)
+            st2 = b2.run()
+            b2.close()
+            self.assertEqual(st2["new"], 0)
+            self.assertEqual(st2["dup"], 7)
+
+    def test_special_char_paths_readonly_sqlite_uri(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            special_root = os.path.join(tmp, "dir #1?a%20b")
+            os.makedirs(special_root, exist_ok=True)
+            acc = self._make_account(special_root)
+            dec_dir = os.path.join(special_root, "dec #?% space")
+            out_dir = os.path.join(special_root, "out")
+            os.makedirs(out_dir, exist_ok=True)
+            data_msg, prof_msg, prof_sess = self._init_dec_dirs(dec_dir)
+
+            # 创建带特殊路径的解密库与 CacheMapping 库
+            dcon = self._create_msg_table(data_msg)
+            dcon.execute(
+                "INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)",
+                (1, "5001", "R:99", "2001", 1700000200, 2, "特殊路径消息", ""),
+            )
+            dcon.commit()
+            dcon.close()
+
+            pcon = self._create_msg_table(prof_msg)
+            pcon.commit()
+            pcon.close()
+
+            scon = sqlite3.connect(prof_sess)
+            scon.execute("CREATE TABLE USER(RID TEXT, name TEXT, alias TEXT)")
+            scon.execute("INSERT INTO USER VALUES('2001', '张三', '小张')")
+            scon.commit()
+            scon.close()
+
+            img_dir = os.path.join(acc.profile_dir, "Caches", "Images")
+            os.makedirs(img_dir, exist_ok=True)
+            os.makedirs(acc.cache_mapping_dir, exist_ok=True)
+            sample_jpg = os.path.join(img_dir, "sample.jpg")
+            with open(sample_jpg, "wb") as f:
+                f.write(b"\xff\xd8\xff\xe0hello")
+
+            cm_db = os.path.join(acc.cache_mapping_dir, "map #?%1.db")
+            ccon = sqlite3.connect(cm_db)
+            ccon.execute("CREATE TABLE mapping(key TEXT, file_name TEXT, file_md5 TEXT)")
+            ccon.execute("INSERT INTO mapping VALUES(?, ?, ?)", ("a" * 32, sample_jpg, "a" * 32))
+            ccon.commit()
+            ccon.close()
+
+            idx = wecom_media.WeComMediaIndex(acc, decrypted_dir=dec_dir)
+            self.assertEqual(idx.resolve(hashes=["a" * 32]), sample_jpg)
+
+            archive_db = os.path.join(out_dir, "archive.db")
+            b = wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db)
+            st = b.run()
+            b.close()
+            self.assertEqual(st["new"], 1)
+
+    def test_wecom_ghost_empty_session_cleaned_after_rebuild(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            acc = self._make_account(tmp)
+            dec_dir = os.path.join(tmp, "dec")
+            out_dir = os.path.join(tmp, "out")
+            os.makedirs(out_dir, exist_ok=True)
+            data_msg, _, _ = self._init_dec_dirs(dec_dir)
+            dcon = self._create_msg_table(data_msg)
+            dcon.commit()
+            dcon.close()
+
+            archive_db = os.path.join(out_dir, "archive.db")
+            b_init = wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db)
+            # 预置：R:1 有一对 prof+svr 重复（将被 _heal_legacy_prof_duplicates 清理 prof），
+            # 同时 sessions 表残留一个未桥接空会话 ghost_unbridged
+            for uid in ("wecom:prof:R:1:10", "wecom:R:1:svr:600"):
+                b_init.cur.execute(
+                    "INSERT INTO messages(uid, talker, talker_name, sender, sender_name,"
+                    " is_self, ts, local_type, kind, text, url, quoted, media_path, media_kind, src_table, extra)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (uid, "R:1", "正常群", "u1", "u1", 0, 1700000300, 2, "text", "重复消息", "", "", "", "", "test", ""),
+                )
+                b_init.cur.execute(
+                    "INSERT INTO msg_fts(text, talker_name, uid) VALUES(?,?,?)",
+                    ("重复消息", "正常群", uid),
+                )
+            b_init.cur.execute(
+                "INSERT INTO sessions(talker, name, msg_count, first_ts, last_ts)"
+                " VALUES('ghost_unbridged', '幽灵空会话', 1, 1700000000, 1700000000)"
+            )
+            b_init.close()
+
+            b = wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db)
+            b.run()
+            b.close()
+
+            acon = sqlite3.connect(archive_db)
+            sessions = acon.execute("SELECT talker, msg_count FROM sessions ORDER BY talker").fetchall()
+            acon.close()
+            self.assertEqual(sessions, [("R:1", 1)])
+
+    def test_wecom_incremental_media_backfill_missing_and_skipped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            acc = self._make_account(tmp)
+            dec_dir = os.path.join(tmp, "dec")
+            out_dir = os.path.join(tmp, "out")
+            os.makedirs(out_dir, exist_ok=True)
+            data_msg, _, _ = self._init_dec_dirs(dec_dir)
+
+            cache_img_dir = os.path.join(acc.profile_dir, "Caches", "Images", "2023-11")
+            cache_file_dir = os.path.join(acc.profile_dir, "Caches", "Files", "2023-11")
+            os.makedirs(cache_img_dir, exist_ok=True)
+            os.makedirs(cache_file_dir, exist_ok=True)
+
+            img_bytes = b"\xff\xd8\xff\xe0" + b"IMGDATA" * 30
+            img_md5 = hashlib.md5(img_bytes).hexdigest()
+            big_bytes = b"B" * (2 * 1024 * 1024)  # 2 MB > 1 MB
+            big_md5 = hashlib.md5(big_bytes).hexdigest()
+            later_big_bytes = b"C" * (2 * 1024 * 1024)
+            later_big_md5 = hashlib.md5(later_big_bytes).hexdigest()
+
+            # 首轮：仅落盘 big_file（超限 skipped），img 与 later_big 均 missing
+            with open(os.path.join(cache_file_dir, big_md5 + ".zip"), "wb") as f:
+                f.write(big_bytes)
+
+            dcon = self._create_msg_table(data_msg)
+            dcon.execute(
+                "INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)",
+                (1, "701", "R:7", "2001", 1700000400, 14, b"\x00\x01" + img_md5.encode("ascii"), ""),
+            )
+            dcon.execute(
+                "INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)",
+                (2, "702", "R:7", "2001", 1700000410, 15, b"\x00\x01" + big_md5.encode("ascii"), ""),
+            )
+            dcon.execute(
+                "INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)",
+                (3, "703", "R:7", "2001", 1700000420, 15, b"\x00\x01" + later_big_md5.encode("ascii"), ""),
+            )
+            dcon.commit()
+            dcon.close()
+
+            archive_db = os.path.join(out_dir, "archive.db")
+            b1 = wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db, max_media_mb=1)
+            st1 = b1.run()
+            b1.close()
+            self.assertEqual(st1["new"], 3)
+            self.assertEqual(st1["media_ok"], 0)
+            self.assertEqual(st1["media_skipped"], 1)
+            self.assertEqual(st1["media_miss"], 2)
+
+            # 第二轮：later_big 落盘但 max_media_mb 仍为 1 -> 状态由 missing 刷新为 skipped
+            with open(os.path.join(cache_file_dir, later_big_md5 + ".zip"), "wb") as f:
+                f.write(later_big_bytes)
+            b2 = wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db, max_media_mb=1)
+            st2 = b2.run()
+            b2.close()
+            self.assertEqual(st2["new"], 0)
+            acon = sqlite3.connect(archive_db)
+            st_map2 = dict(acon.execute("SELECT uid, status FROM media").fetchall())
+            acon.close()
+            self.assertEqual(st_map2["wecom:R:7:svr:703"], "skipped")
+
+            # 第三轮：放入图片缓存并调大 max_media_mb=5 -> 全部补齐为 ok，new == 0
+            with open(os.path.join(cache_img_dir, img_md5 + ".jpg"), "wb") as f:
+                f.write(img_bytes)
+            b3 = wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db, max_media_mb=5)
+            st3 = b3.run()
+            b3.close()
+            self.assertEqual(st3["new"], 0)
+            self.assertEqual(st3["dup"], 3)
+            self.assertEqual(st3["media_ok"], 3)
+
+            acon = sqlite3.connect(archive_db)
+            mpaths = dict(acon.execute("SELECT uid, media_path FROM messages").fetchall())
+            mstatus = dict(acon.execute("SELECT uid, status FROM media").fetchall())
+            acon.close()
+            for uid in ("wecom:R:7:svr:701", "wecom:R:7:svr:702", "wecom:R:7:svr:703"):
+                self.assertTrue(mpaths[uid])
+                self.assertTrue(os.path.isfile(os.path.join(out_dir, mpaths[uid])))
+                self.assertEqual(mstatus[uid], "ok")

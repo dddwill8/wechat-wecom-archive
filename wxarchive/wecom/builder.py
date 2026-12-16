@@ -14,6 +14,7 @@ import datetime
 import hashlib
 import json
 import os
+from pathlib import Path
 import re
 import sqlite3
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -22,9 +23,16 @@ from .. import archive as archive_mod
 from . import media as wecom_media
 from . import parser as wecom_parser
 
+_POS_INT_RE = re.compile(r"[1-9][0-9]*")
+
+
+def _valid_server_id(raw: Any) -> str:
+    s = str(raw or "").strip()
+    return s if _POS_INT_RE.fullmatch(s) else ""
+
 
 def _open_ro(path: str) -> sqlite3.Connection:
-    con = sqlite3.connect("file:%s?mode=ro" % path, uri=True)
+    con = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)
     con.text_factory = lambda b: b.decode("utf-8", "replace")
     con.row_factory = sqlite3.Row
     return con
@@ -107,29 +115,42 @@ class WeComBuilder:
         self.conv_names: Dict[str, str] = {}
         # 数字会话 ID（如 Info.db 的 conv_id） -> 主库归一化 talker（如 R:1069... 或 S:a_b）
         self.num_to_talker: Dict[str, str] = {}
-        # 主库内容级指纹频次计数（仅由 data 及已归档的非 wecom:prof:* 记录构建）与待升级 prof 记录索引
+        # 主库内容级指纹频次计数（仅由 data 及已归档的非 wecom:prof:* 记录构建）与待升级 prof / 非法 svr 记录索引
         self._data_fp_counts: Counter = Counter()
         self._prof_fp_counts: Counter = Counter()
         self._prof_scanned: bool = False
         self._prof_uid_by_fp: Dict[Tuple, List[str]] = defaultdict(list)
+        self._bad_svr_uid_by_fp: Dict[Tuple, List[str]] = defaultdict(list)
         self._seen_server_ids: Set[str] = set()
+        self._svrid_to_uid: Dict[str, str] = {}
+        self._missing_media_uids: Set[str] = set()
 
         self.media_index = wecom_media.WeComMediaIndex(account, decrypted_dir=decrypted_dir)
         self.max_media_bytes = max_media_mb * 1024 * 1024
         self.stats = {"new": 0, "dup": 0, "media_ok": 0, "media_miss": 0, "media_skipped": 0}
 
         # 预加载已有归档里的消息指纹，保证多次增量同步时跨库幂等
-        for uid, talker, sender, ts, kind, text, quoted, url in self.con.execute(
-                "SELECT uid, talker, sender, ts, kind, text, quoted, url"
+        for uid, talker, sender, ts, kind, text, quoted, url, mpath in self.con.execute(
+                "SELECT uid, talker, sender, ts, kind, text, quoted, url, media_path"
                 " FROM messages ORDER BY ts ASC, rowid ASC"):
             uid_s = str(uid or "")
             fp = _msg_fingerprint(talker, sender, int(ts or 0), kind, text, quoted, url)
+            is_bad_svr = False
+            if ":svr:" in uid_s:
+                svr_part = _valid_server_id(uid_s.split(":svr:", 1)[1])
+                if svr_part:
+                    self._seen_server_ids.add(svr_part)
+                    self._svrid_to_uid[svr_part] = uid_s
+                else:
+                    is_bad_svr = True
             if uid_s.startswith("wecom:prof:"):
                 self._prof_uid_by_fp[fp].append(uid_s)
+            elif is_bad_svr:
+                self._bad_svr_uid_by_fp[fp].append(uid_s)
             else:
                 self._data_fp_counts[fp] += 1
-            if ":svr:" in uid_s:
-                self._seen_server_ids.add(uid_s.split(":svr:", 1)[1])
+            if str(kind or "") in ("image", "video", "file") and not str(mpath or "").strip() and not is_bad_svr:
+                self._missing_media_uids.add(uid_s)
 
     def _put_user(self, uid: str, name: str, prio: int,
                   remark: str = "", nick: str = "") -> None:
@@ -151,6 +172,7 @@ class WeComBuilder:
         # 1) Profile Messages1/Session.db -> USER(RID, name, alias)
         p_sess = os.path.join(self.dec, "profile", "Messages1", "Session.db")
         if os.path.isfile(p_sess):
+            con = None
             try:
                 con = _open_ro(p_sess)
                 if "USER" in _tables(con):
@@ -168,9 +190,11 @@ class WeComBuilder:
                                 self._put_user(uid, al, 2, remark=al, nick=nm)
                             if nm:
                                 self._put_user(uid, nm, 1, nick=nm)
-                con.close()
             except sqlite3.Error:
                 pass
+            finally:
+                if con is not None:
+                    con.close()
 
         # 2) Data user.db -> user_table / wechat_contactV1 / room_robot / external_user_relation_v3
         u_db = os.path.join(self.dec, "data", "user.db")
@@ -182,6 +206,7 @@ class WeComBuilder:
                 ("external_user_relation_v3", ("user_id", "id"),
                  (("remarks", 4), ("real_remarks", 3), ("corp_remark", 3))),
             ]
+            con = None
             try:
                 con = _open_ro(u_db)
                 avail = set(_tables(con))
@@ -202,9 +227,11 @@ class WeComBuilder:
                         for (_c, pr), val in zip(picked, list(row)[1:]):
                             if val:
                                 self._put_user(uid, str(val), pr)
-                con.close()
             except sqlite3.Error:
                 pass
+            finally:
+                if con is not None:
+                    con.close()
         self.con.commit()
 
     def _register_talker_tokens(self, talker: str) -> None:
@@ -218,6 +245,7 @@ class WeComBuilder:
         # 1) Data session.db -> conversation_table
         s_db = os.path.join(self.dec, "data", "session.db")
         if os.path.isfile(s_db):
+            con = None
             try:
                 con = _open_ro(s_db)
                 for tbl in _tables(con):
@@ -238,13 +266,16 @@ class WeComBuilder:
                         resolved = self._resolve_talker_name(cid, raw_nm, hints)
                         if resolved:
                             self.conv_names[cid] = resolved
-                con.close()
             except sqlite3.Error:
                 pass
+            finally:
+                if con is not None:
+                    con.close()
 
         # 2) Profile Messages1/Info.db -> CONVERSATION
         p_info = os.path.join(self.dec, "profile", "Messages1", "Info.db")
         if os.path.isfile(p_info):
+            con = None
             try:
                 con = _open_ro(p_info)
                 if "CONVERSATION" in _tables(con):
@@ -264,9 +295,11 @@ class WeComBuilder:
                                 self.num_to_talker.setdefault(i, canonical)
                             if nm and canonical and (canonical not in self.conv_names or self.conv_names[canonical] == canonical):
                                 self.conv_names[canonical] = nm
-                con.close()
             except sqlite3.Error:
                 pass
+            finally:
+                if con is not None:
+                    con.close()
 
         # 用 hints 再补一轮仍未命名的会话
         for tok, hname in hints.items():
@@ -402,9 +435,7 @@ class WeComBuilder:
                     except (TypeError, ValueError):
                         ctype = 0
 
-                    svrid = str(row["_svrid"] or "").strip()
-                    if svrid in ("0", "None", "null"):
-                        svrid = ""
+                    svrid = _valid_server_id(row["_svrid"])
                     msgid = str(row["_msgid"] or row["_rowid"])
 
                     uid = (
@@ -414,26 +445,36 @@ class WeComBuilder:
                     )
 
                     if svrid and svrid in self._seen_server_ids:
-                        if source_tag == "prof":
+                        target_uid = self._svrid_to_uid.get(svrid, uid)
+                        need_backfill = target_uid in self._missing_media_uids
+                        if source_tag == "prof" or need_backfill:
                             info = wecom_parser.parse_message(ctype, row["_content"], row["_extra"])
-                            fp = _msg_fingerprint(
-                                talker, sender_id, ts, info["kind"],
-                                info["text"], info["quoted"], info["url"],
-                            )
-                            self._prof_fp_counts[fp] += 1
+                            if source_tag == "prof":
+                                fp = _msg_fingerprint(
+                                    talker, sender_id, ts, info["kind"],
+                                    info["text"], info["quoted"], info["url"],
+                                )
+                                self._prof_fp_counts[fp] += 1
+                            if need_backfill:
+                                self._try_backfill_media(target_uid, info, ts)
                         self.stats["dup"] += 1
                         continue
 
                     if self.cur.execute("SELECT 1 FROM messages WHERE uid=?", (uid,)).fetchone():
-                        if source_tag == "prof":
+                        need_backfill = uid in self._missing_media_uids
+                        if source_tag == "prof" or need_backfill:
                             info = wecom_parser.parse_message(ctype, row["_content"], row["_extra"])
-                            fp = _msg_fingerprint(
-                                talker, sender_id, ts, info["kind"],
-                                info["text"], info["quoted"], info["url"],
-                            )
-                            self._prof_fp_counts[fp] += 1
+                            if source_tag == "prof":
+                                fp = _msg_fingerprint(
+                                    talker, sender_id, ts, info["kind"],
+                                    info["text"], info["quoted"], info["url"],
+                                )
+                                self._prof_fp_counts[fp] += 1
+                            if need_backfill:
+                                self._try_backfill_media(uid, info, ts)
                         if svrid:
                             self._seen_server_ids.add(svrid)
+                            self._svrid_to_uid.setdefault(svrid, uid)
                         self.stats["dup"] += 1
                         continue
 
@@ -450,10 +491,18 @@ class WeComBuilder:
                             continue
 
                     upgrade_uid = ""
-                    if source_tag == "data" and svrid:
+                    if not svrid:
+                        bad_cands = self._bad_svr_uid_by_fp.get(fp)
+                        if bad_cands:
+                            upgrade_uid = bad_cands.pop(0)
+                    elif source_tag == "data":
                         prof_cands = self._prof_uid_by_fp.get(fp)
                         if prof_cands:
                             upgrade_uid = prof_cands.pop(0)
+                        else:
+                            bad_cands = self._bad_svr_uid_by_fp.get(fp)
+                            if bad_cands:
+                                upgrade_uid = bad_cands.pop(0)
 
                     is_self = 1 if self.account.is_me(sender_id) else 0
                     sname = self._display_sender(sender_id)
@@ -545,15 +594,48 @@ class WeComBuilder:
                         if is_media_kind or media_path:
                             self._record_media_status(uid, info, media_path, media_src)
 
+                    if upgrade_uid:
+                        self._missing_media_uids.discard(upgrade_uid)
                     if source_tag != "prof":
                         self._data_fp_counts[fp] += 1
                     if svrid:
                         self._seen_server_ids.add(svrid)
+                        self._svrid_to_uid[svrid] = uid
                     self.stats["new"] += 1
                     added += 1
         finally:
             con.close()
         return added
+
+    def _try_backfill_media(self, target_uid: str, info: Dict[str, Any], ts: int) -> None:
+        if target_uid not in self._missing_media_uids:
+            return
+        if info["kind"] not in ("image", "video", "file"):
+            return
+        media_items = info.get("media_items") or []
+        if not media_items:
+            return
+        media_path, media_src = "", ""
+        for m_item in media_items:
+            mp, ms = self._save_media_meta(_uid_tag(target_uid), m_item, ts)
+            if mp:
+                media_path, media_src = mp, ms
+                break
+            if ms and not media_src:
+                media_src = ms
+        if media_path:
+            self.cur.execute(
+                "UPDATE messages SET media_path=?, media_kind=? WHERE uid=?",
+                (media_path, info["kind"], target_uid),
+            )
+            self._record_media_status(target_uid, info, media_path, media_src)
+            self._missing_media_uids.discard(target_uid)
+        elif media_src:
+            old_m = self.cur.execute(
+                "SELECT status FROM media WHERE uid=?", (target_uid,)
+            ).fetchone()
+            if not old_m or old_m[0] != "skipped":
+                self._record_media_status(target_uid, info, "", media_src)
 
     def _record_media_status(self, uid: str, info: Dict[str, Any],
                              media_path: str, media_src: str) -> None:
@@ -693,6 +775,7 @@ class WeComBuilder:
         agg = self.cur.execute(
             "SELECT talker, COUNT(*), MIN(ts), MAX(ts) FROM messages GROUP BY talker"
         ).fetchall()
+        self.cur.execute("DELETE FROM sessions")
         for tk, cnt, first_ts, last_ts in agg:
             conv_nm = self.conv_names.get(tk, "")
             sname = conv_nm if (conv_nm and conv_nm != tk) else (latest_names.get(tk) or tk)
