@@ -337,6 +337,7 @@ class WeComBuilder:
             hashes=meta.get("hashes") or [],
             name=meta.get("name") or "",
             ts=ts,
+            kind=meta.get("kind") or "",
         )
         if not src or not os.path.isfile(src):
             return "", ""
