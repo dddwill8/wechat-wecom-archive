@@ -16,6 +16,8 @@ import hashlib
 import os
 import sqlite3
 import struct
+import warnings
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from Crypto.Cipher import AES
@@ -196,6 +198,139 @@ def _wal_committed_frames(wal: bytes) -> List[Tuple[int, int, bytes]]:
     return frames[:last_commit_idx + 1] if last_commit_idx >= 0 else []
 
 
+def _sqlite_quick_check(db_path: str) -> None:
+    """只读执行 PRAGMA quick_check(1)，未返回 [('ok',)] 或抛出 sqlite3.Error 时报错。"""
+    uri = Path(db_path).resolve().as_uri() + "?immutable=1"
+    con = sqlite3.connect(uri, uri=True)
+    try:
+        rows = con.execute("PRAGMA quick_check(1)").fetchall()
+    finally:
+        con.close()
+    if rows != [("ok",)]:
+        raise ValueError("PRAGMA quick_check(1) 失败: %r" % (rows,))
+
+
+def _apply_wal_streaming(
+    src: str,
+    tmp_dst: str,
+    fmt: str,
+    raw_key: Optional[bytes],
+) -> int:
+    """基于同一文件句柄双遍流式扫描并应用 WAL，异常或 quick_check 失败时告警并完整回滚。"""
+    wal_path = src + "-wal"
+    if not os.path.isfile(wal_path):
+        return 0
+
+    orig_size = os.path.getsize(tmp_dst)
+    orig_pages = orig_size // PAGE_SIZE
+    backup: Dict[int, Optional[bytes]] = {}
+    wal_applied = 0
+
+    try:
+        with open(wal_path, "rb") as wf:
+            # 第一遍：仅流式校验 WAL 头与每帧元数据，定位最后一次 commit > 0 的帧边界
+            hdr = wf.read(32)
+            if len(hdr) < 32:
+                return 0
+            magic = int.from_bytes(hdr[:4], "big")
+            if magic not in (0x377F0682, 0x377F0683):
+                return 0
+            big_endian_words = magic == 0x377F0683
+            ps = int.from_bytes(hdr[8:12], "big")
+            if ps == 1:
+                ps = 65536
+            if ps != PAGE_SIZE:
+                return 0
+
+            hdr_s1, hdr_s2 = _wal_checksum(hdr[:24], big_endian_words)
+            if (hdr_s1, hdr_s2) != struct.unpack(">II", hdr[24:32]):
+                return 0
+
+            salt = hdr[16:24]
+            frame_sz = 24 + PAGE_SIZE
+            s1, s2 = hdr_s1, hdr_s2
+            last_commit_idx = -1
+            frame_idx = 0
+            while True:
+                chunk = wf.read(frame_sz)
+                if len(chunk) < frame_sz:
+                    break
+                fhdr = chunk[:24]
+                pgno = int.from_bytes(fhdr[:4], "big")
+                commit = int.from_bytes(fhdr[4:8], "big")
+                if pgno < 1 or fhdr[8:16] != salt:
+                    break
+                fpage = chunk[24:]
+                s1, s2 = _wal_checksum(fhdr[:8], big_endian_words, s1, s2)
+                s1, s2 = _wal_checksum(fpage, big_endian_words, s1, s2)
+                if (s1, s2) != struct.unpack(">II", fhdr[16:24]):
+                    break
+                if commit > 0:
+                    last_commit_idx = frame_idx
+                frame_idx += 1
+
+            if last_commit_idx < 0:
+                return 0
+
+            # 第二遍：同一句柄 seek(32) 重算累积校验和并逐帧解密覆写 tmp_dst
+            wf.seek(32)
+            s1, s2 = hdr_s1, hdr_s2
+            final_pages: Optional[int] = None
+            with open(tmp_dst, "r+b") as out_f:
+                for idx in range(last_commit_idx + 1):
+                    chunk = wf.read(frame_sz)
+                    if len(chunk) < frame_sz:
+                        raise ValueError("WAL 第二遍读取第 %d 帧时长度不足" % idx)
+                    fhdr = chunk[:24]
+                    pgno = int.from_bytes(fhdr[:4], "big")
+                    commit = int.from_bytes(fhdr[4:8], "big")
+                    if pgno < 1 or fhdr[8:16] != salt:
+                        raise ValueError("WAL 第二遍第 %d 帧 salt 或页号失配" % idx)
+                    fpage = chunk[24:]
+                    s1, s2 = _wal_checksum(fhdr[:8], big_endian_words, s1, s2)
+                    s1, s2 = _wal_checksum(fpage, big_endian_words, s1, s2)
+                    if (s1, s2) != struct.unpack(">II", fhdr[16:24]):
+                        raise ValueError("WAL 第二遍第 %d 帧校验和失配" % idx)
+
+                    plain = fpage if fmt == "sqlite" else decrypt_page(raw_key, fpage, pgno)  # type: ignore[arg-type]
+                    if pgno not in backup:
+                        if pgno <= orig_pages:
+                            out_f.seek((pgno - 1) * PAGE_SIZE)
+                            backup[pgno] = out_f.read(PAGE_SIZE)
+                        else:
+                            backup[pgno] = None
+                    out_f.seek((pgno - 1) * PAGE_SIZE)
+                    out_f.write(plain)
+                    wal_applied += 1
+                    if commit > 0:
+                        final_pages = commit
+
+                if final_pages is not None and final_pages > 0:
+                    target_len = final_pages * PAGE_SIZE
+                    if target_len < orig_size:
+                        for pno in range(final_pages + 1, orig_pages + 1):
+                            if pno not in backup:
+                                out_f.seek((pno - 1) * PAGE_SIZE)
+                                backup[pno] = out_f.read(PAGE_SIZE)
+                    out_f.truncate(target_len)
+
+        _sqlite_quick_check(tmp_dst)
+        return wal_applied
+    except Exception as exc:  # noqa: BLE001
+        warnings.warn(
+            "企业微信 WAL 离线合并失败，已回退为主库解密结果 (%s): %s" % (src, exc),
+            stacklevel=2,
+        )
+        if backup or (os.path.exists(tmp_dst) and os.path.getsize(tmp_dst) != orig_size):
+            with open(tmp_dst, "r+b") as out_f:
+                out_f.truncate(orig_size)
+                for pgno, orig_bytes in backup.items():
+                    if orig_bytes is not None:
+                        out_f.seek((pgno - 1) * PAGE_SIZE)
+                        out_f.write(orig_bytes)
+        return 0
+
+
 def decrypt_file(src: str, dst: str, raw_key: Optional[bytes],
                  apply_wal: bool = True) -> Tuple[str, int]:
     """按页流式解密（或原样合并明文库 WAL）单个 .db 文件到 dst。
@@ -237,36 +372,23 @@ def decrypt_file(src: str, dst: str, raw_key: Optional[bytes],
                     out_f.write(plain)
                     page_no += 1
 
-                wal_path = src + "-wal"
-                if apply_wal and os.path.isfile(wal_path):
-                    try:
-                        with open(wal_path, "rb") as wf:
-                            wal_bytes = wf.read()
-                    except OSError:
-                        wal_bytes = b""
-                    final_pages: Optional[int] = None
-                    for pgno, commit, frame_page in _wal_committed_frames(wal_bytes):
-                        try:
-                            plain = frame_page if fmt == "sqlite" else decrypt_page(raw_key, frame_page, pgno)  # type: ignore[arg-type]
-                        except ValueError:
-                            break
-                        out_f.seek((pgno - 1) * PAGE_SIZE)
-                        out_f.write(plain)
-                        wal_applied += 1
-                        if commit > 0:
-                            final_pages = commit
-                    if final_pages is not None and final_pages > 0:
-                        out_f.truncate(final_pages * PAGE_SIZE)
+        if apply_wal:
+            wal_applied = _apply_wal_streaming(src, tmp_dst, fmt, raw_key)
+
+        if wal_applied == 0:
+            try:
+                _sqlite_quick_check(tmp_dst)
+            except (sqlite3.Error, ValueError) as exc:
+                return "err:corrupt:%s" % exc, 0
 
         os.replace(tmp_dst, dst)
         return ("plain" if fmt == "sqlite" else "ok"), wal_applied
-    except Exception:
+    finally:
         if os.path.exists(tmp_dst):
             try:
                 os.unlink(tmp_dst)
             except OSError:
                 pass
-        raise
 
 
 def extract_candidate_keys(rec: Optional[Dict]) -> List[bytes]:
@@ -356,22 +478,6 @@ def decrypt_account(account, out_dir: str, rec: Optional[Dict],
 
         status, wal_n = decrypt_file(src, dst, key, apply_wal=True)
         if status in ("ok", "plain"):
-            # 对核心消息库做快速 SQLite 完整性校验
-            if os.path.basename(dst) in ("message.db", "session.db", "user.db", "Info.db", "Session.db"):
-                try:
-                    con = sqlite3.connect(dst)
-                    chk = con.execute("PRAGMA quick_check(1)").fetchone()[0]
-                    con.close()
-                    if chk != "ok":
-                        failed.append((rel_label, f"corrupt:{chk}"))
-                        if verbose:
-                            print("  FAIL %-44s SQLite 校验未通过: %s" % (rel_label, chk))
-                        continue
-                except sqlite3.Error as exc:
-                    failed.append((rel_label, f"sqlite:{exc}"))
-                    if verbose:
-                        print("  FAIL %-44s SQLite 无法打开: %s" % (rel_label, exc))
-                    continue
             ok_count += 1
             if verbose:
                 tag = "plain" if status == "plain" else "ok   "

@@ -33,7 +33,7 @@ from . import paths, sqlcipher
 _LLDB_SCRIPT = r'''
 import lldb, os, time
 
-OUT = r"{out}"
+OUT = {out}
 
 class C:
     keys = []
@@ -202,7 +202,7 @@ def capture(account, seconds: int = 45, restart: bool = True,
         out_path = os.path.join(tmp, "keys.txt")
         script_path = os.path.join(tmp, "wxcap_lldb.py")
         with open(script_path, "w") as f:
-            f.write(_LLDB_SCRIPT.replace("{out}", out_path))
+            f.write(_LLDB_SCRIPT.replace("{out}", repr(out_path)))
 
         print("[3/4] 附加进程 %d 并在 CCKeyDerivationPBKDF 上等 %ds（如弹出微信登录窗，请点「进入微信」）…" % (pid, seconds))
         cmd = ["lldb", "-p", str(pid), "-b",

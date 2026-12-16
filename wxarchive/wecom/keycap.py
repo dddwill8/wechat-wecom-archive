@@ -28,6 +28,7 @@ _SCANNER_C = r"""
 #include <CommonCrypto/CommonDigest.h>
 #include <ctype.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,7 +40,7 @@ typedef struct {
     char label[64];
     uint8_t frag[8];
     uint8_t ct0[16];
-    int found;
+    atomic_int found;
     uint8_t key[16];
 } target_t;
 
@@ -55,7 +56,7 @@ typedef struct {
 
 static int all_found(void) {
     for (int i = 0; i < g_ntargets; i++) {
-        if (!g_targets[i].found) return 0;
+        if (!atomic_load_explicit(&g_targets[i].found, memory_order_acquire)) return 0;
     }
     return 1;
 }
@@ -81,7 +82,7 @@ static void check_candidate(const uint8_t raw[16]) {
     }
 
     for (int t = 0; t < g_ntargets; t++) {
-        if (g_targets[t].found) continue;
+        if (atomic_load_explicit(&g_targets[t].found, memory_order_acquire)) continue;
         uint8_t pt[16];
         size_t moved = 0;
         if (CCCryptorUpdate(cryptor, g_targets[t].ct0, 16, pt, 16, &moved) != kCCSuccess) {
@@ -96,9 +97,9 @@ static void check_candidate(const uint8_t raw[16]) {
         }
         if (match) {
             pthread_mutex_lock(&g_mu);
-            if (!g_targets[t].found) {
-                g_targets[t].found = 1;
+            if (!atomic_load_explicit(&g_targets[t].found, memory_order_acquire)) {
                 memcpy(g_targets[t].key, raw, 16);
+                atomic_store_explicit(&g_targets[t].found, 1, memory_order_release);
                 printf("HIT\t%s\t", g_targets[t].label);
                 for (int k = 0; k < 16; k++) printf("%02x", raw[k]);
                 printf("\n");
@@ -165,7 +166,7 @@ int main(int argc, char **argv) {
             t->frag[i] = (uint8_t)((hex_val((uint8_t)fhex[i*2]) << 4) | hex_val((uint8_t)fhex[i*2+1]));
         for (int i = 0; i < 16; i++)
             t->ct0[i] = (uint8_t)((hex_val((uint8_t)chex[i*2]) << 4) | hex_val((uint8_t)chex[i*2+1]));
-        t->found = 0;
+        atomic_init(&t->found, 0);
     }
     fclose(sf);
     if (g_ntargets == 0) return 1;
@@ -210,7 +211,7 @@ int main(int argc, char **argv) {
 _LLDB_DUMP_SCRIPT = r"""
 import lldb, os, time
 
-OUTDIR = r"{outdir}"
+OUTDIR = {outdir!r}
 MAX_BYTES = {max_mb} * 1024 * 1024
 
 @lldb.command("wecom_dump")
@@ -391,7 +392,7 @@ def capture_all(accounts: Optional[List[paths.WeComAccount]] = None,
         os.makedirs(dump_dir, exist_ok=True)
         lldb_py = os.path.join(tmp_dir, "dump_helper.py")
         with open(lldb_py, "w", encoding="utf-8") as f:
-            f.write(_LLDB_DUMP_SCRIPT.format(outdir=dump_dir, max_mb=max_mb))
+            f.write(_LLDB_DUMP_SCRIPT.format(outdir=dump_dir, max_mb=int(max_mb)))
 
         print("[1/3] 附加企业微信主进程 (PID=%d) 导出可写内存段…" % pid)
         t0 = time.time()

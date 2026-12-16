@@ -4,6 +4,8 @@ import sqlite3
 import struct
 import tempfile
 import unittest
+import warnings
+from pathlib import Path
 
 from wxarchive.wecom import builder as wecom_builder
 from wxarchive.wecom import crypto as wecom_crypto
@@ -123,6 +125,7 @@ class WeComCryptoWalTest(unittest.TestCase):
     def test_wal_big_endian_magic_and_shrink_truncate(self):
         with tempfile.TemporaryDirectory() as tmp:
             plain_db = os.path.join(tmp, "plain.db")
+            shrunk_db = os.path.join(tmp, "shrunk.db")
             dec_db = os.path.join(tmp, "dec.db")
             con = sqlite3.connect(plain_db)
             con.execute("PRAGMA page_size=4096")
@@ -136,26 +139,145 @@ class WeComCryptoWalTest(unittest.TestCase):
             orig_pages = orig_size // 4096
             self.assertGreater(orig_pages, 2)
 
-            with open(plain_db, "rb") as f:
-                page1 = f.read(4096)
+            # 构造真实合法的 2 页 SQLite 库样本作为缩容后的 WAL 帧负载
+            scon = sqlite3.connect(shrunk_db)
+            scon.execute("PRAGMA page_size=4096")
+            scon.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, body TEXT)")
+            scon.execute("INSERT INTO t(id, body) VALUES(?, ?)", (1, "shrunk"))
+            scon.commit()
+            scon.close()
+            self.assertEqual(os.path.getsize(shrunk_db), 2 * 4096)
+            with open(shrunk_db, "rb") as sf:
+                s_page1 = sf.read(4096)
+                s_page2 = sf.read(4096)
 
             # 构造大端 0x377F0683 WAL，将 commit 页数缩容为 2 页，并在第 2 帧后篡改第 3 帧
             magic = 0x377F0683
             salt = b"\x11\x22\x33\x44\x55\x66\x77\x88"
             wal_hdr = _make_wal_header(magic, salt)
             s1, s2 = struct.unpack(">II", wal_hdr[24:32])
-            f1, s1, s2 = _make_wal_frame(magic, 1, 2, salt, page1, s1, s2)
-            # 第 2 帧故意破坏校验和，不应被采纳
-            f2_bad, _, _ = _make_wal_frame(magic, 2, 5, salt, b"\xaa" * 4096, s1, s2)
-            f2_bad = f2_bad[:16] + b"\x00\x00\x00\x00\x00\x00\x00\x00" + f2_bad[24:]
+            f1, s1, s2 = _make_wal_frame(magic, 1, 0, salt, s_page1, s1, s2)
+            f2, s1, s2 = _make_wal_frame(magic, 2, 2, salt, s_page2, s1, s2)
+            # 第 3 帧故意破坏校验和，不应被采纳
+            f3_bad, _, _ = _make_wal_frame(magic, 2, 5, salt, b"\xaa" * 4096, s1, s2)
+            f3_bad = f3_bad[:16] + b"\x00\x00\x00\x00\x00\x00\x00\x00" + f3_bad[24:]
 
             with open(plain_db + "-wal", "wb") as wf:
-                wf.write(wal_hdr + f1 + f2_bad)
+                wf.write(wal_hdr + f1 + f2 + f3_bad)
 
             status, wal_n = wecom_crypto.decrypt_file(plain_db, dec_db, None, apply_wal=True)
             self.assertEqual(status, "plain")
-            self.assertEqual(wal_n, 1)
+            self.assertEqual(wal_n, 2)
             self.assertEqual(os.path.getsize(dec_db), 2 * 4096)
+            dcon = sqlite3.connect(dec_db)
+            self.assertEqual(dcon.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+            self.assertEqual(dcon.execute("SELECT id, body FROM t").fetchall(), [(1, "shrunk")])
+            dcon.close()
+
+    def test_wal_mid_frame_decrypt_error_or_quick_check_fail_rolls_back(self):
+        raw_key = b"0123456789abcdef"
+        wrong_key = b"fedcba9876543210"
+        with tempfile.TemporaryDirectory() as tmp:
+            plain_db = os.path.join(tmp, "plain.db")
+            enc_db = os.path.join(tmp, "enc.db")
+            enc_wal = enc_db + "-wal"
+            dec_db = os.path.join(tmp, "dec.db")
+
+            con = sqlite3.connect(plain_db)
+            con.execute("PRAGMA page_size=4096")
+            con.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, body TEXT)")
+            for i in range(20):
+                con.execute("INSERT INTO t(id, body) VALUES(?, ?)", (i, ("M" * 400) + str(i)))
+            con.commit()
+            con.close()
+
+            orig_bytes = Path(plain_db).read_bytes()
+            orig_size = len(orig_bytes)
+            orig_pages = orig_size // 4096
+            self.assertGreater(orig_pages, 2)
+            _encrypt_plain_db(plain_db, enc_db, raw_key)
+
+            magic = 0x377F0682
+            salt = b"\x21\x22\x23\x24\x25\x26\x27\x28"
+
+            # 场景 A：WAL 中途帧解密抛出 ValueError（第 1 帧改写第 2 页，第 2 帧用错误密钥加密第 1 页）
+            wal_hdr = _make_wal_header(magic, salt)
+            s1, s2 = struct.unpack(">II", wal_hdr[24:32])
+            enc_p2_mut = wecom_crypto.encrypt_page(raw_key, b"\xcd" * 4096, 2)
+            enc_p1_wrong = wecom_crypto.encrypt_page(wrong_key, orig_bytes[:4096], 1)
+            f1, s1, s2 = _make_wal_frame(magic, 2, 0, salt, enc_p2_mut, s1, s2)
+            f2, s1, s2 = _make_wal_frame(magic, 1, orig_pages, salt, enc_p1_wrong, s1, s2)
+            Path(enc_wal).write_bytes(wal_hdr + f1 + f2)
+
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                status, wal_n = wecom_crypto.decrypt_file(enc_db, dec_db, raw_key, apply_wal=True)
+            self.assertEqual(status, "ok")
+            self.assertEqual(wal_n, 0)
+            self.assertTrue(len(caught) >= 1)
+            self.assertEqual(Path(dec_db).read_bytes(), orig_bytes)
+            dcon = sqlite3.connect(dec_db)
+            self.assertEqual(dcon.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+            self.assertEqual(dcon.execute("SELECT COUNT(*) FROM t").fetchone()[0], 20)
+            dcon.close()
+
+            # 场景 B：WAL 合法解密但页面与主库失配（截断为 2 页且破坏第 2 页），导致 quick_check(1) 失败并完整回滚
+            wal_hdr_b = _make_wal_header(magic, salt)
+            s1, s2 = struct.unpack(">II", wal_hdr_b[24:32])
+            enc_p2_corrupt = wecom_crypto.encrypt_page(raw_key, b"\xef" * 4096, 2)
+            fb1, s1, s2 = _make_wal_frame(magic, 2, 2, salt, enc_p2_corrupt, s1, s2)
+            Path(enc_wal).write_bytes(wal_hdr_b + fb1)
+
+            with warnings.catch_warnings(record=True) as caught_b:
+                warnings.simplefilter("always")
+                status_b, wal_n_b = wecom_crypto.decrypt_file(enc_db, dec_db, raw_key, apply_wal=True)
+            self.assertEqual(status_b, "ok")
+            self.assertEqual(wal_n_b, 0)
+            self.assertTrue(len(caught_b) >= 1)
+            self.assertEqual(os.path.getsize(dec_db), orig_size)
+            self.assertEqual(Path(dec_db).read_bytes(), orig_bytes)
+            dcon = sqlite3.connect(dec_db)
+            self.assertEqual(dcon.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+            self.assertEqual(dcon.execute("SELECT COUNT(*) FROM t").fetchone()[0], 20)
+            dcon.close()
+
+    def test_corrupt_main_db_preserves_existing_dst_and_cleans_tmp(self):
+        raw_key = b"0123456789abcdef"
+        with tempfile.TemporaryDirectory() as tmp:
+            old_db = os.path.join(tmp, "old.db")
+            dst_db = os.path.join(tmp, "dst.db")
+            bad_plain = os.path.join(tmp, "bad_plain.db")
+            bad_enc = os.path.join(tmp, "bad_enc.db")
+
+            # 先在 dst 放一份完好的历史库
+            ocon = sqlite3.connect(old_db)
+            ocon.execute("PRAGMA page_size=4096")
+            ocon.execute("CREATE TABLE keep(id INTEGER PRIMARY KEY, v TEXT)")
+            ocon.execute("INSERT INTO keep VALUES(1, 'intact')")
+            ocon.commit()
+            ocon.close()
+            old_bytes = Path(old_db).read_bytes()
+            Path(dst_db).write_bytes(old_bytes)
+
+            # 构造第 1 页合法但第 2 页损坏的加密主库
+            bcon = sqlite3.connect(bad_plain)
+            bcon.execute("PRAGMA page_size=4096")
+            bcon.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, body TEXT)")
+            for i in range(10):
+                bcon.execute("INSERT INTO t VALUES(?, ?)", (i, "D" * 400))
+            bcon.commit()
+            bcon.close()
+            raw_bad = bytearray(Path(bad_plain).read_bytes())
+            self.assertGreaterEqual(len(raw_bad), 2 * 4096)
+            raw_bad[4096:8192] = b"\xde\xad\xbe\xef" * 1024
+            Path(bad_plain).write_bytes(raw_bad)
+            _encrypt_plain_db(bad_plain, bad_enc, raw_key)
+
+            status, wal_n = wecom_crypto.decrypt_file(bad_enc, dst_db, raw_key, apply_wal=True)
+            self.assertTrue(status.startswith("err:corrupt:"), status)
+            self.assertEqual(wal_n, 0)
+            self.assertFalse(os.path.exists(dst_db + ".tmp"))
+            self.assertEqual(Path(dst_db).read_bytes(), old_bytes)
 
     def test_wal_header_checksum_mismatch_rejected(self):
         salt = b"\x01\x02\x03\x04\x05\x06\x07\x08"
