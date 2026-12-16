@@ -1,7 +1,8 @@
 """生成离线浏览界面（单个 HTML + media/ 目录，双击即可看）。
 
-不依赖服务器：数据以内嵌 JSON 形式写进 HTML，图片/视频用相对路径引用 media/，
-所以整个 out/ 目录拷到任何地方都能直接打开（包括发给别人）。
+不依赖服务器：数据以内嵌 JSON 形式写进 HTML，图片/视频用相对路径引用 media/。
+注意：index.html 内嵌了全账号聊天记录与本机 base_dir 路径，不宜将整个目录直接发给他人；
+单段会话外发请使用 `md` 子命令切片导出。
 """
 from __future__ import annotations
 
@@ -46,11 +47,20 @@ def collect(archive_db: str, limit: int = MAX_MESSAGES, base_dir: str = "") -> D
                 pass
         rows.append(d)
     rows.reverse()
+    media_cols = {r[1] for r in con.execute("pragma table_info(media)")}
+    has_media_status = "status" in media_cols
     media_kind = {}
-    for r in con.execute("select uid,kind from media"):
-        media_kind[r[0]] = r[1]
+    media_status = {}
+    if has_media_status:
+        for r in con.execute("select uid, kind, status from media"):
+            media_kind[r[0]] = r[1]
+            media_status[r[0]] = r[2] or ""
+    else:
+        for r in con.execute("select uid, kind from media"):
+            media_kind[r[0]] = r[1]
     for r in rows:
         r["media_kind"] = media_kind.get(r["uid"], "")
+        r["media_status"] = media_status.get(r["uid"], "")
     meta = {}
     try:
         for k, v in con.execute("select k, v from meta"):
@@ -333,9 +343,39 @@ function toast(msg){
   toast._t = setTimeout(()=>el.classList.remove('show'), 2200);
 }
 
+function safeHttpUrl(u){
+  const s = String(u || '').trim();
+  return /^https?:\/\//i.test(s) ? s : '';
+}
+
+function safeMediaHref(p){
+  const s = String(p || '').trim();
+  if (!s) return '';
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s) || s.startsWith('//')) return '';
+  return s;
+}
+
+function shQuote(s){ return "'" + String(s).replace(/'/g, "'\\''") + "'"; }
+
 function linkify(text){
-  const safe = esc(text);
-  return safe.replace(/(https?:\/\/[^\s<>"']+)/g, '<a href="$1" target="_blank" rel="noreferrer">$1</a>');
+  const raw = String(text || '');
+  const re = /https?:\/\/[^\s\u4e00-\u9fff<>"'`]+/gi;
+  let out = '', last = 0, m;
+  while ((m = re.exec(raw)) !== null){
+    if (m.index > last) out += esc(raw.slice(last, m.index));
+    const url = m[0];
+    const trimmed = url.replace(/[).,;，。；）】\]!?！？]+$/, '');
+    const tail = url.slice(trimmed.length);
+    if (trimmed){
+      const safeU = esc(trimmed);
+      out += '<a href="'+safeU+'" target="_blank" rel="noreferrer">'+safeU+'</a>' + esc(tail);
+    } else {
+      out += esc(url);
+    }
+    last = re.lastIndex;
+  }
+  if (last < raw.length) out += esc(raw.slice(last));
+  return out;
 }
 
 function registerRecord(rec){
@@ -362,10 +402,11 @@ function countRecordMedia(rec){
 }
 
 function renderMedia(p){
-  if (!p) return '';
-  if (/\.(mp4|mov)$/i.test(p)) return '<video src="'+esc(p)+'" controls preload="metadata"></video>';
-  if (/\.(png|jpe?g|gif|webp)$/i.test(p)) return '<img src="'+esc(p)+'" loading="lazy" alt="图片" data-zoom="'+esc(p)+'">';
-  return '<div><a href="'+esc(p)+'" target="_blank">📎 '+esc(p.split('/').pop())+'</a></div>';
+  const sp = safeMediaHref(p);
+  if (!sp) return '';
+  if (/\.(mp4|mov)$/i.test(sp)) return '<video src="'+esc(sp)+'" controls preload="metadata"></video>';
+  if (/\.(png|jpe?g|gif|webp)$/i.test(sp)) return '<img src="'+esc(sp)+'" loading="lazy" alt="图片" data-zoom="'+esc(sp)+'">';
+  return '<div><a href="'+esc(sp)+'" target="_blank" rel="noreferrer">📎 '+esc(sp.split('/').pop())+'</a></div>';
 }
 
 function renderRecordCard(rec){
@@ -402,8 +443,10 @@ function renderBody(m){
   out += linkify(m.text);
   if (m.media_path){
     out += renderMedia(m.media_path);
-  } else if (m.media_kind){
-    out += '<div style="color:#9a6b00;font-size:12px">（本地未找到原始文件）</div>';
+  } else if (m.media_status === 'skipped'){
+    out += '<div style="color:#9a6b00;font-size:12px">（媒体文件超出体积上限，未拷贝到本地）</div>';
+  } else if (m.media_kind || ['image', 'video', 'file'].includes(m.kind)){
+    out += '<div style="color:#9a6b00;font-size:12px">（本地未缓存该媒体文件）</div>';
   }
   return out;
 }
@@ -559,8 +602,9 @@ function renderRecordMdLines(rec, mode, depth){
     if (txt && !(it.kind === 'image' && txt === '[图片]' && it.media_path)){
       for (const ln of txt.split('\n')) lines.push(prefix + '  ' + ln);
     }
-    if (it.url && !txt.includes(it.url)){
-      lines.push(prefix + '  <' + it.url + '>');
+    const safeItUrl = safeHttpUrl(it.url);
+    if (safeItUrl && !txt.includes(safeItUrl)){
+      lines.push(prefix + '  <' + safeItUrl + '>');
     }
     if (it.media_path){
       lines.push(prefix + '  ' + mdMediaLine(it.media_path, mode, it.title || ''));
@@ -581,7 +625,11 @@ function buildRowsMarkdown(rows, mode, titleHint){
     '- **消息条数**：' + rows.length + ' 条',
   ];
   if (kw) lines.push('- **关键词筛选**：`' + kw + '`');
-  lines.push('- **导出时间**：' + new Date().toISOString().slice(0, 16).replace('T', ' '), '');
+  const now = new Date();
+  const pad = n => String(n).padStart(2, '0');
+  const exportTime = now.getFullYear() + '-' + pad(now.getMonth() + 1) + '-' + pad(now.getDate())
+    + ' ' + pad(now.getHours()) + ':' + pad(now.getMinutes());
+  lines.push('- **导出时间**：' + exportTime, '');
 
   let prevDay = '';
   for (const m of rows){
@@ -604,8 +652,9 @@ function buildRowsMarkdown(rows, mode, titleHint){
       if (txt && !(m.kind === 'image' && txt === '[图片]' && m.media_path)){
         lines.push(txt, '');
       }
-      if (m.url && !txt.includes(m.url)){
-        lines.push('<' + m.url + '>', '');
+      const safeUrl = safeHttpUrl(m.url);
+      if (safeUrl && !txt.includes(safeUrl)){
+        lines.push('<' + safeUrl + '>', '');
       }
       if (m.media_path){
         lines.push(mdMediaLine(m.media_path, mode), '');
@@ -667,16 +716,27 @@ function openExportModal(rows){
   const rangeStr = (dateFrom || dateTo) ? ((dateFrom || '最早') + ' ~ ' + (dateTo || '最新')) : '全部时间';
   document.getElementById('expSummary').textContent = sName + ' · ' + rangeStr + ' · ' + rows.length + ' 条消息 · ' + mediaCnt + ' 个媒体';
 
-  const cliParts = ['.venv/bin/python -m wxarchive'];
+  const cliParts = ['python3 -m wxarchive'];
+  if (DATA.base_dir){
+    let workDir = String(DATA.base_dir).replace(/[\\/]+$/, '');
+    if (DATA.platform === 'wecom' && DATA.wxid){
+      const parts = workDir.split(/[\\/]/);
+      const tail = parts[parts.length - 1];
+      if (tail === DATA.wxid && parts.length > 1){
+        workDir = parts.slice(0, -1).join('/') || '/';
+      }
+    }
+    cliParts.push('-w ' + shQuote(workDir || DATA.base_dir));
+  }
   if (DATA.platform === 'wecom'){
     cliParts.push('-p wecom');
-    if (DATA.wxid) cliParts.push('--vid ' + DATA.wxid);
+    if (DATA.wxid) cliParts.push('--vid ' + shQuote(DATA.wxid));
   }
   cliParts.push('md');
-  if (cur) cliParts.push('--talker ' + JSON.stringify(sObj ? (sObj.name || sObj.talker) : cur));
-  if (dateFrom) cliParts.push('--from ' + dateFrom);
-  if (dateTo) cliParts.push('--to ' + dateTo);
-  if (kw) cliParts.push('--keyword ' + JSON.stringify(kw));
+  if (cur) cliParts.push('--talker ' + shQuote(sObj ? (sObj.name || sObj.talker) : cur));
+  if (dateFrom) cliParts.push('--from ' + shQuote(dateFrom));
+  if (dateTo) cliParts.push('--to ' + shQuote(dateTo));
+  if (kw) cliParts.push('--keyword ' + shQuote(kw));
   document.getElementById('expCliCmd').textContent = cliParts.join(' ');
   document.getElementById('cliBundleBox').style.display = (rows === lastFilteredRows) ? '' : 'none';
   document.getElementById('expModal').classList.add('open');
@@ -711,7 +771,10 @@ function renderModal(){
     } else {
       html += linkify(it.text || '');
       if (it.url && !(it.text||'').includes(it.url)){
-        html += '<div><a href="'+esc(it.url)+'" target="_blank" rel="noreferrer">'+esc(it.url)+'</a></div>';
+        const safeU = safeHttpUrl(it.url);
+        html += safeU
+          ? '<div><a href="'+esc(safeU)+'" target="_blank" rel="noreferrer">'+esc(safeU)+'</a></div>'
+          : '<div>'+esc(it.url)+'</div>';
       }
       if (it.media_path){
         html += renderMedia(it.media_path);
@@ -911,7 +974,7 @@ renderSessions(); renderStream();
 def build(archive_db: str, out_html: str, limit: int = MAX_MESSAGES) -> str:
     base_dir = os.path.dirname(os.path.abspath(out_html))
     data = collect(archive_db, limit, base_dir=base_dir)
-    payload = json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
+    payload = json.dumps(data, ensure_ascii=False).replace("<", "\\u003c")
     page = HTML.replace("__DATA__", payload)
     os.makedirs(os.path.dirname(out_html) or ".", exist_ok=True)
     with open(out_html, "w", encoding="utf-8") as f:
