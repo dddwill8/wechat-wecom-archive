@@ -1,0 +1,12 @@
+[verify]
+optional_symlinks = [".venv"]
+retries = 1
+timeout_seconds = 120
+
+[[verify.commands]]
+label = "compileall"
+argv = ["{python}", "-m", "compileall", "-q", "wxarchive", "tests"]
+
+[[verify.commands]]
+label = "unittest"
+argv = ["{python}", "-m", "unittest", "discover", "-s", "tests", "-v"]

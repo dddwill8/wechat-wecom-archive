@@ -12,3 +12,9 @@ out_*/
 *.db
 *.db-wal
 *.db-shm
+
+# 队列断点与 Python 打包构建产物
+scratch/
+build/
+dist/
+*.egg-info/
