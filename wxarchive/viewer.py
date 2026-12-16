@@ -12,11 +12,19 @@ import os
 import sqlite3
 from typing import Dict
 
+from .media import normalize_ts
+
 MAX_MESSAGES = 0      # 0 表示导出全部消息；前端按会话/时间过滤并分批渲染
 
 
 def _fmt_ts(ts: int) -> str:
-    return datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M")
+    norm = normalize_ts(ts)
+    if norm <= 0:
+        return ""
+    try:
+        return datetime.datetime.fromtimestamp(norm).strftime("%Y-%m-%d %H:%M")
+    except (ValueError, OSError, OverflowError):
+        return ""
 
 
 def collect(archive_db: str, limit: int = MAX_MESSAGES, base_dir: str = "") -> Dict:
@@ -733,7 +741,16 @@ function openExportModal(rows){
     if (DATA.wxid) cliParts.push('--vid ' + shQuote(DATA.wxid));
   }
   cliParts.push('md');
-  if (cur) cliParts.push('--talker ' + shQuote(sObj ? (sObj.name || sObj.talker) : cur));
+  if (cur) {
+    let talkerArg = sObj ? sObj.talker : cur;
+    if (sObj && sObj.name) {
+      const hasCollision = DATA.sessions.some(
+        s => s.talker !== sObj.talker && (s.name === sObj.name || s.talker === sObj.name)
+      );
+      if (!hasCollision) talkerArg = sObj.name;
+    }
+    cliParts.push('--talker ' + shQuote(talkerArg));
+  }
   if (dateFrom) cliParts.push('--from ' + shQuote(dateFrom));
   if (dateTo) cliParts.push('--to ' + shQuote(dateTo));
   if (kw) cliParts.push('--keyword ' + shQuote(kw));

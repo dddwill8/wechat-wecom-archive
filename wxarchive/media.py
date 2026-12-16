@@ -28,8 +28,10 @@
 """
 from __future__ import annotations
 
+import datetime
 import hashlib
 import io
+import math
 import os
 import re
 import shutil
@@ -296,9 +298,56 @@ def save_image(src: str, out_dir: str, key: Optional[MediaKey],
 
 # ---------------------------------------------------------------- 媒体定位
 
+MAX_VALID_TS = 4102444800
+
+
+def normalize_ts(raw_ts) -> int:
+    """将各种异常原始时间戳安全归一化为秒级整数；无效或越界一律回退为 0。"""
+    if raw_ts is None or isinstance(raw_ts, bool):
+        return 0
+    if isinstance(raw_ts, (int, float)):
+        if isinstance(raw_ts, float) and (math.isnan(raw_ts) or math.isinf(raw_ts)):
+            return 0
+        ts = int(raw_ts)
+    elif isinstance(raw_ts, str):
+        s = raw_ts.strip()
+        if not s:
+            return 0
+        try:
+            ts = int(s)
+        except ValueError:
+            try:
+                f = float(s)
+            except ValueError:
+                return 0
+            if math.isnan(f) or math.isinf(f):
+                return 0
+            ts = int(f)
+    else:
+        return 0
+    if ts <= 0:
+        return 0
+    if ts > 10 ** 14:
+        ts //= 1_000_000
+    elif ts > 10 ** 11:
+        ts //= 1_000
+    if ts <= 0 or ts > MAX_VALID_TS:
+        return 0
+    try:
+        datetime.datetime.fromtimestamp(ts)
+    except (ValueError, OSError, OverflowError):
+        return 0
+    return ts
+
+
 def _month_dir(ts: int) -> str:
-    import datetime
-    return datetime.datetime.fromtimestamp(ts).strftime("%Y-%m")
+    norm = normalize_ts(ts)
+    if norm <= 0:
+        return "0000-00"
+    try:
+        return datetime.datetime.fromtimestamp(norm).strftime("%Y-%m")
+    except (ValueError, OSError, OverflowError):
+        return "0000-00"
 
 
 def find_image_variants(account, talker: str, ts: int,

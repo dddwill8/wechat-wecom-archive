@@ -25,8 +25,10 @@ import zstandard
 
 from . import media as media_mod
 from . import parser
+from .media import normalize_ts
 
 ZSTD = zstandard.ZstdDecompressor()
+MAX_UNZSTD_BYTES = 16 * 1024 * 1024
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS messages(
@@ -84,17 +86,48 @@ CREATE VIRTUAL TABLE IF NOT EXISTS msg_fts USING fts5(
 """
 
 
-def unzstd(raw) -> str:
+def unzstd(raw, max_bytes: int = MAX_UNZSTD_BYTES) -> str:
     if raw is None:
         return ""
     if isinstance(raw, str):
         return raw
-    if not raw:
+    if not raw or max_bytes <= 0:
         return ""
     try:
-        return ZSTD.stream_reader(io.BytesIO(raw)).read().decode("utf-8", "ignore")
+        chunks: List[bytes] = []
+        total = 0
+        with ZSTD.stream_reader(io.BytesIO(raw), read_across_frames=True) as reader:
+            while total < max_bytes:
+                chunk = reader.read(min(64 * 1024, max_bytes - total))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+        return b"".join(chunks).decode("utf-8", "ignore")
     except Exception:  # noqa: BLE001
         return raw.decode("utf-8", "ignore")
+
+
+def _safe_fmt_ts(raw_ts, fmt: str, fallback: str = "") -> str:
+    norm = normalize_ts(raw_ts)
+    if norm <= 0:
+        return fallback
+    try:
+        return datetime.datetime.fromtimestamp(norm).strftime(fmt)
+    except (ValueError, OSError, OverflowError):
+        return fallback
+
+
+def _escape_like(s: str) -> str:
+    return s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _format_ambiguous_talker_error(talker: str, sessions: List[sqlite3.Row]) -> str:
+    cands = "\n".join(
+        "  - %s (%s)" % (r["talker"], r["name"] or r["talker"])
+        for r in sessions
+    )
+    return "匹配到多个会话（%s），请改用精确 talker ID 指定：\n%s" % (talker, cands)
 
 
 def _safe_name(s: str, limit: int = 40) -> str:
@@ -314,7 +347,8 @@ class Builder:
             if talker not in latest_names:
                 latest_names[talker] = tname
         agg = self.cur.execute(
-            "select talker, count(*), min(ts), max(ts) from messages group by talker"
+            "select talker, count(*), COALESCE(MIN(CASE WHEN ts > 0 THEN ts END), 0),"
+            " COALESCE(max(ts), 0) from messages group by talker"
         ).fetchall()
         for talker, cnt, first_ts, last_ts in agg:
             name = self.names.get(talker) or latest_names.get(talker) or talker
@@ -377,6 +411,7 @@ class Builder:
                         continue
 
                     for lid, server_id, ltype, ts, content, packed, ct, sender_id in rows:
+                        ts = normalize_ts(ts)
                         text = unzstd(content) if ct == 4 else (
                             content.decode("utf-8", "ignore") if isinstance(content, bytes) else (content or ""))
                         info = parser.parse(ltype, text, packed or b"")
@@ -474,7 +509,7 @@ class Builder:
                 rec = {
                     "uid": row[0], "talker": row[1], "talker_name": row[2],
                     "sender": row[3], "sender_name": row[4], "is_self": bool(row[5]),
-                    "time": datetime.datetime.fromtimestamp(row[6]).isoformat(sep=" ", timespec="seconds"),
+                    "time": _safe_fmt_ts(row[6], "%Y-%m-%d %H:%M:%S", fallback=""),
                     "ts": row[6], "kind": row[7], "text": row[8], "url": row[9],
                     "quoted": row[10], "media": row[11],
                 }
@@ -498,17 +533,17 @@ class Builder:
             for talker, name, cnt, first, last in sessions:
                 f.write("\n## %s（%d 条）\n\n" % (name or talker, cnt))
                 f.write("时间范围：%s ~ %s\n\n" % (
-                    datetime.datetime.fromtimestamp(first).strftime("%Y-%m-%d"),
-                    datetime.datetime.fromtimestamp(last).strftime("%Y-%m-%d")))
+                    _safe_fmt_ts(first, "%Y-%m-%d", fallback="0000-00-00"),
+                    _safe_fmt_ts(last, "%Y-%m-%d", fallback="0000-00-00")))
                 prev_day = None
                 for ts, sender, is_self, kind, text, url, quoted, mpath in self.con.execute(
                         "select ts,sender_name,is_self,kind,text,url,quoted,media_path from messages"
                         " where talker=? order by ts", (talker,)):
-                    day = datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
+                    day = _safe_fmt_ts(ts, "%Y-%m-%d", fallback="0000-00-00")
                     if day != prev_day:
                         f.write("\n### %s\n\n" % day)
                         prev_day = day
-                    when = datetime.datetime.fromtimestamp(ts).strftime("%H:%M")
+                    when = _safe_fmt_ts(ts, "%H:%M", fallback="00:00")
                     who = "我" if is_self else (sender or "对方")
                     text_safe = text or ""
                     line = "- `%s` **%s**：%s" % (when, who, text_safe.replace("\n", " "))
@@ -607,16 +642,35 @@ def export_segment_markdown(
     where, params = [], []
     matched_sessions = []
     if talker:
+        # 三级短路查询：1) 精确 talker ID → 2) 精确 name → 3) 转义 LIKE 模糊匹配
         sessions = con.execute(
-            "select talker, name from sessions where talker=? or name=? or name like ? or talker like ?",
-            (talker, talker, "%%%s%%" % talker, "%%%s%%" % talker)).fetchall()
+            "select talker, name from sessions where talker=?",
+            (talker,),
+        ).fetchall()
         if not sessions:
-            con.close()
-            raise SystemExit("找不到匹配的会话：%s（可先运行 list 查看会话名）" % talker)
+            sessions = con.execute(
+                "select talker, name from sessions where name=?",
+                (talker,),
+            ).fetchall()
+            if len(sessions) > 1:
+                con.close()
+                raise SystemExit(_format_ambiguous_talker_error(talker, sessions))
+        if not sessions:
+            pat = "%%%s%%" % _escape_like(talker)
+            sessions = con.execute(
+                "select talker, name from sessions"
+                " where name like ? escape '\\' or talker like ? escape '\\'",
+                (pat, pat),
+            ).fetchall()
+            if not sessions:
+                con.close()
+                raise SystemExit("找不到匹配的会话：%s（可先运行 list 查看会话名）" % talker)
+            if len(sessions) > 1:
+                con.close()
+                raise SystemExit(_format_ambiguous_talker_error(talker, sessions))
         matched_sessions = [dict(r) for r in sessions]
-        t_ids = [r["talker"] for r in sessions]
-        where.append("talker in (%s)" % ",".join("?" * len(t_ids)))
-        params.extend(t_ids)
+        where.append("talker = ?")
+        params.append(sessions[0]["talker"])
 
     ts_from = _parse_date_bound(date_from, end=False)
     ts_to = _parse_date_bound(date_to, end=True)
@@ -627,8 +681,8 @@ def export_segment_markdown(
         where.append("ts <= ?")
         params.append(ts_to)
     if keyword:
-        where.append("(text like ? or url like ? or quoted like ?)")
-        kw_pat = "%%%s%%" % keyword
+        where.append("(text like ? escape '\\' or url like ? escape '\\' or quoted like ? escape '\\')")
+        kw_pat = "%%%s%%" % _escape_like(keyword)
         params.extend([kw_pat, kw_pat, kw_pat])
 
     sql = ("select uid,talker,talker_name,sender_name,is_self,ts,kind,text,url,quoted,media_path"
@@ -679,8 +733,8 @@ def export_segment_markdown(
 
     title_name = (matched_sessions[0]["name"] or matched_sessions[0]["talker"]) if len(matched_sessions) == 1 else (
         talker or "微信聊天记录")
-    t_min = datetime.datetime.fromtimestamp(rows[0]["ts"]).strftime("%Y-%m-%d %H:%M")
-    t_max = datetime.datetime.fromtimestamp(rows[-1]["ts"]).strftime("%Y-%m-%d %H:%M")
+    t_min = _safe_fmt_ts(rows[0]["ts"], "%Y-%m-%d %H:%M", fallback="0000-00-00 00:00")
+    t_max = _safe_fmt_ts(rows[-1]["ts"], "%Y-%m-%d %H:%M", fallback="0000-00-00 00:00")
 
     lines = [
         "# %s" % title_name,
@@ -695,11 +749,11 @@ def export_segment_markdown(
     prev_day = None
     multi_talker = len({r["talker"] for r in rows}) > 1
     for r in rows:
-        day = datetime.datetime.fromtimestamp(r["ts"]).strftime("%Y-%m-%d")
+        day = _safe_fmt_ts(r["ts"], "%Y-%m-%d", fallback="0000-00-00")
         if day != prev_day:
             lines.extend(["", "## %s" % day, ""])
             prev_day = day
-        when = datetime.datetime.fromtimestamp(r["ts"]).strftime("%H:%M")
+        when = _safe_fmt_ts(r["ts"], "%H:%M", fallback="00:00")
         who = "我" if r["is_self"] else (r["sender_name"] or "对方")
         tlabel = (" · `%s`" % (r["talker_name"] or r["talker"])) if multi_talker else ""
         lines.append("### `%s` %s%s" % (when, who, tlabel))
