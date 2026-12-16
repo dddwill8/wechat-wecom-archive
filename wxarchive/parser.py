@@ -13,7 +13,10 @@ import re
 import xml.etree.ElementTree as ET
 from typing import Dict, List, Optional
 
-URL_RE = re.compile(r"https?://[^\s\u4e00-\u9fff<>\"']+", re.I)
+URL_RE = re.compile(
+    r"https?://[^\s\u4e00-\u9fff\u3000-\u303f\uff00-\uffef\u2014\u2018-\u201d\u2026<>\"'`]+",
+    re.I,
+)
 PLACEHOLDER_RE = re.compile(r"<!\[CDATA\[(.*?)\]\]>", re.S)
 BAD_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 BAD_AMP_RE = re.compile(r"&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);)")
@@ -79,7 +82,7 @@ def extract_urls(text: str) -> List[str]:
         return []
     urls = URL_RE.findall(text)
     # 句末标点别带进去
-    return [u.rstrip(").,;，。；）】]") for u in urls]
+    return [u.rstrip(").,;!?]\"'") for u in urls]
 
 
 def parse(local_type: int, content: str, packed: bytes = b"") -> Dict:

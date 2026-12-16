@@ -116,6 +116,18 @@ class ParserUrlSecurityTest(unittest.TestCase):
         self.assertEqual(res_good["url"], "https://work.weixin.qq.com/test")
         self.assertEqual(res_good["kind"], "link")
 
+    def test_extract_urls_cjk_and_fullwidth_punctuation_boundaries(self) -> None:
+        cases = [
+            ("参考 https://a.com/1、https://b.com/2 两个地址", ["https://a.com/1", "https://b.com/2"]),
+            ("见《https://a.com》和“https://b.com”以及‘https://c.com’", ["https://a.com", "https://b.com", "https://c.com"]),
+            ("确认一下 https://c.com/x？还有 https://d.com/y！", ["https://c.com/x", "https://d.com/y"]),
+            ("英文句末 (https://e.com/z!), https://f.com/q? 和 `https://g.com/k`", ["https://e.com/z", "https://f.com/q", "https://g.com/k"]),
+        ]
+        for text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(wx_parser.extract_urls(text), expected)
+                self.assertEqual(wecom_parser.extract_urls(text), expected)
+
 
 class ViewerBuildAndCollectTest(unittest.TestCase):
     """M-02 / M-03 / H-01 / H-02 / L-02c: viewer 采集、JSON 转义与前端脚本安全逻辑。"""
@@ -288,6 +300,17 @@ assert(l2.includes('href="https://example.com"'), l2);
 const l3 = linkify('访问 https://example.com/path。');
 assert(l3.includes('href="https://example.com/path"'), l3);
 assert(l3.endsWith('。'), l3);
+const l4 = linkify('https://a.com/1、https://b.com/2');
+assert.strictEqual(
+  l4,
+  '<a href="https://a.com/1" target="_blank" rel="noreferrer">https://a.com/1</a>、<a href="https://b.com/2" target="_blank" rel="noreferrer">https://b.com/2</a>'
+);
+const l5 = linkify('《https://a.com》与“https://b.com”');
+assert(l5.includes('《<a href="https://a.com" target="_blank" rel="noreferrer">https://a.com</a>》'), l5);
+assert(l5.includes('“<a href="https://b.com" target="_blank" rel="noreferrer">https://b.com</a>”'), l5);
+const l6 = linkify('https://c.com/x？还有 https://d.com/y！');
+assert(l6.includes('<a href="https://c.com/x" target="_blank" rel="noreferrer">https://c.com/x</a>？'), l6);
+assert(l6.includes('<a href="https://d.com/y" target="_blank" rel="noreferrer">https://d.com/y</a>！'), l6);
 
 // 4) renderBody 媒体状态提示
 const bSkipped = renderBody({kind: 'file', text: '[文件]', media_path: '', media_kind: 'file', media_status: 'skipped'});
