@@ -129,6 +129,7 @@ class KeycapSecurityTest(unittest.TestCase):
                 created_dirs.append(d)
                 return d
 
+            buf = io.StringIO()
             with (
                 mock.patch("wxarchive.keycap.platform.machine", return_value="arm64"),
                 mock.patch("wxarchive.keycap.shutil.which", return_value="/usr/bin/lldb"),
@@ -137,12 +138,352 @@ class KeycapSecurityTest(unittest.TestCase):
                 mock.patch("wxarchive.keycap.tempfile.mkdtemp", side_effect=fake_mkdtemp),
                 mock.patch("wxarchive.keycap.subprocess.run",
                            side_effect=subprocess.TimeoutExpired(cmd="lldb", timeout=10)),
+                contextlib.redirect_stdout(buf),
             ):
-                with self.assertRaises(subprocess.TimeoutExpired):
-                    keycap.capture(acc, seconds=5, restart=False)
+                got = keycap.capture(acc, seconds=5, restart=False)
 
+            self.assertIsNone(got)
+            self.assertIn("超时", buf.getvalue())
             self.assertEqual(len(created_dirs), 1)
             self.assertFalse(os.path.exists(created_dirs[0]))
+
+    def test_capture_rescues_valid_key_on_timeout(self) -> None:
+        raw_key = bytes.fromhex("a1b2c3d4e5f60718" * 4)
+        acc = SimpleNamespace(message_db="/fake/message_0.db")
+        with tempfile.TemporaryDirectory() as parent_tmp:
+            created_dirs: list[str] = []
+            orig_mkdtemp = tempfile.mkdtemp
+
+            def fake_mkdtemp(prefix: str = "wxcap-") -> str:
+                d = orig_mkdtemp(prefix=prefix, dir=parent_tmp)
+                created_dirs.append(d)
+                return d
+
+            def fake_run_timeout(cmd, capture_output=True, text=True, timeout=None):
+                Path(os.path.join(created_dirs[0], "keys.txt")).write_text(
+                    raw_key.hex() + "\n", encoding="utf-8"
+                )
+                raise subprocess.TimeoutExpired(cmd=cmd, timeout=timeout or 10)
+
+            with (
+                mock.patch("wxarchive.keycap.platform.machine", return_value="arm64"),
+                mock.patch("wxarchive.keycap.shutil.which", return_value="/usr/bin/lldb"),
+                mock.patch("wxarchive.keycap.sip_disabled", return_value=True),
+                mock.patch("wxarchive.keycap.wechat_pid", return_value=12345),
+                mock.patch("wxarchive.keycap.tempfile.mkdtemp", side_effect=fake_mkdtemp),
+                mock.patch("wxarchive.keycap.subprocess.run", side_effect=fake_run_timeout),
+                mock.patch("wxarchive.keycap.sqlcipher.best_rounds", return_value=256000),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                got = keycap.capture(acc, seconds=5, restart=False)
+
+            self.assertEqual(got, raw_key)
+            self.assertEqual(len(created_dirs), 1)
+            self.assertFalse(os.path.exists(created_dirs[0]))
+
+    def test_sip_disabled_exact_parsing(self) -> None:
+        cases = [
+            ("System Integrity Protection status: enabled.", False),
+            ("System Integrity Protection status: disabled.", True),
+            (
+                "System Integrity Protection status: unknown (Custom Configuration).\n"
+                "Configuration:\n"
+                "\tApple Internal: disabled\n"
+                "\tDebugging Restrictions: enabled\n",
+                False,
+            ),
+            (
+                "System Integrity Protection status: unknown (Custom Configuration).\n"
+                "Configuration:\n"
+                "\tApple Internal: disabled\n"
+                "\tDebugging Restrictions: disabled\n",
+                True,
+            ),
+            ("unknown", False),
+        ]
+        for text, expected in cases:
+            with mock.patch("wxarchive.keycap.sip_status", return_value=text):
+                self.assertEqual(keycap.sip_disabled(), expected, msg=text)
+
+    def test_capture_aborts_on_sip_enabled_without_restarting_wechat(self) -> None:
+        acc = SimpleNamespace(message_db="/fake/message_0.db")
+        with (
+            mock.patch("wxarchive.keycap.platform.machine", return_value="arm64"),
+            mock.patch("wxarchive.keycap.shutil.which", return_value="/usr/bin/lldb"),
+            mock.patch("wxarchive.keycap.sip_disabled", return_value=False),
+            mock.patch("wxarchive.keycap._quit_wechat") as m_quit,
+            mock.patch("wxarchive.keycap._launch_wechat") as m_launch,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            got = keycap.capture(acc, seconds=5, restart=True)
+        self.assertIsNone(got)
+        m_quit.assert_not_called()
+        m_launch.assert_not_called()
+
+    def test_capture_rejects_invalid_seconds_and_newline_script_path(self) -> None:
+        acc = SimpleNamespace(message_db="/fake/message_0.db")
+        for bad_sec in (0, -1, -60, False):
+            with self.assertRaises(ValueError):
+                keycap.capture(acc, seconds=bad_sec)
+
+        with (
+            mock.patch("wxarchive.keycap.platform.machine", return_value="arm64"),
+            mock.patch("wxarchive.keycap.shutil.which", return_value="/usr/bin/lldb"),
+            mock.patch("wxarchive.keycap.sip_disabled", return_value=True),
+            mock.patch("wxarchive.keycap.wechat_pid", return_value=12345),
+            mock.patch("wxarchive.keycap.tempfile.mkdtemp", return_value="/tmp/bad\nline"),
+            mock.patch("wxarchive.keycap.os.chmod"),
+            mock.patch("wxarchive.keycap.shutil.rmtree"),
+        ):
+            with self.assertRaises(ValueError):
+                keycap.capture(acc, seconds=5, restart=False)
+
+    def test_parse_keys_rejects_odd_length_hex(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, "keys.txt")
+            Path(p).write_text("0" * 63 + "\n" + "a" * 64 + "\n" + "g" * 64 + "\n", encoding="utf-8")
+            self.assertEqual(keycap._parse_keys(p), ["a" * 64])
+
+    def test_quit_wechat_handles_osascript_error_and_waits_for_pid_exit(self) -> None:
+        kill_calls: list[tuple[int, int]] = []
+        state = {"sigterm_sent": False, "post_term_checks": 0}
+
+        def fake_kill(pid: int, sig: int) -> None:
+            kill_calls.append((pid, sig))
+            if sig == 15:
+                state["sigterm_sent"] = True
+                return
+            if sig == 0:
+                if not state["sigterm_sent"]:
+                    return
+                state["post_term_checks"] += 1
+                if state["post_term_checks"] >= 2:
+                    raise ProcessLookupError
+
+        with (
+            mock.patch("wxarchive.keycap.subprocess.run", side_effect=subprocess.TimeoutExpired("osascript", 30)),
+            mock.patch("wxarchive.keycap.wechat_pid", return_value=99999),
+            mock.patch("wxarchive.keycap.os.kill", side_effect=fake_kill),
+            mock.patch("wxarchive.keycap.time.sleep"),
+        ):
+            keycap._quit_wechat(99999)
+
+        self.assertIn((99999, 15), kill_calls)
+        self.assertEqual(state["post_term_checks"], 2)
+
+    def test_wechat_and_wecom_pid_pass_uid_filter(self) -> None:
+        seen_cmds: list[list[str]] = []
+
+        def fake_run(cmd, capture_output=True, text=True, env=None, timeout=None):
+            seen_cmds.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout="bad\n43210\n", stderr="")
+
+        with mock.patch("wxarchive.keycap.subprocess.run", side_effect=fake_run):
+            self.assertEqual(keycap.wechat_pid(), 43210)
+        self.assertEqual(seen_cmds[0][:3], ["pgrep", "-u", str(os.getuid())])
+
+        seen_cmds.clear()
+        with mock.patch("wxarchive.wecom.keycap.subprocess.run", side_effect=fake_run):
+            self.assertEqual(wecom_keycap.wecom_pid(), 43210)
+        self.assertEqual(seen_cmds[0][:3], ["pgrep", "-u", str(os.getuid())])
+
+    def test_lldb_scripts_security_invariants(self) -> None:
+        # 个人微信 LLDB 脚本：32 位 rounds（w6 / & 0xFFFFFFFF）、finally detach、0o600 原子写盘
+        self.assertIn('FindRegister("w6")', keycap._LLDB_SCRIPT)
+        self.assertIn("0xFFFFFFFF", keycap._LLDB_SCRIPT)
+        self.assertIn("finally:", keycap._LLDB_SCRIPT)
+        self.assertIn("process.Detach()", keycap._LLDB_SCRIPT)
+        self.assertIn("0o600", keycap._LLDB_SCRIPT)
+        self.assertIn("os.replace(", keycap._LLDB_SCRIPT)
+
+        # 企业微信 LLDB 脚本：finally detach、end <= addr 防死循环、配额截断、0o600
+        self.assertIn("finally:", wecom_keycap._LLDB_DUMP_SCRIPT)
+        self.assertIn("process.Detach()", wecom_keycap._LLDB_DUMP_SCRIPT)
+        self.assertIn("end <= base or end <= addr", wecom_keycap._LLDB_DUMP_SCRIPT)
+        self.assertIn("min(size, MAX_BYTES - total)", wecom_keycap._LLDB_DUMP_SCRIPT)
+        self.assertIn("0o600", wecom_keycap._LLDB_DUMP_SCRIPT)
+
+    def test_wecom_capture_all_guards_timeout_newline_and_cleanup_warning(self) -> None:
+        with self.assertRaises(ValueError):
+            wecom_keycap.capture_all(accounts=[], max_mb=-1)
+
+        acc = SimpleNamespace(vid="1688850000000099", message_db="/fake/m.db", profile_info_db=None)
+        with (
+            mock.patch("wxarchive.wecom.keycap.shutil.which", return_value="/usr/bin/lldb"),
+            mock.patch("wxarchive.wecom.keycap.wx_keycap.sip_disabled", return_value=True),
+            mock.patch("wxarchive.wecom.keycap.wecom_pid", return_value=23456),
+            mock.patch("wxarchive.wecom.keycap.tempfile.mkdtemp", return_value="/tmp/wecom\ninject"),
+            mock.patch("wxarchive.wecom.keycap.os.chmod"),
+            mock.patch("wxarchive.wecom.keycap.os.makedirs"),
+            mock.patch("wxarchive.wecom.keycap.shutil.rmtree"),
+        ):
+            with self.assertRaises(ValueError):
+                wecom_keycap.capture_all(accounts=[acc], max_mb=16)
+
+        with tempfile.TemporaryDirectory() as parent_tmp:
+            created: list[str] = []
+            orig_mkdtemp = tempfile.mkdtemp
+
+            def fake_mkdtemp(prefix: str = "wecom-cap-") -> str:
+                d = orig_mkdtemp(prefix=prefix, dir=parent_tmp)
+                created.append(d)
+                return d
+
+            buf = io.StringIO()
+            with (
+                mock.patch("wxarchive.wecom.keycap.shutil.which", return_value="/usr/bin/lldb"),
+                mock.patch("wxarchive.wecom.keycap.wx_keycap.sip_disabled", return_value=True),
+                mock.patch("wxarchive.wecom.keycap.wecom_pid", return_value=23456),
+                mock.patch("wxarchive.wecom.keycap.tempfile.mkdtemp", side_effect=fake_mkdtemp),
+                mock.patch("wxarchive.wecom.keycap.subprocess.run",
+                           side_effect=subprocess.TimeoutExpired(cmd="lldb", timeout=300, stderr="lldb timed out")),
+                mock.patch("wxarchive.wecom.keycap.shutil.rmtree", side_effect=PermissionError("busy")),
+                contextlib.redirect_stdout(buf),
+            ):
+                got = wecom_keycap.capture_all(accounts=[acc], max_mb=16)
+
+            self.assertEqual(got, {})
+            out = buf.getvalue()
+            self.assertIn("超时", out)
+            self.assertIn("清理临时内存切片目录失败", out)
+            self.assertIn(created[0], out)
+
+    def test_wecom_scan_blobs_handles_bad_hex_output_nonzero_rc_and_bad_vid(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            plain_db = os.path.join(tmp, "plain.db")
+            con = sqlite3.connect(plain_db)
+            con.execute("PRAGMA page_size=4096")
+            con.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
+            con.commit()
+            con.close()
+            plain_p1 = Path(plain_db).read_bytes()[: wecom_crypto.PAGE_SIZE]
+
+            key = bytes.fromhex("0123456789abcdef1122334455667788")
+            data_root = os.path.join(tmp, "WXWork", "Data", "1688850000000088")
+            os.makedirs(os.path.join(data_root, "Data"), exist_ok=True)
+            acc = WeComAccount(
+                vid="1688850000000088",
+                container=tmp,
+                data_root=data_root,
+                profile_id="A" * 32,
+                profile_dir=os.path.join(tmp, "Profiles", "A" * 32),
+            )
+            Path(acc.message_db).write_bytes(wecom_crypto.encrypt_page(key, plain_p1, 1))
+            blob = os.path.join(tmp, "rw_0.bin")
+            Path(blob).write_bytes(b"\x00" * 64)
+
+            bad_acc = WeComAccount(
+                vid="1688 85\n99",
+                container=tmp,
+                data_root=data_root,
+                profile_id="A" * 32,
+                profile_dir=os.path.join(tmp, "Profiles", "A" * 32),
+            )
+            with self.assertRaises(ValueError):
+                wecom_keycap.build_scan_targets([bad_acc])
+
+            fake_proc = subprocess.CompletedProcess(
+                args=["scanner"],
+                returncode=1,
+                stdout=f"HIT\t{acc.vid}:db\t{'z' * 32}\nHIT\t{acc.vid}:db\t{key.hex()}\n",
+                stderr="scan: partial read error\n",
+            )
+            buf = io.StringIO()
+            with (
+                mock.patch("wxarchive.wecom.keycap.compile_scanner", return_value="/fake/wecom_scan"),
+                mock.patch("wxarchive.wecom.keycap.subprocess.run", return_value=fake_proc) as m_run,
+                contextlib.redirect_stdout(buf),
+            ):
+                found = wecom_keycap.scan_blobs_for_keys([acc], [blob], tmp)
+
+            self.assertEqual(found, {acc.vid: {"db_key": key.hex()}})
+            self.assertIn("异常退出（rc=1）", buf.getvalue())
+            self.assertIn("partial read error", buf.getvalue())
+            # 确认走 --list 清单模式
+            self.assertEqual(m_run.call_args[0][0][2], "--list")
+
+    def test_wecom_c_scanner_warnings_malformed_spec_over64_and_manifest(self) -> None:
+        if shutil.which("clang") is None:
+            self.skipTest("clang 不可用，跳过离线 C 扫描器回归测试")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "scanner.c")
+            binp = os.path.join(tmp, "scanner")
+            Path(src).write_text(wecom_keycap._SCANNER_C, encoding="utf-8")
+
+            # 1) -Wall -Wextra -Wsign-conversion 编译 0 警告
+            comp = subprocess.run(
+                [
+                    "clang", "-O2", "-Wall", "-Wextra", "-Wsign-conversion",
+                    "-Wno-deprecated-declarations", "-lpthread", "-o", binp, src,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(comp.returncode, 0, msg=comp.stderr)
+            self.assertEqual(comp.stderr, "", msg=f"unexpected compiler warnings:\n{comp.stderr}")
+
+            # 准备合法明文首页与第 65 个真实目标
+            plain_db = os.path.join(tmp, "plain.db")
+            con = sqlite3.connect(plain_db)
+            con.execute("PRAGMA page_size=4096")
+            con.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
+            con.commit()
+            con.close()
+            plain_p1 = Path(plain_db).read_bytes()[: wecom_crypto.PAGE_SIZE]
+            iv1_hex = wecom_crypto.page_iv(1).hex()
+
+            real_key = bytes.fromhex("102030405060708090a0b0c0d0e0f001")
+            enc_p1 = wecom_crypto.encrypt_page(real_key, plain_p1, 1)
+            real_frag = enc_p1[16:24].hex()
+            real_ct0 = (enc_p1[8:16] + enc_p1[24:32]).hex()
+
+            blob = os.path.join(tmp, "blob_hit.bin")
+            Path(blob).write_bytes((b"\x11" * 128) + real_key + (b"\x22" * 128))
+
+            # 2) 非法 hex（iv / frag / ct0）必须返回非 0 并在 stderr 报错
+            for name, bad_spec in (
+                ("bad_iv.txt", f"{'z' * 32}\nacc:db {real_frag} {real_ct0}\n"),
+                ("bad_frag.txt", f"{iv1_hex}\nacc:db {'g' * 16} {real_ct0}\n"),
+                ("bad_ct0.txt", f"{iv1_hex}\nacc:db {real_frag} {'x' * 32}\n"),
+            ):
+                sp = os.path.join(tmp, name)
+                Path(sp).write_text(bad_spec, encoding="utf-8")
+                res = subprocess.run([binp, sp, blob], capture_output=True, text=True, timeout=30)
+                self.assertNotEqual(res.returncode, 0, msg=name)
+                self.assertTrue(res.stderr.strip(), msg=name)
+
+            # 3) >63B 超长标签后跟合法目标：不致后续错位，仍正常命中
+            long_lbl_spec = os.path.join(tmp, "long_lbl.txt")
+            Path(long_lbl_spec).write_text(
+                f"{iv1_hex}\n{'L' * 80} {'00' * 8} {'11' * 16}\nvalid:db {real_frag} {real_ct0}\n",
+                encoding="utf-8",
+            )
+            res_long = subprocess.run([binp, long_lbl_spec, blob], capture_output=True, text=True, timeout=30)
+            self.assertEqual(res_long.returncode, 0, msg=res_long.stderr)
+            self.assertIn(f"HIT\tvalid:db\t{real_key.hex()}", res_long.stdout)
+
+            # 4) >64 目标（第 65 个为真实目标）+ --list 多文件清单模式
+            over64_lines = [iv1_hex]
+            for idx in range(64):
+                over64_lines.append(f"dummy_{idx}:db {'00' * 8} {'ff' * 16}")
+            over64_lines.append(f"target_65:db {real_frag} {real_ct0}")
+            over64_spec = os.path.join(tmp, "over64.txt")
+            Path(over64_spec).write_text("\n".join(over64_lines) + "\n", encoding="utf-8")
+
+            manifest_paths = []
+            for idx in range(30):
+                b = os.path.join(tmp, f"empty_{idx:03d}.bin")
+                Path(b).write_bytes(b"\x00" * 64)
+                manifest_paths.append(b)
+            manifest_paths.append(blob)
+            manifest = os.path.join(tmp, "blobs.list")
+            Path(manifest).write_text("\n".join(manifest_paths) + "\n", encoding="utf-8")
+
+            res_list = subprocess.run([binp, over64_spec, "--list", manifest], capture_output=True, text=True, timeout=30)
+            self.assertEqual(res_list.returncode, 0, msg=res_list.stderr)
+            self.assertIn(f"HIT\ttarget_65:db\t{real_key.hex()}", res_list.stdout)
 
     def test_wecom_lldb_dump_script_unlimited_when_max_mb_non_positive(self) -> None:
         rendered = wecom_keycap._LLDB_DUMP_SCRIPT.format(outdir="/tmp/x", max_mb=0)
