@@ -2355,6 +2355,73 @@ class WechatArchiveTest(unittest.TestCase):
         self.assertEqual(unzstd(b"\x28\xb5\x2f\xfd" + b"\xff\x00\xde\xad" * 8), "")
         self.assertEqual(unzstd(b"\x50\x2a\x4d\x18" + b"\xff\x00\xde\xad" * 8), "")
 
+    def test_is_fts_index_db_and_account_db_files_filtering(self) -> None:
+        true_cases = [
+            "contact_fts.db",
+            "message_fts.db",
+            "favorite_fts.db",
+            "message_fts_0.db",
+            "fts.db",
+            "fts_1.db",
+            "CONTACT_FTS.DB",
+            "/tmp/db_storage/contact/contact_fts.db",
+            "message/message_fts_0.db",
+            "favorite/FAVORITE_FTS.DB",
+        ]
+        for name in true_cases:
+            with self.subTest(true_case=name):
+                self.assertTrue(wx_paths.is_fts_index_db(name))
+
+        false_cases = [
+            "message_0.db",
+            "contact.db",
+            "favorite.db",
+            "drafts.db",
+            "gifts.db",
+            "fts_notes.db",
+            "contact_fts.db-wal",
+            "",
+            "hardlink.db",
+            "/tmp/db_storage/misc/drafts.db",
+        ]
+        for name in false_cases:
+            with self.subTest(false_case=name):
+                self.assertFalse(wx_paths.is_fts_index_db(name))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "xwechat_files" / "wxid_me_1234"
+            db_storage = root / "db_storage"
+            sample_files = [
+                "message/message_0.db",
+                "message/message_0.db-wal",
+                "message/message_fts.db",
+                "message/message_fts_0.db",
+                "contact/contact.db",
+                "contact/contact_fts.db",
+                "contact/CONTACT_FTS.DB",
+                "favorite/favorite_fts.db",
+                "misc/drafts.db",
+                "misc/EXTRA.DB",
+                "misc/fts.db",
+                "misc/notes.txt",
+            ]
+            for rel in sample_files:
+                p = db_storage / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b"x")
+
+            acc = Account(root=str(root), container=tmp, wxid="wxid_me_1234")
+            got_rels = [os.path.relpath(p, db_storage) for p in acc.db_files()]
+            self.assertEqual(
+                got_rels,
+                sorted([
+                    os.path.join("contact", "contact.db"),
+                    os.path.join("message", "message_0.db"),
+                    os.path.join("misc", "EXTRA.DB"),
+                    os.path.join("misc", "drafts.db"),
+                ]),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
