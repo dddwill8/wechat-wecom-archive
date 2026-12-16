@@ -621,6 +621,84 @@ class WechatArchiveTest(unittest.TestCase):
             res_all = export_segment_markdown(str(archive_db), str(out_dir), str(out_dir / "seg_all"), talker=None)
             self.assertEqual(res_all["messages"], 7)
 
+    def test_legacy_misaligned_msg_fts_self_heals_on_incremental_run(self) -> None:
+        """存量旧库 msg_fts.rowid 漂移或存在冗余行时，增量同步应自动对齐重建且不报 IntegrityError。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            acc_root = base / "xwechat_files" / "wxid_me"
+            dec_dir = base / "decrypted"
+            out_dir = base / "out"
+            archive_db = out_dir / "archive.db"
+            out_dir.mkdir(parents=True)
+
+            acc = Account(root=str(acc_root), container=tmp, wxid="wxid_me")
+            talker = "wxid_legacy"
+            tbl = "Msg_" + acc.md5(talker)
+            _init_contact_db(
+                dec_dir / "contact" / "contact.db",
+                [("wxid_me", "", "Me"), (talker, "旧友", "Old")],
+            )
+            _init_session_db(dec_dir / "session" / "session.db", [talker])
+
+            # 模拟旧版 archive.db：messages 只有 rowid=1，但 msg_fts 已占用 rowid=2（且存在错位）
+            con = sqlite3.connect(str(archive_db))
+            con.executescript(SCHEMA)
+            con.execute(
+                "INSERT INTO messages(rowid,uid,talker,talker_name,sender,sender_name,is_self,ts,"
+                "local_type,kind,text,url,quoted,media_path,media_kind,src_table,extra)"
+                " VALUES(1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (f"{tbl}:1", talker, "旧友", talker, "旧友", 0, 1767225600,
+                 1, "text", "历史消息一号", "", "引用旧文", "", "", tbl, ""),
+            )
+            # 故意在 msg_fts 插入偏移的 rowid=2 与冗余 rowid=3，模拟旧库无对齐写入
+            con.execute(
+                "INSERT INTO msg_fts(rowid,text,talker_name,uid) VALUES(2,'历史消息一号','旧友',?)",
+                (f"{tbl}:1",),
+            )
+            con.execute(
+                "INSERT INTO msg_fts(rowid,text,talker_name,uid) VALUES(3,'孤儿残留','旧友','ghost:99')",
+            )
+            con.commit()
+            con.close()
+
+            # 增量新增一条消息（将分配 messages.rowid=2，修复前会与 msg_fts.rowid=2 冲突炸库）
+            _init_msg_db(
+                dec_dir / "message" / "message_0.db",
+                [(1, "wxid_me"), (2, talker)],
+                tbl,
+                [
+                    (1, 10, 1, 1767225600, "历史消息一号", b"", 0, 2),
+                    (2, 11, 1, 1767225660, "增量新消息二号", b"", 0, 2),
+                ],
+            )
+
+            b = Builder(acc, str(dec_dir), str(out_dir), str(archive_db))
+            stats = b.run(verbose=False)
+            self.assertEqual(stats["new"], 1)
+            self.assertEqual(stats["dup"], 1)
+
+            # 验证 _update_fts_row 在目标 rowid 被其他 uid 占用时也不会抛 IntegrityError
+            b.cur.execute("DELETE FROM msg_fts WHERE rowid=2")
+            b.cur.execute(
+                "INSERT INTO msg_fts(rowid,text,talker_name,uid) VALUES(2,'占位冲突','旧友','other:uid')"
+            )
+            b._update_fts_row(2, f"{tbl}:2", "更新后的二号消息", "旧友")
+            b.con.commit()
+            b.close()
+
+            con = sqlite3.connect(str(archive_db))
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM msg_fts").fetchone()[0], 2)
+            misaligned = con.execute(
+                "SELECT COUNT(*) FROM messages m LEFT JOIN msg_fts f ON m.rowid = f.rowid"
+                " WHERE f.rowid IS NULL OR f.uid != m.uid"
+            ).fetchone()[0]
+            self.assertEqual(misaligned, 0)
+            hit_old = con.execute("SELECT uid FROM msg_fts WHERE msg_fts MATCH '引用旧文'").fetchall()
+            hit_new = con.execute("SELECT uid FROM msg_fts WHERE msg_fts MATCH '更新后的二号'").fetchall()
+            self.assertEqual([r[0] for r in hit_old], [f"{tbl}:1"])
+            self.assertEqual([r[0] for r in hit_new], [f"{tbl}:2"])
+            con.close()
+
 
 if __name__ == "__main__":
     unittest.main()

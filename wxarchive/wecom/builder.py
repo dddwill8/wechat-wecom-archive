@@ -586,10 +586,12 @@ class WeComBuilder:
         row = self.cur.execute(
             "SELECT uid FROM msg_fts WHERE rowid=?", (msg_rowid,)
         ).fetchone()
-        if row and row[0] == old_uid:
+        if row:
             self.cur.execute("DELETE FROM msg_fts WHERE rowid=?", (msg_rowid,))
-        else:
+        if not row or row[0] != old_uid:
             self.cur.execute("DELETE FROM msg_fts WHERE uid=?", (old_uid,))
+        if new_uid != old_uid:
+            self.cur.execute("DELETE FROM msg_fts WHERE uid=?", (new_uid,))
         self.cur.execute(
             "INSERT INTO msg_fts(rowid, text, talker_name, uid) VALUES(?,?,?,?)",
             (msg_rowid, fts_text, talker_name, new_uid),
@@ -708,6 +710,7 @@ class WeComBuilder:
 
         self.load_contacts()
         self.load_sessions()
+        archive_mod.ensure_fts_aligned(self.cur)
         hints = self.account.conv_name_hints()
 
         # 先入主库 data/message.db，再用 profile/Messages1/Info.db 补齐最新未落主库的消息
