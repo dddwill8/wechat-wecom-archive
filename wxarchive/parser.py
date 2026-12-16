@@ -106,6 +106,7 @@ def parse(local_type: int, content: str, packed: bytes = b"") -> Dict:
     if main == MAIN_IMAGE:
         out["kind"] = "image"
         out["md5"] = _xml_attr(content, "img", "md5") or ""
+        out["hdmd5"] = _xml_attr(content, "img", "hdmd5") or ""
         out["text"] = "[图片]" + ("" if out["md5"] else "（无 md5）")
         return out
 
