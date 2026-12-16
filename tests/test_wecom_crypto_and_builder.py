@@ -7,6 +7,7 @@ import unittest
 
 from wxarchive.wecom import builder as wecom_builder
 from wxarchive.wecom import crypto as wecom_crypto
+from wxarchive.wecom import media as wecom_media
 from wxarchive.wecom.paths import WeComAccount
 
 
@@ -425,3 +426,58 @@ class WeComBuilderDedupAndHealTest(unittest.TestCase):
             t2 = wecom_builder._uid_tag("wecom:prof:S:1688852222222222_1688859999999999:1")
             self.assertNotEqual(t1, t2)
             self.assertEqual(len(t1), 29)  # 8位md5 + '_' + 20位tail
+
+    def test_wecom_media_index_and_cache_mapping_whitelist_and_symlink_blocking(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            outside = os.path.join(tmp, "outside.jpg")
+            with open(outside, "wb") as f:
+                f.write(b"\xff\xd8\xff\xe0" + b"OUTSIDE" * 100)
+
+            container = os.path.join(tmp, "container")
+            prof_dir = os.path.join(container, "Documents", "Profiles", "ABCD" * 8)
+            data_root = os.path.join(container, "WXWork", "Data", "1688850000000001")
+            acc = WeComAccount(
+                vid="1688850000000001",
+                container=container,
+                data_root=data_root,
+                profile_id="ABCD" * 8,
+                profile_dir=prof_dir,
+            )
+            img_dir = os.path.join(prof_dir, "Caches", "Images")
+            os.makedirs(img_dir, exist_ok=True)
+            os.makedirs(acc.data_dir, exist_ok=True)
+            os.makedirs(acc.cache_mapping_dir, exist_ok=True)
+
+            # 非白名单同容器文件：container/keys.json 与 Data/message.db
+            keys_json = os.path.join(container, "keys.json")
+            with open(keys_json, "wb") as f:
+                f.write(b'{"k":"secret"}' + b" " * 64)
+            msg_db = os.path.join(acc.data_dir, "message.db")
+            with open(msg_db, "wb") as f:
+                f.write(b"SQLite format 3\x00" + b"X" * 128)
+
+            valid_jpg = os.path.join(img_dir, "valid.jpg")
+            with open(valid_jpg, "wb") as f:
+                f.write(b"\xff\xd8\xff\xe0" + b"VALID" * 20)
+            sym_out = os.path.join(img_dir, "sym_out.jpg")
+            os.symlink(outside, sym_out)
+            sym_in = os.path.join(img_dir, "sym_in.jpg")
+            os.symlink(valid_jpg, sym_in)
+
+            cm_db = os.path.join(acc.cache_mapping_dir, "cm.db")
+            con = sqlite3.connect(cm_db)
+            con.execute("CREATE TABLE mapping(key TEXT, file_name TEXT, file_md5 TEXT)")
+            con.execute("INSERT INTO mapping VALUES(?, ?, ?)", ("1" * 32, outside, "1" * 32))
+            con.execute("INSERT INTO mapping VALUES(?, ?, ?)", ("2" * 32, keys_json, "2" * 32))
+            con.execute("INSERT INTO mapping VALUES(?, ?, ?)", ("3" * 32, msg_db, "3" * 32))
+            con.execute("INSERT INTO mapping VALUES(?, ?, ?)", ("4" * 32, sym_out, "4" * 32))
+            con.execute("INSERT INTO mapping VALUES(?, ?, ?)", ("5" * 32, sym_in, "5" * 32))
+            con.execute("INSERT INTO mapping VALUES(?, ?, ?)", ("6" * 32, valid_jpg, "6" * 32))
+            con.commit()
+            con.close()
+
+            idx = wecom_media.WeComMediaIndex(acc)
+            self.assertEqual(idx.total_indexed, 1)
+            self.assertEqual(idx.resolve(hashes=["6" * 32]), valid_jpg)
+            for blocked_hash in ("1" * 32, "2" * 32, "3" * 32, "4" * 32, "5" * 32):
+                self.assertIsNone(idx.resolve(hashes=[blocked_hash]))

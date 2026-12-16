@@ -60,6 +60,17 @@ def _verify_page_hmac(mac_key: bytes, page: bytes, page_no: int) -> bool:
     return hmac.compare_digest(calc, expected)
 
 
+def _is_valid_page1_header(pt16: bytes) -> bool:
+    """校验 SQLite 文件头 offset 16..31（去盐解密后首 16 字节）的固定结构特征。"""
+    return (
+        len(pt16) >= 8
+        and pt16[:2] == b"\x10\x00"
+        and pt16[2] in (1, 2)
+        and pt16[3] in (1, 2)
+        and pt16[5:8] == b"\x40\x20\x20"
+    )
+
+
 def _decrypt_page(enc_key: bytes, page: bytes, page_no: int) -> bytes:
     iv = page[PAGE - RES : PAGE - RES + IV]
     aes = AES.new(enc_key, AES.MODE_CBC, iv)
@@ -166,7 +177,7 @@ def _apply_wal_with_fallback(
                 if has_hmac and not _verify_page_hmac(mac_key, fpage, pgno):
                     raise ValueError("WAL 帧 page %d HMAC 校验失败" % pgno)
                 plain = _decrypt_page(enc_key, fpage, pgno)
-                if pgno == 1 and plain[16:18] != b"\x10\x00":
+                if pgno == 1 and not _is_valid_page1_header(plain[16:32]):
                     raise ValueError("WAL 帧 page 1 页头异常")
                 if pgno not in backup:
                     if pgno <= orig_pages:
@@ -222,9 +233,8 @@ def test_key(db_path: str, raw_key: bytes, rounds: int = KDF_ROUNDS) -> bool:
         return False
     enc_key = _derive(raw_key, head[:SALT], rounds)
     iv = head[PAGE - RES: PAGE - RES + IV]
-    pt = AES.new(enc_key, AES.MODE_CBC, iv).decrypt(head[SALT: PAGE - RES])
-    # 页头前 2 字节是页大小：0x1000 = 4096
-    return pt[:2] == b"\x10\x00"
+    pt16 = AES.new(enc_key, AES.MODE_CBC, iv).decrypt(head[SALT: SALT + 16])
+    return _is_valid_page1_header(pt16)
 
 
 def decrypt_file(src: str, dst: str, raw_key: bytes,
@@ -241,7 +251,7 @@ def decrypt_file(src: str, dst: str, raw_key: bytes,
         enc_key = _derive(raw_key, salt, rounds)
         mac_key = _derive_mac_key(enc_key, salt)
         plain1 = _decrypt_page(enc_key, page1, 1)
-        if plain1[16:18] != b"\x10\x00":
+        if not _is_valid_page1_header(plain1[16:32]):
             return "badkey"
 
         has_hmac = _verify_page_hmac(mac_key, page1, 1)
