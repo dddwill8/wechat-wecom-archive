@@ -454,7 +454,10 @@ class WeComBuilder:
         if ".." in norm.split("/"):
             return False
         full_path = os.path.join(self.out_dir, rp)
-        return media_mod._is_safe_regular_file(full_path, self.media_dir)
+        return (
+            media_mod._is_safe_regular_file(full_path, self.media_dir)
+            and media_mod._is_safe_regular_file(full_path, self.out_dir)
+        )
 
     def _save_media_meta(self, uid_tag: str, meta: Dict[str, Any], ts: int) -> Tuple[str, str]:
         src = self.media_index.resolve(
@@ -647,7 +650,7 @@ class WeComBuilder:
                 if info["kind"] == "record" and isinstance(info.get("record"), dict) and old_row[2]:
                     try:
                         old_rec = json.loads(old_row[2])
-                    except (TypeError, ValueError):
+                    except (TypeError, ValueError, RecursionError):
                         old_rec = None
                     if isinstance(old_rec, dict) and self._merge_record_media(info["record"], old_rec):
                         extra_json = json.dumps(info["record"], ensure_ascii=False)
@@ -1093,7 +1096,7 @@ class WeComBuilder:
                     try:
                         p_rec = json.loads(p_extra)
                         s_rec = json.loads(s_extra)
-                    except (TypeError, ValueError):
+                    except (TypeError, ValueError, RecursionError):
                         p_rec, s_rec = None, None
                     if isinstance(p_rec, dict) and isinstance(s_rec, dict):
                         if self._merge_record_media(s_rec, p_rec):

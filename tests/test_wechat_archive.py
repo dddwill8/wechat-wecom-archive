@@ -9,7 +9,18 @@ from pathlib import Path
 
 from wxarchive import media as media_mod
 from wxarchive import paths as wx_paths
-from wxarchive.archive import Builder, SCHEMA, export_segment_markdown, normalize_ts, unzstd
+from wxarchive.archive import (
+    Builder,
+    MAX_UNZSTD_BYTES,
+    SCHEMA,
+    _collect_record_media_paths,
+    _is_safe_archive_media,
+    _render_record_md,
+    _uid_tag,
+    export_segment_markdown,
+    normalize_ts,
+    unzstd,
+)
 from wxarchive.paths import Account
 
 
@@ -1496,7 +1507,7 @@ class WechatArchiveTest(unittest.TestCase):
             revive_file.write_bytes(b"\xff\xd8\xff\xe0\x00\x10JFIF" + b"\x02" * 24)
 
             # 同名 os.replace 升级换 inode 目标文件
-            tag5 = f"{tbl[:16]}_5"
+            tag5 = _uid_tag(f"{tbl}:5")
             same_name_target = media_dir / f"{tag5}_{h5[:12]}.png"
             same_name_target.write_bytes(b"\x89PNG\r\n\x1a\n" + b"O" * 16)
             old_same_ino = os.lstat(str(same_name_target)).st_ino
@@ -1901,6 +1912,450 @@ class WechatArchiveTest(unittest.TestCase):
             self.assertNotIn("\t", rows[f"{tbl}:3"])
             self.assertNotIn("\n", rows[f"{tbl}:3"])
             self.assertTrue((out_dir / rows[f"{tbl}:3"]).is_file())
+
+    def test_high1_media_root_narrowing_symlink_and_segment_export_dedup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            acc_root = base / "xwechat_files" / "wxid_me"
+            dec_dir = base / "decrypted"
+            out_dir = base / "out"
+            media_dir = out_dir / "media"
+            sub_dir = media_dir / "sub"
+            sub_dir.mkdir(parents=True)
+
+            # 敏感文件（与 media/ 同级或在 decrypted/ 下）
+            (out_dir / "keys.json").write_text('{"secret": "k"}', encoding="utf-8")
+            (out_dir / "decrypted" / "message").mkdir(parents=True)
+            (out_dir / "decrypted" / "message" / "message_0.db").write_bytes(b"SQLite format 3\x00")
+            archive_db = out_dir / "archive.db"
+
+            # 合法媒体文件与含控制字符的异常媒体文件
+            png_bytes = b"\x89PNG\r\n\x1a\n" + b"A" * 32
+            (media_dir / "foo.png").write_bytes(png_bytes)
+            (sub_dir / "a.png").write_bytes(png_bytes)
+            (media_dir / "bad\tctrl\n.png").write_bytes(png_bytes)
+
+            # 软链 base_dir 指向 out_dir（模拟 /var -> /private/var 或符号链接工作目录）
+            sym_base = base / "sym_out"
+            os.symlink(str(out_dir), str(sym_base))
+
+            # 预置归档库
+            con = sqlite3.connect(str(archive_db))
+            con.executescript(SCHEMA)
+            ts0 = 1767225600
+            msgs = [
+                ("u1", "wxid_a", "Alice", "wxid_a", "Alice", 0, ts0 + 1, 3, "image", "[图片]", "keys.json"),
+                ("u2", "wxid_a", "Alice", "wxid_a", "Alice", 0, ts0 + 2, 3, "image", "[图片]", "decrypted/message/message_0.db"),
+                ("u3", "wxid_a", "Alice", "wxid_a", "Alice", 0, ts0 + 3, 3, "image", "[图片]", "archive.db"),
+                ("u4", "wxid_a", "Alice", "wxid_a", "Alice", 0, ts0 + 4, 3, "image", "[图片]", "media/../keys.json"),
+                ("u5", "wxid_a", "Alice", "wxid_a", "Alice", 0, ts0 + 5, 3, "image", "[图片]", "media/foo.png"),
+                ("u6", "wxid_a", "Alice", "wxid_a", "Alice", 0, ts0 + 6, 3, "image", "[图片]", "media/./foo.png"),
+                ("u7", "wxid_a", "Alice", "wxid_a", "Alice", 0, ts0 + 7, 3, "image", "[图片]", "media/sub/a.png"),
+                ("u8", "wxid_a", "Alice", "wxid_a", "Alice", 0, ts0 + 8, 3, "image", "[图片]", "media/bad\tctrl\n.png"),
+            ]
+            for row in msgs:
+                con.execute(
+                    "INSERT INTO messages(uid,talker,talker_name,sender,sender_name,is_self,"
+                    "ts,local_type,kind,text,url,quoted,media_path,media_kind,src_table,extra)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?,'','',?,'image','Msg_a','')",
+                    row,
+                )
+            con.execute(
+                "INSERT INTO sessions(talker,name,msg_count,first_ts,last_ts) VALUES('wxid_a','Alice',?,?,?)",
+                (len(msgs), ts0 + 1, ts0 + len(msgs)),
+            )
+            con.commit()
+            con.close()
+
+            acc = Account(root=str(acc_root), container=tmp, wxid="wxid_me")
+            with Builder(acc, str(dec_dir), str(out_dir), str(archive_db)) as b:
+                for bad in ("keys.json", "decrypted/message/message_0.db", "archive.db", "media/../keys.json", "", "/etc/passwd", "media/a\x00b.png"):
+                    self.assertFalse(_is_safe_archive_media(bad, str(out_dir)), bad)
+                    self.assertFalse(b._is_healthy_media_file(bad), bad)
+                for good in ("media/foo.png", "media/sub/a.png", "media/./foo.png"):
+                    self.assertTrue(_is_safe_archive_media(good, str(out_dir)), good)
+                    self.assertTrue(_is_safe_archive_media(good, str(sym_base)), good)
+                    self.assertTrue(b._is_healthy_media_file(good), good)
+
+            # 1) copy_media=True：拒绝敏感文件、去重 media/foo.png 与 media/./foo.png、安全跳过控制字符文件名不崩导出
+            seg_copy = base / "seg_copy"
+            res_copy = export_segment_markdown(
+                str(archive_db), str(out_dir), str(seg_copy), talker="wxid_a", copy_media=True
+            )
+            self.assertEqual(res_copy["messages"], len(msgs))
+            self.assertEqual(res_copy["media"], 2)  # 仅 foo.png 与 a.png，不重复计数、不含敏感文件与控制字符文件
+            md_copy_text = Path(res_copy["md"]).read_text(encoding="utf-8")
+            for forbidden in ("keys.json", "message_0.db", "archive.db"):
+                self.assertNotIn(forbidden, md_copy_text)
+            copied_files = sorted(p.name for p in Path(res_copy["media_dir"]).iterdir())
+            self.assertEqual(copied_files, ["a.png", "foo.png"])
+
+            # 2) copy_media=False：同样拒绝敏感文件、放行合法 media/
+            seg_nocopy = base / "seg_nocopy.md"
+            res_nocopy = export_segment_markdown(
+                str(archive_db), str(sym_base), str(seg_nocopy), talker="wxid_a", copy_media=False
+            )
+            md_nocopy_text = Path(res_nocopy["md"]).read_text(encoding="utf-8")
+            for forbidden in ("keys.json", "message_0.db", "archive.db"):
+                self.assertNotIn(forbidden, md_nocopy_text)
+            self.assertIn("foo.png", md_nocopy_text)
+            self.assertIn("a.png", md_nocopy_text)
+
+            # 3) base_dir/media 自身为外部软链时，双重校验必须拒绝
+            outside = base / "outside_media"
+            outside.mkdir()
+            (outside / "leak.png").write_bytes(png_bytes)
+            sym_media_out = base / "out_sym_media"
+            sym_media_out.mkdir()
+            os.symlink(str(outside), str(sym_media_out / "media"))
+            sym_db = sym_media_out / "archive.db"
+            con = sqlite3.connect(str(sym_db))
+            con.executescript(SCHEMA)
+            con.execute(
+                "INSERT INTO messages(uid,talker,talker_name,sender,sender_name,is_self,"
+                "ts,local_type,kind,text,url,quoted,media_path,media_kind,src_table,extra)"
+                " VALUES('u_leak','wxid_a','Alice','wxid_a','Alice',0,?,3,'image','[图片]','','','media/leak.png','image','Msg_a','')",
+                (ts0 + 1,),
+            )
+            con.execute(
+                "INSERT INTO sessions(talker,name,msg_count,first_ts,last_ts) VALUES('wxid_a','Alice',1,?,?)",
+                (ts0 + 1, ts0 + 1),
+            )
+            con.commit()
+            con.close()
+
+            with Builder(acc, str(dec_dir), str(sym_media_out), str(sym_db)) as b_sym:
+                self.assertFalse(_is_safe_archive_media("media/leak.png", str(sym_media_out)))
+                self.assertFalse(b_sym._is_healthy_media_file("media/leak.png"))
+
+            res_leak_copy = export_segment_markdown(
+                str(sym_db), str(sym_media_out), str(base / "seg_leak_copy"), talker="wxid_a", copy_media=True
+            )
+            self.assertEqual(res_leak_copy["media"], 0)
+            self.assertNotIn("leak.png", Path(res_leak_copy["md"]).read_text(encoding="utf-8"))
+
+            res_leak_nocopy = export_segment_markdown(
+                str(sym_db), str(sym_media_out), str(base / "seg_leak_nocopy.md"), talker="wxid_a", copy_media=False
+            )
+            self.assertNotIn("leak.png", Path(res_leak_nocopy["md"]).read_text(encoding="utf-8"))
+
+    def test_med3_uid_tag_no_collision_and_legacy_incremental_idempotent(self) -> None:
+        import json
+
+        # 1) 同 local_id、前 9+ 位 MD5 相同的非 0 分片 uid 不碰撞
+        md5_a = "abcdef1234567890aaaaaaaaaaaaaaaa"
+        md5_b = "abcdef1234567890bbbbbbbbbbbbbbbb"
+        u1 = f"m1:Msg_{md5_a}:7"
+        u2 = f"m1:Msg_{md5_b}:7"
+        self.assertNotEqual(_uid_tag(u1), _uid_tag(u2))
+        self.assertNotEqual(_uid_tag(f"Msg_{md5_a}:7"), _uid_tag(f"Msg_{md5_b}:7"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            acc_root = base / "xwechat_files" / "wxid_me"
+            dec_dir = base / "decrypted"
+            out_dir = base / "out"
+            out_dir.mkdir(parents=True)
+            archive_db = out_dir / "archive.db"
+            acc = Account(root=str(acc_root), container=tmp, wxid="wxid_me")
+
+            ts0 = 1767225600
+            month = media_mod._month_dir(ts0)
+            same_img_md5 = "11112222333344445555666677778888"
+            png_a = b"\x89PNG\r\n\x1a\n" + b"A" * 64
+            png_b = b"\x89PNG\r\n\x1a\n" + b"B" * 64
+            dir_a = Path(acc.attach_dir) / md5_a / month / "Img"
+            dir_b = Path(acc.attach_dir) / md5_b / month / "Img"
+            dir_a.mkdir(parents=True, exist_ok=True)
+            dir_b.mkdir(parents=True, exist_ok=True)
+            (dir_a / f"{same_img_md5}.dat").write_bytes(png_a)
+            (dir_b / f"{same_img_md5}.dat").write_bytes(png_b)
+
+            _init_contact_db(dec_dir / "contact" / "contact.db", [("wxid_me", "", "Me")])
+            _init_session_db(dec_dir / "session" / "session.db", [])
+
+            # message_1.db 中两张同前缀 MD5 表、同 local_id=7、同图片名，验证不碰撞覆写
+            msg1 = dec_dir / "message" / "message_1.db"
+            msg1.parent.mkdir(parents=True, exist_ok=True)
+            con = sqlite3.connect(str(msg1))
+            con.execute("CREATE TABLE Name2Id(user_name TEXT)")
+            con.execute("INSERT INTO Name2Id VALUES('wxid_other')")
+            for tbl in (f"Msg_{md5_a}", f"Msg_{md5_b}"):
+                con.execute(
+                    f"CREATE TABLE [{tbl}]("
+                    "local_id INTEGER, server_id INTEGER, local_type INTEGER,"
+                    "create_time INTEGER, message_content BLOB, packed_info_data BLOB,"
+                    "WCDB_CT_message_content INTEGER, real_sender_id INTEGER)"
+                )
+                con.execute(
+                    f"INSERT INTO [{tbl}] VALUES(7, 70, 3, ?, ?, X'', 0, 1)",
+                    (ts0, f'<msg><img md5="{same_img_md5}" /></msg>'),
+                )
+            con.commit()
+            con.close()
+
+            with Builder(acc, str(dec_dir), str(out_dir), str(archive_db)) as b:
+                stats = b.run(verbose=False)
+            self.assertEqual(stats["new"], 2)
+            self.assertEqual(stats["media_ok"], 2)
+
+            con = sqlite3.connect(str(archive_db))
+            m_map = dict(con.execute("SELECT uid, media_path FROM messages").fetchall())
+            con.close()
+            self.assertNotEqual(m_map[u1], m_map[u2])
+            self.assertEqual((out_dir / m_map[u1]).read_bytes(), png_a)
+            self.assertEqual((out_dir / m_map[u2]).read_bytes(), png_b)
+
+            # 2) 存量旧格式 _uid_tag 归档库增量重跑 100% 幂等（顶层图/视频/文件 + 合并转发子媒体）
+            leg_dir = base / "legacy_out"
+            leg_media = leg_dir / "media"
+            leg_media.mkdir(parents=True)
+            leg_db = leg_dir / "archive.db"
+
+            talker = "wxid_leg"
+            ltbl = "Msg_" + acc.md5(talker)
+            old_prefix = ltbl[:16]
+            leg_img = f"media/{old_prefix}_1_aabbccddeeff.png"
+            leg_vid = f"media/{old_prefix}_2_vid.mp4"
+            leg_file = f"media/{old_prefix}_3_report.pdf"
+            leg_sub_img = f"media/{old_prefix}_4_r0_sub.png"
+            leg_sub_vid = f"media/{old_prefix}_4_r1_sub.mp4"
+            leg_sub_file = f"media/{old_prefix}_4_r2_doc.pdf"
+
+            for rp, content in (
+                (leg_img, b"\x89PNG\r\n\x1a\n" + b"I" * 64),
+                (leg_vid, b"MP4_LEGACY_DATA"),
+                (leg_file, b"%PDF-1.4 LEGACY"),
+                (leg_sub_img, b"\x89PNG\r\n\x1a\n" + b"S" * 64),
+                (leg_sub_vid, b"MP4_SUB_LEGACY"),
+                (leg_sub_file, b"%PDF-1.4 SUB"),
+            ):
+                (leg_dir / rp).write_bytes(content)
+
+            old_rec_extra = json.dumps({
+                "title": "旧转发",
+                "items": [
+                    {"kind": "image", "text": "[图片]", "media_path": leg_sub_img, "media_src": "aabb_h.dat"},
+                    {"kind": "video", "text": "[视频]", "media_path": leg_sub_vid},
+                    {"kind": "file", "title": "doc.pdf", "text": "[文件] doc.pdf", "media_path": leg_sub_file},
+                ],
+            }, ensure_ascii=False)
+
+            con = sqlite3.connect(str(leg_db))
+            con.executescript(SCHEMA)
+            preset_rows = [
+                (f"{ltbl}:1", "image", "[图片]", leg_img, "image", ""),
+                (f"{ltbl}:2", "video", "[视频]", leg_vid, "video", ""),
+                (f"{ltbl}:3", "file", "[文件] report.pdf", leg_file, "file", ""),
+                (f"{ltbl}:4", "record", "[聊天记录] 旧转发", "", "", old_rec_extra),
+            ]
+            for idx, (uid, kind, txt, mp, mk, ex) in enumerate(preset_rows, start=1):
+                con.execute(
+                    "INSERT INTO messages(uid,talker,talker_name,sender,sender_name,is_self,"
+                    "ts,local_type,kind,text,url,quoted,media_path,media_kind,src_table,extra)"
+                    " VALUES(?,?,?,?,?,0,?,3,?,?,'','',?,?,?,?)",
+                    (uid, talker, "老友", talker, "老友", ts0 + idx, kind, txt, mp, mk, ltbl, ex),
+                )
+                if mk:
+                    con.execute(
+                        "INSERT INTO media(id,uid,kind,name,src,out,size,status) VALUES(?,?,?,?,?,?,?,?)",
+                        (uid, uid, kind, os.path.basename(mp), "orig_h.dat", mp, 64, "ok"),
+                    )
+            con.commit()
+            con.close()
+
+            leg_dec = base / "legacy_dec"
+            _init_contact_db(leg_dec / "contact" / "contact.db", [("wxid_me", "", "Me"), (talker, "老友", "L")])
+            _init_session_db(leg_dec / "session" / "session.db", [talker])
+            rec_xml = (
+                "<msg><appmsg><type>19</type><title>旧转发</title>"
+                "<recorditem><![CDATA[<recordinfo><title>旧转发</title><datalist>"
+                '<dataitem datatype="2" dataid="d0"><fullmd5>aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</fullmd5></dataitem>'
+                '<dataitem datatype="4" dataid="d1"></dataitem>'
+                '<dataitem datatype="8" dataid="d2"><datatitle>doc.pdf</datatitle></dataitem>'
+                "</datalist></recordinfo>]]></recorditem></appmsg></msg>"
+            )
+            _init_msg_db(
+                leg_dec / "message" / "message_0.db",
+                [(1, talker)],
+                ltbl,
+                [
+                    (1, 1, 3, ts0 + 1, '<msg><img md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" /></msg>', b"", 0, 1),
+                    (2, 2, 43, ts0 + 2, '<msg><videomsg md5="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" /></msg>', b"", 0, 1),
+                    (3, 3, 49, ts0 + 3, '<msg><appmsg><type>6</type><title>report.pdf</title></appmsg></msg>', b"", 0, 1),
+                    (4, 4, 49, ts0 + 4, rec_xml, b"", 0, 1),
+                ],
+            )
+
+            all_leg_paths = (leg_img, leg_vid, leg_file, leg_sub_img, leg_sub_vid, leg_sub_file)
+            ino_before = {rp: os.lstat(str(leg_dir / rp)).st_ino for rp in all_leg_paths}
+
+            with Builder(acc, str(leg_dec), str(leg_dir), str(leg_db)) as b_leg:
+                st_leg = b_leg.run(verbose=False)
+            self.assertEqual(st_leg["new"], 0)
+            self.assertEqual(st_leg["dup"], 4)
+            self.assertEqual(st_leg["media_ok"], 0)
+
+            con = sqlite3.connect(str(leg_db))
+            after_rows = dict(con.execute("SELECT uid, media_path FROM messages").fetchall())
+            after_extra = json.loads(con.execute("SELECT extra FROM messages WHERE uid=?", (f"{ltbl}:4",)).fetchone()[0])
+            con.close()
+            self.assertEqual(after_rows[f"{ltbl}:1"], leg_img)
+            self.assertEqual(after_rows[f"{ltbl}:2"], leg_vid)
+            self.assertEqual(after_rows[f"{ltbl}:3"], leg_file)
+            self.assertEqual([it["media_path"] for it in after_extra["items"]], [leg_sub_img, leg_sub_vid, leg_sub_file])
+            for rp, old_ino in ino_before.items():
+                self.assertTrue((leg_dir / rp).is_file())
+                self.assertEqual(os.lstat(str(leg_dir / rp)).st_ino, old_ino)
+
+    def test_med6_record_recursion_depth_and_cycle_guard(self) -> None:
+        import json
+        from unittest import mock
+
+        # 构造 1500 层嵌套 record（浅层含 media/shallow.png，最深层含 media/deep.png）
+        deep: dict = {
+            "title": "leaf",
+            "items": [{"kind": "image", "media_path": "media/deep.png", "dataid": "d_leaf"}],
+        }
+        for i in range(1500):
+            deep = {
+                "title": f"L{i}",
+                "items": [
+                    {
+                        "kind": "record",
+                        "sender": "Alice",
+                        "dataid": f"d{i}",
+                        "fullmd5": "a" * 32,
+                        "thumbfullmd5": "b" * 32,
+                        "record": deep,
+                    }
+                ],
+            }
+        deep["items"].insert(0, {"kind": "image", "media_path": "media/shallow.png"})
+
+        # 构造环引用 record
+        cyc: dict = {
+            "title": "cyc",
+            "items": [
+                {"kind": "image", "media_path": "media/cyc_shallow.png"},
+                {"kind": "record", "sender": "Bob", "dataid": "d_cyc", "fullmd5": "c" * 32},
+            ],
+        }
+        cyc["items"][1]["record"] = cyc
+
+        # 1) _collect_record_media_paths 不抛 RecursionError 且不漏浅层路径
+        self.assertEqual(_collect_record_media_paths(deep), ["media/shallow.png"])
+        self.assertEqual(_collect_record_media_paths(cyc), ["media/cyc_shallow.png"])
+
+        # 2) _render_record_md 不抛 RecursionError 且输出省略提示
+        md_deep = _render_record_md(deep, lambda p: p)
+        self.assertTrue(any("嵌套过深，已省略" in ln for ln in md_deep))
+        md_cyc = _render_record_md(cyc, lambda p: p)
+        self.assertTrue(any("嵌套过深，已省略" in ln for ln in md_cyc))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            acc_root = base / "xwechat_files" / "wxid_me"
+            dec_dir = base / "decrypted"
+            out_dir = base / "out"
+            (out_dir / "media").mkdir(parents=True)
+            archive_db = out_dir / "archive.db"
+            acc = Account(root=str(acc_root), container=tmp, wxid="wxid_me")
+
+            # 3) _resolve_record_media 对 1500 层嵌套与环引用不抛 RecursionError 且清理边界层临时键
+            with Builder(acc, str(dec_dir), str(out_dir), str(archive_db)) as b:
+                b._resolve_record_media("Msg_1:1", "1" * 32, 1, 1767225600, b"", deep)
+                b._resolve_record_media("Msg_1:2", "1" * 32, 2, 1767225600, b"", cyc)
+                self.assertNotIn("dataid", deep["items"][1])
+                self.assertNotIn("fullmd5", deep["items"][1])
+                self.assertNotIn("thumbfullmd5", deep["items"][1])
+                self.assertNotIn("dataid", cyc["items"][1])
+                self.assertNotIn("fullmd5", cyc["items"][1])
+
+                # 4) export_jsonl 与 export_segment_markdown 遇 1500+ 层 extra JSON 不抛 RecursionError
+                deep_json = '{"title":"top","items":[' + '{"kind":"record","record":{"title":"n","items":[' * 1500 + '{"kind":"text","text":"x"}' + ']}}' * 1500 + ']}'
+                shallow_json = json.dumps({"title": "ok", "items": [{"kind": "text", "text": "hello"}]}, ensure_ascii=False)
+                b.cur.execute(
+                    "INSERT INTO messages(uid,talker,talker_name,sender,sender_name,is_self,"
+                    "ts,local_type,kind,text,url,quoted,media_path,media_kind,src_table,extra)"
+                    " VALUES('u_deep','wxid_r','Rec','wxid_r','Rec',0,1767225601,49,'record','[聊天记录]','','','','','Msg_r',?)",
+                    (deep_json,),
+                )
+                b.cur.execute(
+                    "INSERT INTO messages(uid,talker,talker_name,sender,sender_name,is_self,"
+                    "ts,local_type,kind,text,url,quoted,media_path,media_kind,src_table,extra)"
+                    " VALUES('u_ok','wxid_r','Rec','wxid_r','Rec',0,1767225602,49,'record','[聊天记录]','','','','','Msg_r',?)",
+                    (shallow_json,),
+                )
+                b.cur.execute(
+                    "INSERT INTO sessions(talker,name,msg_count,first_ts,last_ts) VALUES('wxid_r','Rec',2,1767225601,1767225602)"
+                )
+                b.con.commit()
+
+                jsonl_p = out_dir / "out.jsonl"
+                cnt = b.export_jsonl(str(jsonl_p))
+                self.assertEqual(cnt, 2)
+                exported = [json.loads(ln) for ln in jsonl_p.read_text(encoding="utf-8").splitlines()]
+                self.assertEqual([r["uid"] for r in exported], ["u_deep", "u_ok"])
+
+                # 模拟 json.dumps 因深层 record 抛 RecursionError 时的兜底写出
+                orig_dumps = json.dumps
+                def _boom_on_record(obj, *args, **kwargs):
+                    if isinstance(obj, dict) and "record" in obj:
+                        raise RecursionError("simulated dumps depth")
+                    return orig_dumps(obj, *args, **kwargs)
+
+                jsonl_p2 = out_dir / "out2.jsonl"
+                with mock.patch("wxarchive.archive.json.dumps", side_effect=_boom_on_record):
+                    cnt2 = b.export_jsonl(str(jsonl_p2))
+                self.assertEqual(cnt2, 2)
+                exported2 = [json.loads(ln) for ln in jsonl_p2.read_text(encoding="utf-8").splitlines()]
+                self.assertTrue(all("record" not in r for r in exported2))
+
+            seg_md = base / "deep_seg.md"
+            res_seg = export_segment_markdown(
+                str(archive_db), str(out_dir), str(seg_md), talker="wxid_r", copy_media=False
+            )
+            self.assertEqual(res_seg["messages"], 2)
+            self.assertTrue(seg_md.is_file())
+
+    def test_med8_unzstd_truncation_buffer_types_and_multiframe_partial(self) -> None:
+        import zstandard
+
+        # 1) max_bytes <= 0 统一返回 ""
+        self.assertEqual(unzstd(b"hello", max_bytes=0), "")
+        self.assertEqual(unzstd("hello", max_bytes=0), "")
+        self.assertEqual(unzstd(b"hello", max_bytes=-5), "")
+        self.assertEqual(unzstd(None, max_bytes=100), "")
+        self.assertEqual(unzstd(12345, max_bytes=100), "")
+
+        # 2) 24 MiB 非 zstd 字节串与超长 str 严格受 max_bytes 截断
+        big_plain = b"A" * (24 * 1024 * 1024)
+        res_big_small = unzstd(big_plain, max_bytes=1024)
+        self.assertEqual(len(res_big_small.encode("utf-8")), 1024)
+        res_big_default = unzstd(big_plain)
+        self.assertEqual(len(res_big_default.encode("utf-8")), MAX_UNZSTD_BYTES)
+
+        long_str = "中" * 5000  # 15000 UTF-8 bytes
+        res_str = unzstd(long_str, max_bytes=100)
+        self.assertLessEqual(len(res_str.encode("utf-8")), 100)
+        self.assertTrue(res_str.startswith("中"))
+
+        # 3) memoryview / bytearray 正常解码（含压缩与非压缩）不抛 AttributeError
+        cctx = zstandard.ZstdCompressor()
+        frame1 = cctx.compress("第一帧正常文本".encode("utf-8"))
+        self.assertEqual(unzstd(memoryview(frame1)), "第一帧正常文本")
+        self.assertEqual(unzstd(bytearray(frame1)), "第一帧正常文本")
+        self.assertEqual(unzstd(memoryview(b"plain_mv"), max_bytes=5), "plain")
+        self.assertEqual(unzstd(bytearray(b"plain_ba"), max_bytes=5), "plain")
+
+        # 4) 多帧：第 1 帧正常 + 第 2 帧损坏 -> 保留第 1 帧内容
+        corrupt_frame2 = b"\x28\xb5\x2f\xfd" + b"\xff\xee\xdd\xcc" * 8
+        self.assertEqual(unzstd(frame1 + corrupt_frame2), "第一帧正常文本")
+
+        # 5) 带 zstd 魔数或 skippable 魔数的损坏首帧 -> 返回 "" 不吐乱码
+        self.assertEqual(unzstd(b"\x28\xb5\x2f\xfd" + b"\xff\x00\xde\xad" * 8), "")
+        self.assertEqual(unzstd(b"\x50\x2a\x4d\x18" + b"\xff\x00\xde\xad" * 8), "")
 
 
 if __name__ == "__main__":
