@@ -483,7 +483,7 @@ class WechatArchiveTest(unittest.TestCase):
         self.assertEqual(media_mod._month_dir(0), "0000-00")
         self.assertEqual(media_mod._month_dir(-10), "0000-00")
         self.assertEqual(media_mod._month_dir(9999999999999999999), "0000-00")
-        self.assertRegex(media_mod._month_dir(1767225600000), r"^2026-0[12]$|^\d{4}-\d{2}$")
+        self.assertRegex(media_mod._month_dir(1767225600000), r"^(2025-12|2026-01)$")
         self.assertNotEqual(media_mod._month_dir(1767225600000), "0000-00")
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -1890,12 +1890,10 @@ class WechatArchiveTest(unittest.TestCase):
                     return str(ctrl_vid), None
                 return None, None
 
-            with (
-                mock.patch("wxarchive.media.find_video", side_effect=_fake_find_video),
-                mock.patch("wxarchive.media.find_image_variants", return_value=[str(ctrl_img)]),
-            ):
-                with Builder(acc, str(dec_dir), str(out_dir), str(archive_db)) as b:
-                    stats = b.run(verbose=False)
+            with mock.patch("wxarchive.media.find_video", side_effect=_fake_find_video):
+                with mock.patch("wxarchive.media.find_image_variants", return_value=[str(ctrl_img)]):
+                    with Builder(acc, str(dec_dir), str(out_dir), str(archive_db)) as b:
+                        stats = b.run(verbose=False)
             self.assertEqual(stats["new"], 3)
             self.assertEqual(stats["media_ok"], 3)
 
