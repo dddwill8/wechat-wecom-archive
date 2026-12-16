@@ -1445,3 +1445,353 @@ class WeComBuilderDedupAndHealTest(unittest.TestCase):
                 self.assertTrue(mpaths[uid])
                 self.assertTrue(os.path.isfile(os.path.join(out_dir, mpaths[uid])))
                 self.assertEqual(mstatus[uid], "ok")
+
+    def test_copy_media_file_and_normalize_target_filename_security(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src_dir = os.path.join(tmp, "src")
+            media_dir = os.path.join(tmp, "media")
+            os.makedirs(src_dir, exist_ok=True)
+            os.makedirs(media_dir, exist_ok=True)
+
+            src_jpg = os.path.join(src_dir, "sample.jpg")
+            jpg_v1 = b"\xff\xd8\xff\xe0" + b"AAAA"
+            jpg_v2 = b"\xff\xd8\xff\xe0" + b"BBBB"
+            Path(src_jpg).write_bytes(jpg_v1)
+
+            # 1) 拒绝非法 out_name
+            for bad_name in ("", ".", "..", "../pwn.jpg", "/etc/passwd", "a/b.jpg", "a\\b.jpg", "a\x00b.jpg", "a\nb.jpg"):
+                with self.assertRaises(ValueError, msg=repr(bad_name)):
+                    wecom_media.copy_media_file(src_jpg, media_dir, bad_name)
+
+            # 2) 拒绝软链 src
+            sym_src = os.path.join(src_dir, "sym_src.jpg")
+            os.symlink(src_jpg, sym_src)
+            with self.assertRaises(OSError):
+                wecom_media.copy_media_file(sym_src, media_dir, "out.jpg")
+
+            # 3) 预置目标软链（指向外部文件）与悬空目标软链均不穿透外部
+            outside = os.path.join(tmp, "outside.txt")
+            Path(outside).write_bytes(b"KEEP_OUTSIDE")
+            dst_sym = os.path.join(media_dir, "preset_link.jpg")
+            os.symlink(outside, dst_sym)
+            res = wecom_media.copy_media_file(src_jpg, media_dir, "preset_link.jpg")
+            self.assertEqual(res, dst_sym)
+            self.assertFalse(os.path.islink(dst_sym))
+            self.assertEqual(Path(dst_sym).read_bytes(), jpg_v1)
+            self.assertEqual(Path(outside).read_bytes(), b"KEEP_OUTSIDE")
+            self.assertEqual(stat.S_IMODE(os.lstat(dst_sym).st_mode), 0o600)
+
+            dangling_target = os.path.join(tmp, "never_created.txt")
+            dst_dangling = os.path.join(media_dir, "dangling_link.jpg")
+            os.symlink(dangling_target, dst_dangling)
+            wecom_media.copy_media_file(src_jpg, media_dir, "dangling_link.jpg")
+            self.assertFalse(os.path.islink(dst_dangling))
+            self.assertFalse(os.path.lexists(dangling_target))
+            self.assertEqual(Path(dst_dangling).read_bytes(), jpg_v1)
+            self.assertEqual(stat.S_IMODE(os.lstat(dst_dangling).st_mode), 0o600)
+
+            # 4) 同名等长不同内容正确覆写，不再跳过残留旧内容
+            Path(src_jpg).write_bytes(jpg_v2)
+            wecom_media.copy_media_file(src_jpg, media_dir, "preset_link.jpg")
+            self.assertEqual(Path(dst_sym).read_bytes(), jpg_v2)
+            self.assertEqual(stat.S_IMODE(os.lstat(dst_sym).st_mode), 0o600)
+
+            # 5) 同名等长同内容跳过拷贝但权限从 0o644 收敛为 0o600
+            os.chmod(dst_sym, 0o644)
+            wecom_media.copy_media_file(src_jpg, media_dir, "preset_link.jpg")
+            self.assertEqual(stat.S_IMODE(os.lstat(dst_sym).st_mode), 0o600)
+
+            # 6) samefile 安全返回且收敛权限为 0o600
+            os.chmod(dst_sym, 0o644)
+            same_res = wecom_media.copy_media_file(dst_sym, media_dir, "preset_link.jpg")
+            self.assertEqual(same_res, dst_sym)
+            self.assertEqual(Path(dst_sym).read_bytes(), jpg_v2)
+            self.assertEqual(stat.S_IMODE(os.lstat(dst_sym).st_mode), 0o600)
+
+            # 7) normalize_target_filename 边界清洗与魔数补正
+            plain_src = os.path.join(src_dir, "plain_blob")
+            Path(plain_src).write_bytes(b"plain text without magic")
+
+            n1 = wecom_media.normalize_target_filename(src_jpg, "foo.", "../pwn")
+            self.assertEqual(n1, "pwn_foo.jpg")
+            self.assertNotIn("/", n1)
+            self.assertNotIn("..", n1)
+            self.assertFalse(n1.startswith("."))
+
+            n2 = wecom_media.normalize_target_filename(src_jpg, "foo.---", "tag1")
+            self.assertEqual(n2, "tag1_foo.jpg")
+
+            n3 = wecom_media.normalize_target_filename(plain_src, "..", "..")
+            self.assertEqual(n3, "item.bin")
+
+            n4 = wecom_media.normalize_target_filename(src_jpg, r"C:\Users\alice\dir\bar.", "t1")
+            self.assertEqual(n4, "t1_bar.jpg")
+
+            n5 = wecom_media.normalize_target_filename(plain_src, r"C:\Users\alice\dir\report.pdf", "t2")
+            self.assertEqual(n5, "t2_report.pdf")
+
+    def test_detect_magic_ext_iso_bmff_and_raw_web_extensions_preserved(self):
+        def _make_ftyp(major: bytes, compat: tuple[bytes, ...] = (), tail: bytes = b"") -> bytes:
+            box_size = 16 + 4 * len(compat)
+            return box_size.to_bytes(4, "big") + b"ftyp" + major + b"\x00\x00\x00\x00" + b"".join(compat) + tail
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cases = [
+                ("heic.bin", _make_ftyp(b"heic", (b"mif1", b"heic")), ".heic"),
+                ("heix.bin", _make_ftyp(b"heix", (b"mif1",)), ".heic"),
+                ("mif1_heic.bin", _make_ftyp(b"mif1", (b"heic",)), ".heic"),
+                ("avif.bin", _make_ftyp(b"avif", (b"mif1", b"avif")), ".avif"),
+                ("avis.bin", _make_ftyp(b"avis", (b"mif1",)), ".avif"),
+                ("m4a.bin", _make_ftyp(b"M4A ", (b"M4A ", b"mp42", b"isom")), ".m4a"),
+                ("isom_m4a.bin", _make_ftyp(b"isom", (b"isom", b"M4A ")), ".m4a"),
+                ("mov.bin", _make_ftyp(b"qt  ", (b"qt  ",)), ".mov"),
+                ("m4v.bin", _make_ftyp(b"M4V ", (b"M4V ", b"mp42")), ".m4v"),
+                ("3gp.bin", _make_ftyp(b"3gp5", (b"isom",)), ".3gp"),
+                ("mp4.bin", _make_ftyp(b"isom", (b"isom", b"iso2", b"avc1")), ".mp4"),
+                ("unknown_brand.bin", _make_ftyp(b"XXXX", (b"YYYY",)), ""),
+                # 普通文本 1234ftypABCD：box_size 超界，必须拒绝
+                ("fake_text.txt", b"1234ftypABCD0000isom", ""),
+                # box_size=16 紧跟 mdat 里的 avif/heic/isom，不得越界扫入 mdat
+                ("no_mdat_overread.bin", _make_ftyp(b"XXXX", (), tail=b"mdatavifheicisom"), ""),
+            ]
+            for fn, blob, expected in cases:
+                p = os.path.join(tmp, fn)
+                Path(p).write_bytes(blob)
+                self.assertEqual(wecom_media.detect_magic_ext(p), expected, fn)
+
+            # 伪 .png 的 HEIC/AVIF 纠偏为 .heic / .avif
+            heic_p = os.path.join(tmp, "heic.bin")
+            avif_p = os.path.join(tmp, "avif.bin")
+            self.assertEqual(wecom_media.normalize_target_filename(heic_p, "photo.png", "m1"), "m1_photo.heic")
+            self.assertEqual(wecom_media.normalize_target_filename(avif_p, "photo.png", "m2"), "m2_photo.avif")
+
+            # 按裁决保留 .svg / .html / .htm 原扩展名落盘
+            for ext_name, body in (
+                ("icon.svg", b"<svg xmlns='http://www.w3.org/2000/svg'></svg>"),
+                ("doc.html", b"<!doctype html><html><body>ok</body></html>"),
+                ("page.htm", b"<html><body>ok</body></html>"),
+            ):
+                p = os.path.join(tmp, ext_name)
+                Path(p).write_bytes(body)
+                out_name = wecom_media.normalize_target_filename(p, ext_name, "m3")
+                self.assertTrue(out_name.endswith(os.path.splitext(ext_name)[1]), out_name)
+
+    def test_seen_inodes_dedup_and_cache_mapping_priority_preservation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            acc = self._make_account(tmp)
+            img_dir = os.path.join(acc.profile_dir, "Caches", "Images", "a" * 32 + "_HD")
+            thumb_dir = os.path.join(acc.profile_dir, "Caches", "Video_Thumbnail")
+            os.makedirs(img_dir, exist_ok=True)
+            os.makedirs(thumb_dir, exist_ok=True)
+            os.makedirs(acc.cache_mapping_dir, exist_ok=True)
+
+            hd_jpg = os.path.join(img_dir, "Origin.jpg")
+            thumb_jpg = os.path.join(thumb_dir, "thumb.jpg")
+            Path(hd_jpg).write_bytes(b"\xff\xd8\xff\xe0" + b"H" * 5000)
+            Path(thumb_jpg).write_bytes(b"\xff\xd8\xff\xe0" + b"T" * 4500)
+
+            # 构造 /private/var <-> /var 与大小写别名（若文件系统大小写不敏感）
+            hd_real = os.path.realpath(hd_jpg)
+            hd_upper = os.path.join(os.path.dirname(hd_real), "ORIGIN.JPG")
+            alias_hd = hd_upper if os.path.exists(hd_upper) and os.path.samefile(hd_real, hd_upper) else hd_real
+
+            shared_h = "b" * 32
+            cm_db = os.path.join(acc.cache_mapping_dir, "cm.db")
+            con = sqlite3.connect(cm_db)
+            con.execute("CREATE TABLE mapping(key TEXT, file_name TEXT, file_md5 TEXT)")
+            # 同 hash 映射缩略图与 _HD 别名，且 key == file_md5 检验去重
+            con.execute("INSERT INTO mapping VALUES(?, ?, ?)", (shared_h, thumb_jpg, shared_h))
+            con.execute("INSERT INTO mapping VALUES(?, ?, ?)", (shared_h, alias_hd, shared_h))
+            con.commit()
+            con.close()
+
+            idx = wecom_media.WeComMediaIndex(acc)
+            # 物理 inode 去重：只索引 2 个物理文件，Tier 4 唯一字节数匹配仍有效
+            self.assertEqual(idx.total_indexed, 2)
+            self.assertEqual(idx.resolve(size=5004, kind="image"), hd_jpg)
+
+            # by_hash[shared_h] 中缩略图保持 prio=2，_HD 保持 prio=0，且每个物理文件只出现一次
+            entries = idx.by_hash[shared_h]
+            self.assertEqual(len(entries), 2)
+            self.assertEqual(entries[0][0], 0)
+            self.assertTrue(os.path.samefile(entries[0][2], hd_jpg))
+            self.assertEqual(entries[1][0], 2)
+            self.assertTrue(os.path.samefile(entries[1][2], thumb_jpg))
+
+    def test_tier2_cross_hash_prefers_exact_size_and_hd_over_thumb(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            acc = self._make_account(tmp)
+            h_thumb = "1" * 32
+            h_hd = "2" * 32
+            thumb_dir = os.path.join(acc.profile_dir, "Caches", "Video_Thumbnail", h_thumb)
+            hd_dir = os.path.join(acc.profile_dir, "Caches", "Images", h_hd + "_HD")
+            os.makedirs(thumb_dir, exist_ok=True)
+            os.makedirs(hd_dir, exist_ok=True)
+
+            thumb_p = os.path.join(thumb_dir, "0")
+            hd_p = os.path.join(hd_dir, "0")
+            Path(thumb_p).write_bytes(b"\xff\xd8\xff\xe0" + b"t" * 1000)
+            Path(hd_p).write_bytes(b"\xff\xd8\xff\xe0" + b"h" * 9000)
+
+            idx = wecom_media.WeComMediaIndex(acc)
+            # 传入 [h_thumb, h_hd]：不再在第一个 hash 早退返回缩略图
+            self.assertEqual(idx.resolve(size=9004, hashes=[h_thumb, h_hd], kind="image"), hd_p)
+            self.assertEqual(idx.resolve(size=0, hashes=[h_thumb, h_hd], kind="image"), hd_p)
+
+    def test_tier3_strict_size_tier4_kind_compat_and_builder_passthrough(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            acc = self._make_account(tmp)
+            dec_dir = os.path.join(tmp, "dec")
+            out_dir = os.path.join(tmp, "out")
+            os.makedirs(out_dir, exist_ok=True)
+            data_msg, _, _ = self._init_dec_dirs(dec_dir)
+
+            img_dir = os.path.join(acc.profile_dir, "Caches", "Images")
+            file_dir = os.path.join(acc.profile_dir, "Caches", "Files")
+            os.makedirs(img_dir, exist_ok=True)
+            os.makedirs(file_dir, exist_ok=True)
+
+            img_8k = os.path.join(img_dir, "only_8k.jpg")
+            Path(img_8k).write_bytes(b"\xff\xd8\xff\xe0" + b"I" * 8188)  # 8192 bytes
+            pdf_1k = os.path.join(file_dir, "report.pdf")
+            Path(pdf_1k).write_bytes(b"%PDF-1.7\n" + b"P" * 1015)  # 1024 bytes
+
+            idx = wecom_media.WeComMediaIndex(acc)
+            # Tier 3：size > 0 无尺寸匹配时不回退尺寸不符同名文件
+            self.assertIsNone(idx.resolve(size=2048, name="report.pdf", kind="file"))
+            self.assertEqual(idx.resolve(size=1024, name="report.pdf", kind="file"), pdf_1k)
+            self.assertEqual(idx.resolve(size=0, name="report.pdf", kind="file"), pdf_1k)
+
+            # Tier 4：配合 kind 不将图片错配给 video / voice / file
+            self.assertIsNone(idx.resolve(size=8192, kind="video"))
+            self.assertIsNone(idx.resolve(size=8192, kind="voice"))
+            self.assertIsNone(idx.resolve(size=8192, kind="file"))
+            self.assertEqual(idx.resolve(size=8192, kind="image"), img_8k)
+            self.assertEqual(idx.resolve(size=8192, kind="emoji"), img_8k)
+
+            # WeComBuilder 端到端透传 kind：8192 字节视频消息不误配 8192 字节图片
+            # 构造极简 protobuf（field 1=name "clip.mp4", field 2=size 8192）
+            def _varint(v: int) -> bytes:
+                out = bytearray()
+                while v >= 0x80:
+                    out.append((v & 0x7F) | 0x80)
+                    v >>= 7
+                out.append(v)
+                return bytes(out)
+
+            vid_blob = b"\x0a" + _varint(8) + b"clip.mp4" + b"\x10" + _varint(8192)
+            dcon = self._create_msg_table(data_msg)
+            dcon.execute(
+                "INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)",
+                (1, "801", "R:8", "2001", 1700000500, 23, vid_blob, ""),
+            )
+            dcon.commit()
+            dcon.close()
+
+            archive_db = os.path.join(out_dir, "archive.db")
+            b = wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db)
+            st = b.run()
+            b.close()
+            self.assertEqual(st["media_ok"], 0)
+            self.assertEqual(st["media_miss"], 1)
+
+    def test_shared_downloads_isolation_tier1_tier2_allowed_tier3_tier4_blocked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            acc = self._make_account(tmp)
+            dl_dir = os.path.join(acc.container, "Downloads")
+            os.makedirs(dl_dir, exist_ok=True)
+            os.makedirs(acc.cache_mapping_dir, exist_ok=True)
+
+            # 共享 Downloads 放两个文件：一个未映射（文件名含 32 位 hex），一个经本账号 CacheMapping 显式映射
+            unmapped_h = "c" * 32
+            unmapped_p = os.path.join(dl_dir, unmapped_h + ".pdf")
+            unmapped_bytes = b"%PDF-1.7\n" + b"U" * 5000
+            unmapped_md5 = hashlib.md5(unmapped_bytes).hexdigest()
+            Path(unmapped_p).write_bytes(unmapped_bytes)
+
+            mapped_h = "d" * 32
+            mapped_p = os.path.join(dl_dir, "shared_mapped.pdf")
+            mapped_bytes = b"%PDF-1.7\n" + b"M" * 6000
+            Path(mapped_p).write_bytes(mapped_bytes)
+
+            cm_db = os.path.join(acc.cache_mapping_dir, "cm.db")
+            con = sqlite3.connect(cm_db)
+            con.execute("CREATE TABLE mapping(key TEXT, file_name TEXT, file_md5 TEXT)")
+            con.execute("INSERT INTO mapping VALUES(?, ?, ?)", (mapped_h, mapped_p, mapped_h))
+            con.commit()
+            con.close()
+
+            idx = wecom_media.WeComMediaIndex(acc)
+            # Tier 1（size + 内容 MD5）允许命中共享 Downloads
+            self.assertEqual(idx.resolve(size=len(unmapped_bytes), hashes=[unmapped_md5], kind="file"), unmapped_p)
+            # Tier 2：仅经本账号 CacheMapping 显式映射的允许命中；未映射的即使文件名含 32 位 hex 也不命中
+            self.assertEqual(idx.resolve(hashes=[mapped_h], kind="file"), mapped_p)
+            self.assertIsNone(idx.resolve(hashes=[unmapped_h], kind="file"))
+            # Tier 3（文件名）与 Tier 4（仅字节数）严禁命中共享 Downloads
+            self.assertIsNone(idx.resolve(size=len(mapped_bytes), name="shared_mapped.pdf", kind="file"))
+            self.assertIsNone(idx.resolve(size=len(mapped_bytes), kind="file"))
+            self.assertIsNone(idx.resolve(size=len(unmapped_bytes), kind="file"))
+
+    def test_cache_mapping_symlink_blocked_and_immutable_wal_readonly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            acc = self._make_account(tmp)
+            dec_dir = os.path.join(tmp, "dec")
+            dec_cm_dir = os.path.join(dec_dir, "cache_mapping")
+            img_dir = os.path.join(acc.profile_dir, "Caches", "Images")
+            os.makedirs(img_dir, exist_ok=True)
+            os.makedirs(acc.cache_mapping_dir, exist_ok=True)
+            os.makedirs(dec_cm_dir, exist_ok=True)
+
+            valid_img = os.path.join(img_dir, "ok.jpg")
+            Path(valid_img).write_bytes(b"\xff\xd8\xff\xe0" + b"OK" * 100)
+
+            # file_md5 拒绝软链（返回 ""）
+            sym_img = os.path.join(img_dir, "sym.jpg")
+            os.symlink(valid_img, sym_img)
+
+            # 1) 外部伪造 CacheMapping 库 + 软链指向它，必须被拦截
+            ext_db = os.path.join(tmp, "external_cm.db")
+            econ = sqlite3.connect(ext_db)
+            econ.execute("CREATE TABLE mapping(key TEXT, file_name TEXT, file_md5 TEXT)")
+            econ.execute("INSERT INTO mapping VALUES(?, ?, ?)", ("e" * 32, valid_img, "e" * 32))
+            econ.commit()
+            econ.close()
+
+            os.symlink(ext_db, os.path.join(acc.cache_mapping_dir, "evil_acc.db"))
+            os.symlink(ext_db, os.path.join(dec_cm_dir, "evil_dec.db"))
+
+            # 2) WAL 活库（写入并 checkpoint 到主库后保留 WAL 模式，测试只读目录与持写锁均不新建 -shm/-wal）
+            wal_db = os.path.join(acc.cache_mapping_dir, "wal_live.db")
+            wcon = sqlite3.connect(wal_db)
+            wcon.execute("PRAGMA journal_mode=WAL")
+            wcon.execute("CREATE TABLE mapping(key TEXT, file_name TEXT, file_md5 TEXT)")
+            wcon.execute("INSERT INTO mapping VALUES(?, ?, ?)", ("f" * 32, valid_img, "f" * 32))
+            wcon.commit()
+            wcon.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            wcon.close()
+
+            # 场景 A：无 -shm/-wal 且目录只读 0o500 时读取，源目录绝不新建 -shm/-wal
+            for suffix in ("-shm", "-wal"):
+                p = wal_db + suffix
+                if os.path.exists(p):
+                    os.unlink(p)
+            os.chmod(acc.cache_mapping_dir, 0o500)
+            try:
+                idx_ro = wecom_media.WeComMediaIndex(acc, decrypted_dir=dec_dir)
+                self.assertEqual(idx_ro.file_md5(sym_img), "")
+                self.assertIsNone(idx_ro.resolve(hashes=["e" * 32]))
+                self.assertEqual(idx_ro.resolve(hashes=["f" * 32]), valid_img)
+                self.assertFalse(os.path.exists(wal_db + "-shm"))
+                self.assertFalse(os.path.exists(wal_db + "-wal"))
+            finally:
+                os.chmod(acc.cache_mapping_dir, 0o700)
+
+            # 场景 B：持锁 WAL 活库下仍能正常读取
+            lock_con = sqlite3.connect(wal_db, isolation_level=None)
+            try:
+                lock_con.execute("BEGIN IMMEDIATE")
+                idx_locked = wecom_media.WeComMediaIndex(acc, decrypted_dir=dec_dir)
+                self.assertEqual(idx_locked.resolve(hashes=["f" * 32]), valid_img)
+            finally:
+                lock_con.execute("ROLLBACK")
+                lock_con.close()
