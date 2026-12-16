@@ -96,13 +96,16 @@ def save_keys(base: str, data: dict) -> None:
 
 
 def _fts5_status() -> str:
+    con = None
     try:
         con = sqlite3.connect(":memory:")
         con.execute("create virtual table t using fts5(a, tokenize='trigram')")
-        con.close()
         return "ok（含 trigram，可中文子串检索）"
     except Exception as exc:  # noqa: BLE001
         return "不可用：%s" % exc
+    finally:
+        if con is not None:
+            con.close()
 
 
 # ================================================================== 个人微信子命令
@@ -240,10 +243,12 @@ def _wx_export(args) -> int:
     adb = os.path.join(base, "archive.db")
     b = archive_mod.Builder(acc, dec, base, adb, media_key=mk,
                             max_media_mb=args.max_media_mb)
-    st = b.run()
-    n = b.export_jsonl(os.path.join(base, "export.jsonl"))
-    m = b.export_markdown(os.path.join(base, "chats.md"))
-    b.close()
+    try:
+        st = b.run()
+        n = b.export_jsonl(os.path.join(base, "export.jsonl"))
+        m = b.export_markdown(os.path.join(base, "chats.md"))
+    finally:
+        b.close()
     html = viewer.build(adb, os.path.join(base, "index.html"), limit=args.viewer_limit)
     print("新增 %d 条，跳过重复 %d 条；媒体命中 %d，缺失 %d，超出体积上限未拷贝 %d"
           % (st["new"], st["dup"], st["media_ok"], st["media_miss"], st["media_skipped"]))
@@ -289,10 +294,12 @@ def _wx_run(args) -> int:
     adb = os.path.join(base, "archive.db")
     b = archive_mod.Builder(acc, os.path.join(base, "decrypted"), base, adb,
                             media_key=mk, max_media_mb=args.max_media_mb)
-    st = b.run()
-    n = b.export_jsonl(os.path.join(base, "export.jsonl"))
-    m = b.export_markdown(os.path.join(base, "chats.md"))
-    b.close()
+    try:
+        st = b.run()
+        n = b.export_jsonl(os.path.join(base, "export.jsonl"))
+        m = b.export_markdown(os.path.join(base, "chats.md"))
+    finally:
+        b.close()
     html = viewer.build(adb, os.path.join(base, "index.html"), limit=args.viewer_limit)
     print("  新增 %d 条，重复 %d 条；媒体命中 %d，缺失 %d，超限未拷贝 %d"
           % (st["new"], st["dup"], st["media_ok"], st["media_miss"], st["media_skipped"]))
@@ -369,14 +376,17 @@ def _wecom_doctor(args) -> int:
         adb = os.path.join(root_base, a.vid, "archive.db")
         arch_status = "未归档"
         if os.path.isfile(adb):
+            con = None
             try:
                 con = sqlite3.connect(adb)
                 mcnt = con.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
                 scnt = con.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
-                con.close()
                 arch_status = "%d 条消息 / %d 个会话" % (mcnt, scnt)
             except sqlite3.Error:
                 arch_status = "库无法读取"
+            finally:
+                if con is not None:
+                    con.close()
 
         print("  vid=%s%s%s" % (a.vid, active_tag, pick_tag))
         print("      Profile    %s（会话名快照 %d 个）" % (a.profile_id or "未绑定", len(a.conv_name_hints())))
@@ -450,10 +460,12 @@ def _wecom_export_one(acc: wecom_paths.WeComAccount, adir: str, max_media_mb: in
         return 1
     adb = os.path.join(adir, "archive.db")
     b = wecom_builder.WeComBuilder(acc, dec, adir, adb, max_media_mb=max_media_mb)
-    st = b.run()
-    n = b.export_jsonl(os.path.join(adir, "export.jsonl"))
-    m = b.export_markdown(os.path.join(adir, "chats.md"))
-    b.close()
+    try:
+        st = b.run()
+        n = b.export_jsonl(os.path.join(adir, "export.jsonl"))
+        m = b.export_markdown(os.path.join(adir, "chats.md"))
+    finally:
+        b.close()
     html = viewer.build(adb, os.path.join(adir, "index.html"), limit=viewer_limit)
     print("  新增 %d 条，重复 %d 条；附件命中 %d，未缓存 %d，超限未拷贝 %d"
           % (st["new"], st["dup"], st["media_ok"], st["media_miss"], st["media_skipped"]))
@@ -556,12 +568,15 @@ def _resolve_archive_base(args) -> str:
     for entry in sorted(os.listdir(root_base)):
         adb = os.path.join(root_base, entry, "archive.db")
         if os.path.isfile(adb):
+            con = None
             try:
                 con = sqlite3.connect(adb)
                 cnt = con.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
-                con.close()
             except sqlite3.Error:
                 cnt = 0
+            finally:
+                if con is not None:
+                    con.close()
             candidates.append((cnt, entry, os.path.join(root_base, entry)))
     if candidates:
         candidates.sort(reverse=True)
@@ -656,13 +671,15 @@ def cmd_list(args) -> int:
         print("还没有归档（%s），先运行 %s" % (adb, hint))
         return 1
     con = sqlite3.connect(adb)
-    for talker, name, cnt, first, last in con.execute(
-            "select talker,name,msg_count,first_ts,last_ts from sessions order by last_ts desc"):
-        print("%-28s %-20s %5d 条  %s ~ %s" % (
-            (name or talker)[:26], talker[:20], cnt,
-            time.strftime("%Y-%m-%d", time.localtime(first)),
-            time.strftime("%Y-%m-%d", time.localtime(last))))
-    con.close()
+    try:
+        for talker, name, cnt, first, last in con.execute(
+                "select talker,name,msg_count,first_ts,last_ts from sessions order by last_ts desc"):
+            print("%-28s %-20s %5d 条  %s ~ %s" % (
+                (name or talker)[:26], talker[:20], cnt,
+                time.strftime("%Y-%m-%d", time.localtime(first)),
+                time.strftime("%Y-%m-%d", time.localtime(last))))
+    finally:
+        con.close()
     return 0
 
 

@@ -699,6 +699,137 @@ class WechatArchiveTest(unittest.TestCase):
             self.assertEqual([r[0] for r in hit_new], [f"{tbl}:2"])
             con.close()
 
+    def test_ghost_empty_session_cleaned_on_rebuild(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            acc_root = base / "xwechat_files" / "wxid_me"
+            dec_dir = base / "decrypted"
+            out_dir = base / "out"
+            archive_db = out_dir / "archive.db"
+            out_dir.mkdir(parents=True)
+
+            acc = Account(root=str(acc_root), container=tmp, wxid="wxid_me")
+            talker = "wxid_alive"
+            tbl = "Msg_" + acc.md5(talker)
+            _init_contact_db(
+                dec_dir / "contact" / "contact.db",
+                [("wxid_me", "", "Me"), (talker, "活跃好友", "Alive")],
+            )
+            _init_session_db(dec_dir / "session" / "session.db", [talker])
+            _init_msg_db(
+                dec_dir / "message" / "message_0.db",
+                [(1, talker)],
+                tbl,
+                [(1, 10, 1, 1767225600, "hello", b"", 0, 1)],
+            )
+
+            b1 = Builder(acc, str(dec_dir), str(out_dir), str(archive_db))
+            b1.run(verbose=False)
+            # 预置无消息对应的残留 sessions 幽灵行
+            b1.cur.execute(
+                "INSERT INTO sessions(talker, name, msg_count, first_ts, last_ts)"
+                " VALUES('wxid_ghost', '幽灵会话', 5, 1767225000, 1767225100)"
+            )
+            b1.close()
+
+            b2 = Builder(acc, str(dec_dir), str(out_dir), str(archive_db))
+            b2.run(verbose=False)
+            b2.close()
+
+            con = sqlite3.connect(str(archive_db))
+            sessions = con.execute("SELECT talker, msg_count FROM sessions ORDER BY talker").fetchall()
+            con.close()
+            self.assertEqual(sessions, [(talker, 1)])
+
+    def test_incremental_media_backfill_missing_and_skipped(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            acc_root = base / "xwechat_files" / "wxid_me"
+            dec_dir = base / "decrypted"
+            out_dir = base / "out"
+            archive_db = out_dir / "archive.db"
+            out_dir.mkdir(parents=True)
+
+            acc = Account(root=str(acc_root), container=tmp, wxid="wxid_me")
+            talker = "wxid_media_peer"
+            tbl = "Msg_" + acc.md5(talker)
+            _init_contact_db(
+                dec_dir / "contact" / "contact.db",
+                [("wxid_me", "", "Me"), (talker, "媒体好友", "MP")],
+            )
+            _init_session_db(dec_dir / "session" / "session.db", [talker])
+
+            ts0 = 1767225600
+            month = media_mod._month_dir(ts0)
+            img_md5 = "1234567890abcdef1234567890abcdef"
+            vid_md5 = "abcdef1234567890abcdef1234567890"
+            img_xml = f'<msg><img md5="{img_md5}" /></msg>'
+            vid_xml = f'<msg><videomsg md5="{vid_md5}" /></msg>'
+            file_skip_xml = "<msg><appmsg><type>6</type><title>large.bin</title></appmsg></msg>"
+            file_later_xml = "<msg><appmsg><type>6</type><title>later_big.bin</title></appmsg></msg>"
+
+            # 首轮：仅 large.bin 存在且超过 1MB（skipped）；图片、视频与 later_big.bin 均为 missing
+            f_dir = Path(acc.file_dir) / month
+            f_dir.mkdir(parents=True, exist_ok=True)
+            (f_dir / "large.bin").write_bytes(b"L" * (2 * 1024 * 1024))
+
+            _init_msg_db(
+                dec_dir / "message" / "message_0.db",
+                [(1, "wxid_me"), (2, talker)],
+                tbl,
+                [
+                    (1, 101, 3, ts0, img_xml, b"", 0, 2),
+                    (2, 102, 43, ts0 + 1, vid_xml, b"", 0, 2),
+                    (3, 103, 49, ts0 + 2, file_skip_xml, b"", 0, 1),
+                    (4, 104, 49, ts0 + 3, file_later_xml, b"", 0, 1),
+                ],
+            )
+
+            b1 = Builder(acc, str(dec_dir), str(out_dir), str(archive_db), max_media_mb=1)
+            s1 = b1.run(verbose=False)
+            b1.close()
+            self.assertEqual(s1["new"], 4)
+            self.assertEqual(s1["media_ok"], 0)
+            self.assertEqual(s1["media_skipped"], 1)
+            self.assertEqual(s1["media_miss"], 3)
+
+            # 第二轮：later_big.bin 落盘但仍超 1MB -> 状态由 missing 刷新为 skipped
+            (f_dir / "later_big.bin").write_bytes(b"M" * (2 * 1024 * 1024))
+            b2 = Builder(acc, str(dec_dir), str(out_dir), str(archive_db), max_media_mb=1)
+            s2 = b2.run(verbose=False)
+            b2.close()
+            self.assertEqual(s2["new"], 0)
+            con = sqlite3.connect(str(archive_db))
+            st2_map = dict(con.execute("SELECT uid, status FROM media").fetchall())
+            con.close()
+            self.assertEqual(st2_map[f"{tbl}:4"], "skipped")
+
+            # 第三轮：补齐图片与视频缓存并放宽 max_media_mb=5 -> 全部自动补齐且 new == 0
+            img_dir = Path(acc.chat_attach_dir(talker)) / month / "Img"
+            img_dir.mkdir(parents=True, exist_ok=True)
+            # 明文 PNG 写入 .dat（decrypt_dat 无 key 时直接识别 PNG 头）
+            (img_dir / f"{img_md5}.dat").write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+            v_dir = Path(acc.video_dir) / month
+            v_dir.mkdir(parents=True, exist_ok=True)
+            (v_dir / f"{vid_md5}.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 64)
+
+            b3 = Builder(acc, str(dec_dir), str(out_dir), str(archive_db), max_media_mb=5)
+            s3 = b3.run(verbose=False)
+            b3.close()
+            self.assertEqual(s3["new"], 0)
+            self.assertEqual(s3["dup"], 4)
+            self.assertEqual(s3["media_ok"], 4)
+
+            con = sqlite3.connect(str(archive_db))
+            mpaths = dict(con.execute("SELECT uid, media_path FROM messages").fetchall())
+            mstatus = dict(con.execute("SELECT uid, status FROM media").fetchall())
+            con.close()
+            for lid in (1, 2, 3, 4):
+                uid = f"{tbl}:{lid}"
+                self.assertTrue(mpaths[uid])
+                self.assertTrue((out_dir / mpaths[uid]).is_file())
+                self.assertEqual(mstatus[uid], "ok")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -38,7 +38,7 @@ import shutil
 import struct
 import subprocess
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from Crypto.Cipher import AES
 
@@ -384,7 +384,39 @@ def find_image_variants(account, talker: str, ts: int,
         (v for k, v in order.items() if os.path.basename(p).endswith(k)), 9))
 
 
-def find_video(account, names, ts: int) -> Tuple[Optional[str], Optional[str]]:
+class MediaDirIndex:
+    """单轮归档内对 video_dir / file_dir 按需惰性构建的安全常规文件索引。"""
+
+    def __init__(self, root_dir: str):
+        self.root_dir = root_dir
+        self._loaded = False
+        self._by_name: Dict[str, List[str]] = {}
+        self._safe_paths: set = set()
+
+    def _ensure_loaded(self) -> None:
+        if self._loaded:
+            return
+        self._loaded = True
+        if not self.root_dir or not os.path.isdir(self.root_dir):
+            return
+        for base, _dirs, files in os.walk(self.root_dir):
+            for fn in files:
+                p = os.path.join(base, fn)
+                if _is_safe_regular_file(p, self.root_dir):
+                    self._by_name.setdefault(fn, []).append(p)
+                    self._safe_paths.add(p)
+
+    def get(self, filename: str) -> List[str]:
+        self._ensure_loaded()
+        return self._by_name.get(filename) or []
+
+    def has_path(self, path: str) -> bool:
+        self._ensure_loaded()
+        return path in self._safe_paths
+
+
+def find_video(account, names, ts: int,
+               index: Optional[MediaDirIndex] = None) -> Tuple[Optional[str], Optional[str]]:
     """names 可以是多个候选名：XML 里的 md5、packed_info_data 里的文件名。
 
     返回 (视频, 封面)。
@@ -395,6 +427,21 @@ def find_video(account, names, ts: int) -> Tuple[Optional[str], Optional[str]]:
         n for n in names
         if n and n not in (".", "..") and "/" not in n and "\\" not in n and "\x00" not in n
     ]
+    if not names:
+        return None, None
+    if index is not None:
+        for md5 in names:
+            for ext in (".mp4", ".mov"):
+                paths = index.get(md5 + ext)
+                if paths:
+                    src = paths[0]
+                    base = os.path.dirname(src)
+                    for t in ("%s_thumb.jpg" % md5, "%s.jpg" % md5):
+                        tp = os.path.join(base, t)
+                        if index.has_path(tp):
+                            return src, tp
+                    return src, None
+        return None, None
     for md5 in names:
         for base, _, files in os.walk(account.video_dir):
             for ext in (".mp4", ".mov"):
@@ -410,7 +457,8 @@ def find_video(account, names, ts: int) -> Tuple[Optional[str], Optional[str]]:
     return None, None
 
 
-def find_file(account, title: str, ts: int) -> Optional[str]:
+def find_file(account, title: str, ts: int,
+              index: Optional[MediaDirIndex] = None) -> Optional[str]:
     if (
         not title
         or title in (".", "..")
@@ -424,6 +472,9 @@ def find_file(account, title: str, ts: int) -> Optional[str]:
         p = os.path.join(account.file_dir, m, title)
         if _is_safe_regular_file(p, account.file_dir):
             return p
+    if index is not None:
+        paths = index.get(title)
+        return paths[0] if paths else None
     for base, _, files in os.walk(account.file_dir):
         if title in files:
             p = os.path.join(base, title)

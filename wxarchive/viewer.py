@@ -29,53 +29,55 @@ def _fmt_ts(ts: int) -> str:
 
 def collect(archive_db: str, limit: int = MAX_MESSAGES, base_dir: str = "") -> Dict:
     con = sqlite3.connect(archive_db)
-    con.row_factory = sqlite3.Row
-    cols = {r[1] for r in con.execute("pragma table_info(messages)")}
-    has_extra = "extra" in cols
-    has_quoted = "quoted" in cols
-    sessions = [dict(r) for r in con.execute(
-        "select talker,name,msg_count,first_ts,last_ts from sessions order by last_ts desc")]
-    sel = ("select uid,talker,talker_name,sender_name,is_self,ts,kind,text,url,media_path"
-           + (",quoted" if has_quoted else ",'' as quoted")
-           + (",extra" if has_extra else ",'' as extra")
-           + " from messages order by ts desc")
-    params = ()
-    if limit and limit > 0:
-        sel += " limit ?"
-        params = (limit,)
-    rows = []
-    for r in con.execute(sel, params):
-        d = dict(r)
-        d["time"] = _fmt_ts(d["ts"])
-        extra = d.pop("extra", "")
-        if extra and d["kind"] == "record":
-            try:
-                d["record"] = json.loads(extra)
-            except Exception:  # noqa: BLE001
-                pass
-        rows.append(d)
-    rows.reverse()
-    media_cols = {r[1] for r in con.execute("pragma table_info(media)")}
-    has_media_status = "status" in media_cols
-    media_kind = {}
-    media_status = {}
-    if has_media_status:
-        for r in con.execute("select uid, kind, status from media"):
-            media_kind[r[0]] = r[1]
-            media_status[r[0]] = r[2] or ""
-    else:
-        for r in con.execute("select uid, kind from media"):
-            media_kind[r[0]] = r[1]
-    for r in rows:
-        r["media_kind"] = media_kind.get(r["uid"], "")
-        r["media_status"] = media_status.get(r["uid"], "")
-    meta = {}
     try:
-        for k, v in con.execute("select k, v from meta"):
-            meta[k] = v
-    except sqlite3.Error:
-        pass
-    con.close()
+        con.row_factory = sqlite3.Row
+        cols = {r[1] for r in con.execute("pragma table_info(messages)")}
+        has_extra = "extra" in cols
+        has_quoted = "quoted" in cols
+        sessions = [dict(r) for r in con.execute(
+            "select talker,name,msg_count,first_ts,last_ts from sessions order by last_ts desc")]
+        sel = ("select uid,talker,talker_name,sender_name,is_self,ts,kind,text,url,media_path"
+               + (",quoted" if has_quoted else ",'' as quoted")
+               + (",extra" if has_extra else ",'' as extra")
+               + " from messages order by ts desc")
+        params = ()
+        if limit and limit > 0:
+            sel += " limit ?"
+            params = (limit,)
+        rows = []
+        for r in con.execute(sel, params):
+            d = dict(r)
+            d["time"] = _fmt_ts(d["ts"])
+            extra = d.pop("extra", "")
+            if extra and d["kind"] == "record":
+                try:
+                    d["record"] = json.loads(extra)
+                except Exception:  # noqa: BLE001
+                    pass
+            rows.append(d)
+        rows.reverse()
+        media_cols = {r[1] for r in con.execute("pragma table_info(media)")}
+        has_media_status = "status" in media_cols
+        media_kind = {}
+        media_status = {}
+        if has_media_status:
+            for r in con.execute("select uid, kind, status from media"):
+                media_kind[r[0]] = r[1]
+                media_status[r[0]] = r[2] or ""
+        else:
+            for r in con.execute("select uid, kind from media"):
+                media_kind[r[0]] = r[1]
+        for r in rows:
+            r["media_kind"] = media_kind.get(r["uid"], "")
+            r["media_status"] = media_status.get(r["uid"], "")
+        meta = {}
+        try:
+            for k, v in con.execute("select k, v from meta"):
+                meta[k] = v
+        except sqlite3.Error:
+            pass
+    finally:
+        con.close()
     return {
         "platform": meta.get("platform", "wechat"),
         "wxid": meta.get("wxid", ""),
