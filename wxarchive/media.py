@@ -29,18 +29,24 @@
 from __future__ import annotations
 
 import datetime
+import filecmp
 import hashlib
 import io
 import math
 import os
 import re
 import shutil
+import stat
 import struct
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
+from urllib.parse import quote
 
 from Crypto.Cipher import AES
+
+from .paths import clean_wxid
 
 MAGIC = {
     b"\xff\xd8\xff": "jpg",
@@ -53,6 +59,7 @@ V2_SIG = b"\x07\x08V2\x08\x07"
 V1_SIG = b"\x07\x08V1\x08\x07"
 HEX32 = re.compile(r"[0-9a-f]{32}")
 HEX32_FULL = re.compile(r"^[0-9a-f]{32}$")
+_JPEG_FIRST_MARKERS = frozenset(range(0xE0, 0xF0)) | {0xDB, 0xFE, 0xC0, 0xC2, 0xC4}
 
 
 @dataclass
@@ -74,10 +81,79 @@ def _derive(code: int, wxid: str) -> MediaKey:
     return MediaKey(aes=aes, xor=code & 0xFF, code=code, wxid=wxid)
 
 
-def clean_wxid(wxid: str) -> str:
-    """wxid_xxx_1234 -> wxid_xxx（多段后缀要剥掉）。"""
-    parts = wxid.split("_")
-    return "_".join(parts[:2]) if wxid.startswith("wxid_") and len(parts) >= 3 else wxid
+def _is_safe_single_segment(name) -> bool:
+    return (
+        isinstance(name, str)
+        and bool(name)
+        and name not in (".", "..")
+        and "/" not in name
+        and "\\" not in name
+        and "\x00" not in name
+    )
+
+
+def _validate_output_name(name: str) -> str:
+    if (
+        not isinstance(name, str)
+        or not name
+        or name in (".", "..")
+        or "/" in name
+        or "\\" in name
+        or any(ord(c) < 0x20 for c in name)
+    ):
+        raise ValueError("非法输出文件名: %r" % (name,))
+    return name
+
+
+def _open_regular_ro(path: str) -> int:
+    if not isinstance(path, str) or not path or "\x00" in path:
+        raise OSError("非法路径: %r" % (path,))
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError("非本地常规文件: %r" % (path,))
+    except Exception:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _read_regular_bytes(path: str, limit: Optional[int] = None) -> bytes:
+    fd = _open_regular_ro(path)
+    with os.fdopen(fd, "rb") as fh:
+        return fh.read() if limit is None else fh.read(limit)
+
+
+def _atomic_write_bytes(dst: str, data: bytes) -> None:
+    parent = os.path.dirname(os.path.abspath(dst))
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".tmp_", dir=parent)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        fd = -1
+        os.replace(tmp_path, dst)
+    except Exception:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            if os.path.lexists(tmp_path):
+                os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 def _v2_files(account, limit: int = 12) -> List[str]:
@@ -88,12 +164,13 @@ def _v2_files(account, limit: int = 12) -> List[str]:
         for f in files:
             if f.endswith(".dat"):
                 p = os.path.join(base, f)
+                if not _is_safe_regular_file(p, account.attach_dir):
+                    continue
                 try:
-                    with open(p, "rb") as fh:
-                        if fh.read(6) == V2_SIG:
-                            out.append(p)
-                            if len(out) >= limit:
-                                return out
+                    if _read_regular_bytes(p, 6) == V2_SIG:
+                        out.append(p)
+                        if len(out) >= limit:
+                            return out
                 except OSError:
                     continue
     return out
@@ -101,8 +178,7 @@ def _v2_files(account, limit: int = 12) -> List[str]:
 
 def _test_key(sample: str, key: MediaKey) -> bool:
     try:
-        with open(sample, "rb") as f:
-            head = f.read(15 + 1024)
+        head = _read_regular_bytes(sample, 15 + 1024)
     except OSError:
         return False
     if len(head) < 31 or head[:6] != V2_SIG:
@@ -123,8 +199,11 @@ def derive_media_key(account) -> Optional[MediaKey]:
         if code:
             codes.append(code)
     # 兜底：账号目录名里也可能带数字段
-    for m in re.finditer(r"\d{6,}", account.wxid):
-        val = int(m.group(0))
+    for m in re.finditer(r"(?<!\d)\d{6,20}(?!\d)", account.wxid):
+        try:
+            val = int(m.group(0))
+        except ValueError:
+            continue
         if val > 0 and val not in codes:
             codes.append(val)
 
@@ -143,8 +222,7 @@ def derive_media_key(account) -> Optional[MediaKey]:
 
 def is_v2(path: str) -> bool:
     try:
-        with open(path, "rb") as f:
-            return f.read(6) == V2_SIG
+        return _read_regular_bytes(path, 6) == V2_SIG
     except OSError:
         return False
 
@@ -160,8 +238,7 @@ def detect_ext(data: bytes) -> str:
 
 def decrypt_dat(path: str, key: Optional[MediaKey] = None) -> Tuple[bytes, str]:
     """返回 (明文, 扩展名)。不支持的文件原样返回。"""
-    with open(path, "rb") as f:
-        data = f.read()
+    data = _read_regular_bytes(path)
 
     if data[:6] == V2_SIG:
         if key is None:
@@ -169,10 +246,13 @@ def decrypt_dat(path: str, key: Optional[MediaKey] = None) -> Tuple[bytes, str]:
         if len(data) < 31:
             raise ValueError("V2 .dat 长度不足: %d" % len(data))
         aes_size, xor_size = struct.unpack("<II", data[6:14])
-        if aes_size % 16 != 0 or 15 + aes_size + 16 > len(data):
-            raise ValueError("V2 .dat 段长度异常: aes_size=%d len=%d" % (aes_size, len(data)))
-        aes_part = AES.new(key.aes, AES.MODE_ECB).decrypt(data[15:15 + aes_size]) if aes_size else b""
         tail_start = 15 + aes_size + 16
+        if aes_size % 16 != 0 or tail_start + xor_size != len(data):
+            raise ValueError(
+                "V2 .dat 段长度异常: aes_size=%d xor_size=%d len=%d"
+                % (aes_size, xor_size, len(data))
+            )
+        aes_part = AES.new(key.aes, AES.MODE_ECB).decrypt(data[15:15 + aes_size]) if aes_size else b""
         xor_part = bytes(b ^ key.xor for b in data[tail_start:tail_start + xor_size])
         pt = aes_part + xor_part
         return pt, detect_ext(pt)
@@ -186,14 +266,20 @@ def decrypt_dat(path: str, key: Optional[MediaKey] = None) -> Tuple[bytes, str]:
         if bytes(b ^ k_png for b in data[:8]) == b"\x89PNG\r\n\x1a\n":
             pt = bytes(b ^ k_png for b in data)
             return pt, detect_ext(pt)
+    if len(data) >= 6:
         k_gif = data[0] ^ ord("G")
         if bytes(b ^ k_gif for b in data[:6]) in (b"GIF87a", b"GIF89a"):
             pt = bytes(b ^ k_gif for b in data)
             return pt, detect_ext(pt)
         k_jpg = data[0] ^ 0xFF
-        if bytes(b ^ k_jpg for b in data[:3]) == b"\xff\xd8\xff" and 0xC0 <= (data[3] ^ k_jpg) <= 0xFE:
-            pt = bytes(b ^ k_jpg for b in data)
-            return pt, detect_ext(pt)
+        if (
+            bytes(b ^ k_jpg for b in data[:3]) == b"\xff\xd8\xff"
+            and (data[3] ^ k_jpg) in _JPEG_FIRST_MARKERS
+        ):
+            seg_len = ((data[4] ^ k_jpg) << 8) | (data[5] ^ k_jpg)
+            if 2 <= seg_len <= len(data) - 4:
+                pt = bytes(b ^ k_jpg for b in data)
+                return pt, detect_ext(pt)
     if len(data) >= 12:
         k_webp = data[0] ^ ord("R")
         if (bytes(b ^ k_webp for b in data[:4]) == b"RIFF"
@@ -203,45 +289,106 @@ def decrypt_dat(path: str, key: Optional[MediaKey] = None) -> Tuple[bytes, str]:
     return data, detect_ext(data)
 
 
+def _split_abs_parts(p: str) -> List[str]:
+    norm = p.replace(os.altsep, os.sep) if os.altsep else p
+    return [seg for seg in norm.split(os.sep) if seg and seg != "."]
+
+
 def _is_safe_regular_file(path: str, root_dir: str) -> bool:
     """校验 path 为 root_dir 内部（不含任何软链接跳板）的常规文件。"""
+    if not isinstance(path, str) or not isinstance(root_dir, str):
+        return False
     if not path or not root_dir or "\x00" in path or "\x00" in root_dir:
         return False
-    if not os.path.isdir(root_dir):
+    if path.endswith(os.sep) or (os.altsep and path.endswith(os.altsep)):
         return False
-    if os.path.islink(path):
+    raw_norm = path.replace(os.altsep, os.sep) if os.altsep else path
+    if ".." in raw_norm.split(os.sep):
         return False
-    real_root = os.path.realpath(root_dir)
-    abs_root = os.path.abspath(root_dir)
-    abs_path = os.path.abspath(path)
     try:
-        rel = os.path.relpath(abs_path, abs_root)
-    except ValueError:
+        if not os.path.isdir(root_dir):
+            return False
+        real_root = os.path.realpath(root_dir)
+        if not os.path.isdir(real_root):
+            return False
+        abs_root = os.path.abspath(root_dir)
+        raw_abs_path = path if os.path.isabs(path) else os.path.join(os.getcwd(), path)
+    except OSError:
         return False
-    if rel == "." or rel == ".." or rel.startswith(".." + os.sep):
-        # 兼容 macOS /var -> /private/var 系统父级软链接：root_dir 未解引用而 path 已是 realpath
-        try:
-            rel_real = os.path.relpath(abs_path, real_root)
-        except ValueError:
-            return False
-        if rel_real == "." or rel_real == ".." or rel_real.startswith(".." + os.sep):
-            return False
-        cur = real_root
-        parts = rel_real.split(os.sep)
+
+    abs_root_parts = _split_abs_parts(abs_root)
+    real_root_parts = _split_abs_parts(real_root)
+    path_parts = _split_abs_parts(raw_abs_path)
+
+    rel_parts: Optional[List[str]] = None
+    if len(path_parts) > len(abs_root_parts) and path_parts[:len(abs_root_parts)] == abs_root_parts:
+        rel_parts = path_parts[len(abs_root_parts):]
+    elif len(path_parts) > len(real_root_parts) and path_parts[:len(real_root_parts)] == real_root_parts:
+        rel_parts = path_parts[len(real_root_parts):]
     else:
-        cur = abs_root
-        parts = rel.split(os.sep)
-    for part in parts:
-        cur = os.path.join(cur, part)
-        if os.path.islink(cur):
+        for i in range(1, len(path_parts)):
+            prefix = os.sep + os.sep.join(path_parts[:i])
+            try:
+                if os.path.realpath(prefix) == real_root:
+                    rel_parts = path_parts[i:]
+                    break
+            except OSError:
+                continue
+
+    if not rel_parts:
+        return False
+
+    use_dir_fd = (
+        os.open in getattr(os, "supports_dir_fd", set())
+        and hasattr(os, "O_NOFOLLOW")
+    )
+    if use_dir_fd:
+        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+        file_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+        cur_fd = -1
+        try:
+            cur_fd = os.open(real_root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0))
+            for seg in rel_parts[:-1]:
+                next_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
+                os.close(cur_fd)
+                cur_fd = next_fd
+            file_fd = os.open(rel_parts[-1], file_flags, dir_fd=cur_fd)
+            try:
+                st = os.fstat(file_fd)
+                if not stat.S_ISREG(st.st_mode):
+                    return False
+            finally:
+                os.close(file_fd)
+        except OSError:
             return False
-    real_path = os.path.realpath(abs_path)
+        finally:
+            if cur_fd >= 0:
+                try:
+                    os.close(cur_fd)
+                except OSError:
+                    pass
+    else:
+        cur = real_root
+        try:
+            for seg in rel_parts[:-1]:
+                cur = os.path.join(cur, seg)
+                st = os.lstat(cur)
+                if not stat.S_ISDIR(st.st_mode):
+                    return False
+            cur = os.path.join(cur, rel_parts[-1])
+            st = os.lstat(cur)
+            if not stat.S_ISREG(st.st_mode):
+                return False
+        except OSError:
+            return False
+
     try:
+        real_path = os.path.realpath(path)
         if os.path.commonpath([real_root, real_path]) != real_root:
             return False
-    except ValueError:
+    except (ValueError, OSError):
         return False
-    return os.path.isfile(real_path)
+    return True
 
 
 def _find_hevc_payload_offsets(data: bytes) -> List[int]:
@@ -278,39 +425,66 @@ def wxgf_to_image(data: bytes, out_path_noext: str, timeout: int = 15) -> Option
     offsets = _find_hevc_payload_offsets(data)
     if not offsets:
         return None
-    hevc = out_path_noext + ".hevc"
     png = out_path_noext + ".png"
-    tmp_png = out_path_noext + ".wxgf_tmp.png"
-    existed_before = os.path.exists(png)
+    existed_before = os.path.lexists(png)
+    parent_dir = os.path.dirname(os.path.abspath(out_path_noext))
+    os.makedirs(parent_dir, mode=0o700, exist_ok=True)
 
     def _safe_rm(p: str) -> None:
-        if os.path.exists(p):
+        if p and os.path.lexists(p):
             try:
-                os.remove(p)
+                os.unlink(p)
             except OSError:
                 pass
 
     for payload_off in offsets:
-        _safe_rm(tmp_png)
+        hevc_tmp = ""
+        png_tmp = ""
         try:
-            with open(hevc, "wb") as f:
-                f.write(b"\x00\x00\x00\x01")
-                f.write(data[payload_off:])
+            hevc_fd, hevc_tmp = tempfile.mkstemp(prefix=".wxgf_", suffix=".hevc", dir=parent_dir)
+            try:
+                os.fchmod(hevc_fd, 0o600)
+                with os.fdopen(hevc_fd, "wb") as f:
+                    f.write(b"\x00\x00\x00\x01")
+                    f.write(data[payload_off:])
+                hevc_fd = -1
+            finally:
+                if hevc_fd >= 0:
+                    try:
+                        os.close(hevc_fd)
+                    except OSError:
+                        pass
+            png_fd, png_tmp = tempfile.mkstemp(prefix=".wxgf_", suffix=".png", dir=parent_dir)
+            try:
+                os.fchmod(png_fd, 0o600)
+            finally:
+                os.close(png_fd)
+
             r = subprocess.run(
-                ["ffmpeg", "-y", "-loglevel", "error", "-f", "hevc",
-                 "-i", hevc, "-frames:v", "1", tmp_png],
+                [
+                    "ffmpeg", "-nostdin", "-y", "-loglevel", "error",
+                    "-threads", "1", "-protocol_whitelist", "file",
+                    "-f", "hevc", "-i", hevc_tmp, "-frames:v", "1", png_tmp,
+                ],
                 capture_output=True,
                 stdin=subprocess.DEVNULL,
                 timeout=timeout,
             )
-            if r.returncode == 0 and os.path.isfile(tmp_png) and os.path.getsize(tmp_png) > 0:
-                os.replace(tmp_png, png)
+            if (
+                r.returncode == 0
+                and not os.path.islink(png_tmp)
+                and os.path.isfile(png_tmp)
+                and os.path.getsize(png_tmp) > 0
+            ):
+                os.chmod(png_tmp, 0o600)
+                os.replace(png_tmp, png)
+                png_tmp = ""
                 return png
         except (subprocess.SubprocessError, OSError):
             pass
         finally:
-            _safe_rm(hevc)
-            _safe_rm(tmp_png)
+            _safe_rm(hevc_tmp)
+            _safe_rm(png_tmp)
     if not existed_before:
         _safe_rm(png)
     return None
@@ -319,12 +493,24 @@ def wxgf_to_image(data: bytes, out_path_noext: str, timeout: int = 15) -> Option
 def save_image(src: str, out_dir: str, key: Optional[MediaKey],
                name: Optional[str] = None) -> Optional[str]:
     """解密一张图并落到 out_dir，返回路径；损坏或不可解密文件安全返回 None。"""
+    if name is not None:
+        _validate_output_name(name)
     try:
         data, ext = decrypt_dat(src, key)
     except (OSError, ValueError, struct.error):
         return None
-    os.makedirs(out_dir, exist_ok=True)
-    stem = name or os.path.basename(src).split(".")[0]
+    os.makedirs(out_dir, mode=0o700, exist_ok=True)
+    if name is not None:
+        stem = name
+    else:
+        cand_stem = os.path.splitext(os.path.basename(src))[0]
+        if cand_stem and not cand_stem.startswith("."):
+            try:
+                stem = _validate_output_name(cand_stem)
+            except ValueError:
+                stem = hashlib.md5(data).hexdigest()[:16]
+        else:
+            stem = hashlib.md5(data).hexdigest()[:16]
     if ext == "wxgf":
         tmp = os.path.join(out_dir, stem)
         conv = wxgf_to_image(data, tmp)
@@ -332,12 +518,10 @@ def save_image(src: str, out_dir: str, key: Optional[MediaKey],
             return conv
         # 没有 ffmpeg：退化为原始 wxgf（浏览器看不了，但数据保住了）
         path = tmp + ".wxgf"
-        with open(path, "wb") as f:
-            f.write(data)
+        _atomic_write_bytes(path, data)
         return path
     path = os.path.join(out_dir, "%s.%s" % (stem, ext))
-    with open(path, "wb") as f:
-        f.write(data)
+    _atomic_write_bytes(path, data)
     return path
 
 
@@ -450,9 +634,10 @@ def find_image_variants(account, talker: str, ts: int,
     seen_h = set()
     for h in packed_hex:
         nh = (h or "").strip().lower()
-        if nh and nh not in seen_h:
-            seen_h.add(nh)
-            hashes.append(nh)
+        if not _is_safe_single_segment(nh) or nh in seen_h:
+            continue
+        seen_h.add(nh)
+        hashes.append(nh)
     if not hashes:
         return []
 
@@ -474,13 +659,13 @@ def find_image_variants(account, talker: str, ts: int,
     if os.path.isdir(month_img):
         for name in names:
             p = os.path.join(month_img, name)
-            if _is_safe_regular_file(p, chat_root):
+            if _is_safe_regular_file(p, month_img) and _is_safe_regular_file(p, chat_root):
                 cands.append(p)
 
     need_fallback = (
         not os.path.isdir(month_img)
         or not cands
-        or min(_image_variant_tier(p) for p in cands) >= 2
+        or min(_image_variant_tier(p) for p in cands) > 0
     )
     if need_fallback:
         if index is not None:
@@ -543,37 +728,69 @@ def find_video(account, names, ts: int,
     """
     if isinstance(names, str):
         names = [names]
-    names = [
-        n for n in names
-        if n and n not in (".", "..") and "/" not in n and "\\" not in n and "\x00" not in n
-    ]
-    if not names:
+    candidates: List[Tuple[str, str]] = []
+    seen_cands = set()
+    for n in names:
+        if not _is_safe_single_segment(n):
+            continue
+        if n.lower().endswith((".mp4", ".mov")):
+            stem = os.path.splitext(n)[0]
+            if n not in seen_cands:
+                seen_cands.add(n)
+                candidates.append((n, stem))
+        else:
+            for ext in (".mp4", ".mov"):
+                vn = n + ext
+                if vn not in seen_cands:
+                    seen_cands.add(vn)
+                    candidates.append((vn, n))
+    if not candidates:
         return None, None
+
+    def _find_thumb(base_dir: str, stem: str, use_index: bool = False) -> Optional[str]:
+        for t in ("%s_thumb.jpg" % stem, "%s.jpg" % stem):
+            tp = os.path.join(base_dir, t)
+            if use_index:
+                if index is not None and index.has_path(tp):
+                    return tp
+            else:
+                if _is_safe_regular_file(tp, account.video_dir):
+                    return tp
+        return None
+
+    # 优先检查当月目录
+    month_dir = os.path.join(account.video_dir, _month_dir(ts))
+    if os.path.isdir(month_dir):
+        for vid_name, stem in candidates:
+            src = os.path.join(month_dir, vid_name)
+            if _is_safe_regular_file(src, account.video_dir):
+                return src, _find_thumb(month_dir, stem, use_index=False)
+
     if index is not None:
-        for md5 in names:
-            for ext in (".mp4", ".mov"):
-                paths = index.get(md5 + ext)
-                if paths:
-                    src = paths[0]
-                    base = os.path.dirname(src)
-                    for t in ("%s_thumb.jpg" % md5, "%s.jpg" % md5):
-                        tp = os.path.join(base, t)
-                        if index.has_path(tp):
-                            return src, tp
-                    return src, None
+        for vid_name, stem in candidates:
+            paths = index.get(vid_name)
+            if paths:
+                src = paths[0]
+                return src, _find_thumb(os.path.dirname(src), stem, use_index=True)
         return None, None
-    for md5 in names:
+
+    # 无 index 时单次遍历 account.video_dir
+    cand_set = {vid_name for vid_name, _ in candidates}
+    hits: Dict[str, str] = {}
+    if os.path.isdir(account.video_dir):
         for base, _, files in os.walk(account.video_dir):
-            for ext in (".mp4", ".mov"):
-                if md5 + ext in files:
-                    src = os.path.join(base, md5 + ext)
-                    if not _is_safe_regular_file(src, account.video_dir):
-                        continue
-                    for t in ("%s_thumb.jpg" % md5, "%s.jpg" % md5):
-                        tp = os.path.join(base, t)
-                        if _is_safe_regular_file(tp, account.video_dir):
-                            return src, tp
-                    return src, None
+            file_set = set(files)
+            for vid_name in cand_set:
+                if vid_name not in hits and vid_name in file_set:
+                    src = os.path.join(base, vid_name)
+                    if _is_safe_regular_file(src, account.video_dir):
+                        hits[vid_name] = src
+            if len(hits) == len(cand_set):
+                break
+    for vid_name, stem in candidates:
+        src = hits.get(vid_name)
+        if src:
+            return src, _find_thumb(os.path.dirname(src), stem, use_index=False)
     return None, None
 
 
@@ -604,14 +821,51 @@ def find_file(account, title: str, ts: int,
 
 
 def copy_media(src: str, out_dir: str, name: str) -> str:
-    os.makedirs(out_dir, exist_ok=True)
-    dst = os.path.join(out_dir, name)
-    if not os.path.exists(dst) or os.path.getsize(dst) != os.path.getsize(src):
-        if os.path.exists(dst):
-            os.chmod(dst, 0o644)
-        shutil.copy2(src, dst)
-        os.chmod(dst, 0o644)
-    return dst
+    _validate_output_name(name)
+    src_fd = _open_regular_ro(src)
+    try:
+        src_st = os.fstat(src_fd)
+        os.makedirs(out_dir, mode=0o700, exist_ok=True)
+        dst = os.path.join(out_dir, name)
+        try:
+            dst_st = os.lstat(dst)
+        except FileNotFoundError:
+            dst_st = None
+        if dst_st is not None and stat.S_ISREG(dst_st.st_mode):
+            if os.path.samestat(src_st, dst_st):
+                os.chmod(dst, 0o600)
+                return dst
+            if dst_st.st_size == src_st.st_size and filecmp.cmp(src, dst, shallow=False):
+                os.chmod(dst, 0o600)
+                return dst
+
+        tmp_fd, tmp_path = tempfile.mkstemp(prefix=".tmp_", dir=out_dir)
+        try:
+            os.fchmod(tmp_fd, 0o600)
+            with os.fdopen(src_fd, "rb") as sf, os.fdopen(tmp_fd, "wb") as df:
+                src_fd = -1
+                tmp_fd = -1
+                shutil.copyfileobj(sf, df, 65536)
+            os.replace(tmp_path, dst)
+        except Exception:
+            if tmp_fd >= 0:
+                try:
+                    os.close(tmp_fd)
+                except OSError:
+                    pass
+            try:
+                if os.path.lexists(tmp_path):
+                    os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
+        return dst
+    finally:
+        if src_fd >= 0:
+            try:
+                os.close(src_fd)
+            except OSError:
+                pass
 
 
 def guess_title_from_bytes(path: str) -> str:
@@ -662,18 +916,21 @@ class RecIndex:
                     if not _is_safe_regular_file(p, root):
                         continue
                     if cat == "Img":
-                        key = f[:-2] if f.endswith("_t") else f.split(".")[0]
+                        stem = os.path.splitext(f)[0]
+                        low_stem = stem.lower()
+                        key = stem[:-2] if (low_stem.endswith("_h") or low_stem.endswith("_t")) else stem
                         slot["img"].setdefault(key, []).append(p)
                     elif cat == "V":
-                        if f.endswith("_t"):
+                        stem = os.path.splitext(f)[0]
+                        low_stem = stem.lower()
+                        if low_stem.endswith("_t") or low_stem.endswith("_thumb"):
                             continue
-                        key = f.split(".")[0]
-                        slot["vid"].setdefault(key, []).append(p)
+                        slot["vid"].setdefault(stem, []).append(p)
                     elif cat == "F":
-                        key = parts[5] if len(parts) >= 6 else f.split(".")[0]
+                        stem = os.path.splitext(f)[0]
+                        key = parts[5] if len(parts) >= 6 else stem
                         slot["file"].setdefault(key, []).append(p)
                         self.by_file_name.setdefault((tmd5, f), p)
-                        self.by_file_name.setdefault(("", f), p)
 
         cache_root = getattr(account, "cache_dir", "")
         if cache_root and os.path.isdir(cache_root):
@@ -689,7 +946,8 @@ class RecIndex:
                         p = os.path.join(base, f)
                         if not _is_safe_regular_file(p, cache_root):
                             continue
-                        key = f[:-2] if f.endswith("_b") else f.split(".")[0]
+                        stem = os.path.splitext(f)[0]
+                        key = stem[:-2] if stem.lower().endswith("_b") else stem
                         bslot[key] = p
 
         if decrypted_dir:
@@ -698,29 +956,46 @@ class RecIndex:
     def _load_hardlink(self, account, decrypted_dir: str) -> None:
         import sqlite3
         hl_db = os.path.join(decrypted_dir, "hardlink", "hardlink.db")
-        if not os.path.isfile(hl_db) or os.path.islink(hl_db):
+        if not _is_safe_regular_file(hl_db, decrypted_dir):
             return
         con = None
         try:
-            con = sqlite3.connect(hl_db)
-            dir2id = {r[0]: r[1] for r in con.execute("select rowid, username from dir2id")}
+            uri = "file:" + quote(os.path.abspath(hl_db), safe="/") + "?mode=ro"
+            try:
+                con = sqlite3.connect(uri, uri=True)
+                dir2id = {r[0]: r[1] for r in con.execute("select rowid, username from dir2id")}
+            except sqlite3.OperationalError:
+                if con is not None:
+                    try:
+                        con.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    con = None
+                con = sqlite3.connect(uri + "&immutable=1", uri=True)
+                dir2id = {r[0]: r[1] for r in con.execute("select rowid, username from dir2id")}
             for md5, fname, d1, d2 in con.execute(
                     "select md5, file_name, dir1, dir2 from image_hardlink_info_v4"):
-                u1, u2 = dir2id.get(d1), dir2id.get(d2)
-                if not (md5 and fname and u1 and u2):
-                    continue
-                md5_key = str(md5).strip().lower()
-                if not md5_key:
-                    continue
-                img_dir = os.path.join(account.attach_dir, u1, u2, "Img")
-                p = os.path.join(img_dir, fname)
-                bucket = self.hardlink_img.get(md5_key)
-                if _is_safe_regular_file(p, account.attach_dir):
-                    if bucket is None:
-                        bucket = []
-                        self.hardlink_img[md5_key] = bucket
-                    bucket.append(p)
-                    if "/" not in fname and "\\" not in fname and "\x00" not in fname:
+                try:
+                    u1, u2 = dir2id.get(d1), dir2id.get(d2)
+                    if not md5:
+                        continue
+                    if not (
+                        _is_safe_single_segment(u1)
+                        and _is_safe_single_segment(u2)
+                        and _is_safe_single_segment(fname)
+                    ):
+                        continue
+                    md5_key = str(md5).strip().lower()
+                    if not md5_key:
+                        continue
+                    img_dir = os.path.join(account.attach_dir, u1, u2, "Img")
+                    p = os.path.join(img_dir, fname)
+                    bucket = self.hardlink_img.get(md5_key)
+                    if _is_safe_regular_file(p, account.attach_dir):
+                        if bucket is None:
+                            bucket = []
+                            self.hardlink_img[md5_key] = bucket
+                        bucket.append(p)
                         low_fn = fname.lower()
                         if low_fn.endswith("_h.dat") or low_fn.endswith("_t.dat"):
                             stem = fname[:-6]
@@ -733,13 +1008,15 @@ class RecIndex:
                                 sib_p = os.path.join(img_dir, sib_name)
                                 if _is_safe_regular_file(sib_p, account.attach_dir):
                                     bucket.append(sib_p)
+                except (TypeError, ValueError, OSError):
+                    continue
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
             for md5_key, paths in list(self.hardlink_img.items()):
                 self.hardlink_img[md5_key] = sorted(
                     set(paths), key=lambda x: (_image_variant_tier(x), x)
                 )
-        except Exception:  # noqa: BLE001
-            pass
-        finally:
             if con is not None:
                 try:
                     con.close()
@@ -816,6 +1093,8 @@ class RecIndex:
 
     def find_file(self, slot, talker_md5: str, idx_key: str, dataid: str = "",
                   title: str = "") -> Optional[str]:
+        if title and not _is_safe_single_segment(title):
+            return None
         if slot:
             for k in (idx_key, dataid):
                 if k and k in slot["file"]:
@@ -830,5 +1109,5 @@ class RecIndex:
                         if os.path.basename(p) == title:
                             return p
         if title:
-            return self.by_file_name.get((talker_md5, title)) or self.by_file_name.get(("", title))
+            return self.by_file_name.get((talker_md5, title))
         return None
