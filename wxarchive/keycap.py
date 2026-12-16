@@ -19,7 +19,9 @@ x2=长度、x6=迭代轮数），就能拿到 32 字节原始密钥——不用�
 from __future__ import annotations
 
 import os
+import platform
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -60,7 +62,7 @@ def on_kdf(frame, bp_loc, internal_dict):
         if hx not in C.keys:
             C.keys.append(hx)
             _dump()
-            print("WXCAP rounds=%d len=%d key=%s" % (x6, x2, hx), flush=True)
+            print("WXCAP rounds=%d len=%d key=%s…" % (x6, x2, hx[:8]), flush=True)
             if x2 == 32 and x6 in (256000, 64000, 4000) and C.kdf_hit_at is None:
                 C.kdf_hit_at = time.time()
     except Exception as e:
@@ -169,6 +171,10 @@ def _parse_keys(path: str) -> list[str]:
 def capture(account, seconds: int = 45, restart: bool = True,
             keep_candidates: bool = True) -> bytes | None:
     """返回 32 字节的数据库密钥；失败返回 None。"""
+    arch = platform.machine()
+    if arch != "arm64":
+        raise SystemExit("当前 CPU 架构为 %s，个人微信 lldb 寄存器断点仅支持 Apple Silicon (arm64)。" % (arch or "unknown"))
+
     if shutil.which("lldb") is None:
         raise SystemExit("找不到 lldb。请先安装 Xcode Command Line Tools：xcode-select --install")
 
@@ -191,42 +197,46 @@ def capture(account, seconds: int = 45, restart: bool = True,
         raise SystemExit("微信没在运行，请先打开微信，或用 --restart 让脚本自动重启。")
 
     tmp = tempfile.mkdtemp(prefix="wxcap-")
-    out_path = os.path.join(tmp, "keys.txt")
-    script_path = os.path.join(tmp, "wxcap_lldb.py")
-    with open(script_path, "w") as f:
-        f.write(_LLDB_SCRIPT.replace("{out}", out_path))
+    os.chmod(tmp, 0o700)
+    try:
+        out_path = os.path.join(tmp, "keys.txt")
+        script_path = os.path.join(tmp, "wxcap_lldb.py")
+        with open(script_path, "w") as f:
+            f.write(_LLDB_SCRIPT.replace("{out}", out_path))
 
-    print("[3/4] 附加进程 %d 并在 CCKeyDerivationPBKDF 上等 %ds（如弹出微信登录窗，请点「进入微信」）…" % (pid, seconds))
-    cmd = ["lldb", "-p", str(pid), "-b",
-           "-o", "command script import %s" % script_path,
-           "-o", "wxcap %d" % seconds,
-           "-o", "quit"]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=seconds + 60)
-    hits = [ln for ln in proc.stdout.splitlines() if "WXCAP" in ln]
-    for ln in hits:
-        print("      " + ln.strip())
-    if not hits and proc.stderr.strip():
-        print("      lldb stderr: %s" % proc.stderr.strip().splitlines()[-1])
+        print("[3/4] 附加进程 %d 并在 CCKeyDerivationPBKDF 上等 %ds（如弹出微信登录窗，请点「进入微信」）…" % (pid, seconds))
+        cmd = ["lldb", "-p", str(pid), "-b",
+               "-o", "command script import %s" % shlex.quote(script_path),
+               "-o", "wxcap %d" % seconds,
+               "-o", "quit"]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=seconds + 60)
+        hits = [ln for ln in proc.stdout.splitlines() if "WXCAP" in ln]
+        for ln in hits:
+            print("      " + ln.strip())
+        if not hits and proc.stderr.strip():
+            print("      lldb stderr: %s" % proc.stderr.strip().splitlines()[-1])
 
-    candidates = _parse_keys(out_path)
-    print("[4/4] 收到 %d 个候选，验证中…" % len(candidates))
+        candidates = _parse_keys(out_path)
+        print("[4/4] 收到 %d 个候选，验证中…" % len(candidates))
 
-    # 用真实库验证，验证不过的不算数
-    for hx in candidates:
-        kb = bytes.fromhex(hx)
-        to_try = []
-        if len(kb) == 32:
-            to_try.append(kb)
-        elif len(kb) == 64:
-            try:
-                to_try.append(bytes.fromhex(kb.decode("ascii")))
-            except Exception:
-                pass
-        for raw in to_try:
-            rounds = sqlcipher.best_rounds(account.message_db, raw)
-            if rounds:
-                print("      命中：%s（KDF 轮数 %d）" % (raw.hex(), rounds))
-                return raw
-    if candidates and keep_candidates:
-        print("      候选都不匹配当前库，可能是别的应用的 PBKDF2 调用。")
-    return None
+        # 用真实库验证，验证不过的不算数
+        for hx in candidates:
+            kb = bytes.fromhex(hx)
+            to_try = []
+            if len(kb) == 32:
+                to_try.append(kb)
+            elif len(kb) == 64:
+                try:
+                    to_try.append(bytes.fromhex(kb.decode("ascii")))
+                except Exception:
+                    pass
+            for raw in to_try:
+                rounds = sqlcipher.best_rounds(account.message_db, raw)
+                if rounds:
+                    print("      命中：%s…（KDF 轮数 %d）" % (raw.hex()[:8], rounds))
+                    return raw
+        if candidates and keep_candidates:
+            print("      候选都不匹配当前库，可能是别的应用的 PBKDF2 调用。")
+        return None
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)

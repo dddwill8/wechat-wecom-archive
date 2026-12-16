@@ -223,7 +223,7 @@ def wecom_dump(debugger, command, exe_ctx, result, internal_dict):
     time.sleep(0.15)
     info = lldb.SBMemoryRegionInfo()
     addr, idx, total = 0, 0, 0
-    while total < MAX_BYTES:
+    while MAX_BYTES <= 0 or total < MAX_BYTES:
         err = process.GetMemoryRegionInfo(addr, info)
         if err.Fail():
             break

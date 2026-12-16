@@ -175,10 +175,10 @@ python3 -m wxarchive md --talker "文件传输助手" --no-copy-media -o ~/Deskt
 | 子命令 | 主要可选参数 | 功能说明 |
 |---|---|---|
 | `doctor` | — | 检查客户端、SIP、工具链、Python 依赖、FTS5、账号目录、密钥有效性与归档统计 |
-| `key` | `[--seconds 45] [--no-restart]` | 提取并缓存数据库密钥到 `keys.json`（`--seconds` / `--no-restart` 仅个人微信断点模式使用） |
+| `key` | `[--seconds 45] [--no-restart] [--max-dump-mb 1536]` | 提取并缓存数据库密钥到 `keys.json`（`--seconds` / `--no-restart` 仅个人微信断点模式使用；`--max-dump-mb` 仅企业微信内存导出使用，`0` 表示不限） |
 | `decrypt` | `[--all]` | 解密原始数据库到 `decrypted/`（企业微信自动执行 WAL 离线帧合并，`--all` 批量解密全部已解锁企业） |
-| `export` | `[--all] [--max-media-mb 50]` | 基于已解密的库执行媒体解码/匹配、归一化入库，并生成 `index.html` / `export.jsonl` / `chats.md` |
-| `run` | `[--no-capture] [--all] [--max-media-mb 50] [--seconds 45] [--no-restart]` | 一键跑通全流程：密钥检查/提取 → 解密 → 媒体处理 → 增量入库 → 导出全部产物 |
+| `export` | `[--all] [--max-media-mb 50] [--viewer-limit 0]` | 基于已解密的库执行媒体解码/匹配、归一化入库，并生成 `index.html` / `export.jsonl` / `chats.md`（`--viewer-limit` 限制离线 HTML 嵌入消息条数，`0` 表示全部） |
+| `run` | `[--no-capture] [--all] [--max-media-mb 50] [--viewer-limit 0] [--seconds 45] [--no-restart] [--max-dump-mb 1536]` | 一键跑通全流程：密钥检查/提取 → 解密 → 媒体处理 → 增量入库 → 导出全部产物 |
 | `list` | — | 按最近活跃时间倒序列出已归档的所有会话 ID、会话名、消息数与起止日期 |
 | `search <关键词>` | `[--limit 30]` | 基于 SQLite FTS5 `trigram` 进行极速中文子串全文检索 |
 | `md` | `[-t/--talker 会话] [--from 起始] [--to 结束] [-k/--keyword 词] [-o/--out 路径] [--no-copy-media]` | 按会话（支持模糊匹配）、时间范围（`YYYY-MM-DD` 或 `YYYY-MM-DD HH:MM`）、关键词切片导出带图 Markdown |
