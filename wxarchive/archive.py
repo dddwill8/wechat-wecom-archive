@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import datetime
+import filecmp
 import hashlib
 import io
 import json
@@ -21,13 +22,14 @@ import os
 import re
 import sqlite3
 import stat
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 import urllib.parse
 
 import zstandard
 
 from . import media as media_mod
 from . import parser, paths
+from .markdown import md_inline_code, md_media_line, md_safe_url, md_single_line
 from .media import normalize_ts
 
 ZSTD = zstandard.ZstdDecompressor()
@@ -1277,7 +1279,7 @@ class Builder:
             f.write("# 微信聊天归档\n\n")
             f.write("导出时间：%s\n\n" % datetime.datetime.now().strftime("%Y-%m-%d %H:%M"))
             for talker, name, cnt, first, last in sessions:
-                f.write("\n## %s（%d 条）\n\n" % (name or talker, cnt))
+                f.write("\n## %s（%d 条）\n\n" % (md_single_line(name or talker), cnt))
                 f.write("时间范围：%s ~ %s\n\n" % (
                     _safe_fmt_ts(first, "%Y-%m-%d", fallback="0000-00-00"),
                     _safe_fmt_ts(last, "%Y-%m-%d", fallback="0000-00-00")))
@@ -1290,15 +1292,16 @@ class Builder:
                         f.write("\n### %s\n\n" % day)
                         prev_day = day
                     when = _safe_fmt_ts(ts, "%H:%M", fallback="00:00")
-                    who = "我" if is_self else (sender or "对方")
-                    text_safe = text or ""
-                    line = "- `%s` **%s**：%s" % (when, who, text_safe.replace("\n", " "))
+                    who = md_single_line("我" if is_self else (sender or "对方"))
+                    text_safe = md_single_line(text)
+                    line = "- `%s` **%s**：%s" % (when, who, text_safe)
                     if quoted:
-                        line += "（引用：%s）" % quoted.replace("\n", " ")
-                    if url and url not in text_safe:
-                        line += " <%s>" % url
-                    if mpath:
-                        line += " → `%s`" % mpath
+                        line += "（引用：%s）" % md_single_line(quoted)
+                    safe_url = md_safe_url(url)
+                    if safe_url and safe_url not in text_safe:
+                        line += " <%s>" % safe_url
+                    if mpath and _is_safe_archive_media(mpath, self.out_dir):
+                        line += " → %s" % md_inline_code(mpath)
                     f.write(line + "\n")
         return len(sessions)
 
@@ -1315,16 +1318,7 @@ class Builder:
 
 # ---------------------------------------------------------------- 定向 Markdown 导出
 
-def _md_media_line(rel_path: str, label: str = "") -> str:
-    if not rel_path:
-        return ""
-    low = rel_path.lower()
-    fname = label or os.path.basename(rel_path)
-    if low.endswith((".png", ".jpg", ".jpeg", ".gif", ".webp")):
-        return "![%s](<%s>)" % (fname, rel_path)
-    if low.endswith((".mp4", ".mov")):
-        return "[🎬 视频：%s](<%s>)" % (fname, rel_path)
-    return "[📎 %s](<%s>)" % (fname, rel_path)
+_md_media_line = md_media_line
 
 
 def _parse_date_bound(val: Optional[str], end: bool = False) -> Optional[int]:
@@ -1353,32 +1347,32 @@ def _render_record_md(rec: Dict, resolve_path, depth: int = 1, _seen: Optional[s
         return ["%s- （嵌套过深，已省略）" % prefix]
     _seen.add(rec_id)
     try:
-        title = rec.get("title") or "聊天记录"
+        title = md_single_line(rec.get("title") or "聊天记录")
         raw_items = rec.get("items")
         items = raw_items if isinstance(raw_items, list) else []
         lines = ["%s**📦 %s**（共 %d 条）" % (prefix, title, len(items)), prefix.rstrip()]
         for it in items:
             if not isinstance(it, dict):
                 continue
-            who = it.get("sender") or "未知"
-            tm = (" `%s`" % it["time"]) if it.get("time") else ""
+            who = md_single_line(it.get("sender") or "未知")
+            tm = (" %s" % md_inline_code(it["time"])) if it.get("time") else ""
             if it.get("kind") == "record" and isinstance(it.get("record"), dict):
                 lines.append("%s- **%s**%s 转发了聊天记录：" % (prefix, who, tm))
                 lines.extend(_render_record_md(it["record"], resolve_path, depth + 1, _seen))
                 continue
             lines.append("%s- **%s**%s" % (prefix, who, tm))
             if it.get("quoted"):
-                lines.append("%s  > 引用：%s" % (prefix, str(it["quoted"]).replace("\n", " ")))
+                lines.append("%s  > 引用：%s" % (prefix, md_single_line(it["quoted"])))
             txt = (it.get("text") or "").strip() if isinstance(it.get("text"), str) else ""
-            if txt and not (it.get("kind") == "image" and txt == "[图片]" and it.get("media_path")):
+            mref = resolve_path(it["media_path"]) if it.get("media_path") else ""
+            if txt and not (it.get("kind") == "image" and txt == "[图片]" and mref):
                 for ln in txt.splitlines():
                     lines.append("%s  %s" % (prefix, ln))
-            if it.get("url") and it["url"] not in txt:
-                lines.append("%s  <%s>" % (prefix, it["url"]))
-            if it.get("media_path"):
-                mref = resolve_path(it["media_path"])
-                if mref:
-                    lines.append("%s  %s" % (prefix, _md_media_line(mref, it.get("title") or "")))
+            safe_url = md_safe_url(it.get("url"))
+            if safe_url and safe_url not in txt:
+                lines.append("%s  <%s>" % (prefix, safe_url))
+            if mref:
+                lines.append("%s  %s" % (prefix, md_media_line(mref, it.get("title") or "")))
         return lines
     finally:
         _seen.discard(rec_id)
@@ -1477,6 +1471,26 @@ def export_segment_markdown(
 
     copied = 0
     copied_cache: Dict[str, str] = {}
+    used_names_ci: Set[str] = set()
+    existing_ci: Dict[str, str] = {}
+    if copy_media and os.path.isdir(media_dst_dir):
+        try:
+            for entry in os.listdir(media_dst_dir):
+                existing_ci.setdefault(entry.casefold(), entry)
+        except OSError:
+            pass
+
+    def _is_same_dest_file(src_path: str, dst_path: str) -> bool:
+        try:
+            dst_st = os.lstat(dst_path)
+            if not stat.S_ISREG(dst_st.st_mode):
+                return False
+            src_st = os.stat(src_path)
+            if os.path.samestat(src_st, dst_st):
+                return True
+            return dst_st.st_size == src_st.st_size and filecmp.cmp(src_path, dst_path, shallow=False)
+        except OSError:
+            return False
 
     def resolve_path(rel_media: str) -> str:
         nonlocal copied
@@ -1490,16 +1504,43 @@ def export_segment_markdown(
             return copied_cache[cache_key]
         fname = os.path.basename(src)
         try:
-            media_mod.copy_media(src, media_dst_dir, fname)
+            media_mod._validate_output_name(fname)
+        except ValueError:
+            return ""
+        stem, ext = os.path.splitext(fname)
+        cand_name = fname
+        suffix_idx = 2
+        while True:
+            cand_ci = cand_name.casefold()
+            if cand_ci in used_names_ci:
+                cand_name = "%s_%d%s" % (stem, suffix_idx, ext)
+                suffix_idx += 1
+                continue
+            dst_cand = os.path.join(media_dst_dir, cand_name)
+            if os.path.lexists(dst_cand):
+                if not _is_same_dest_file(src, dst_cand):
+                    cand_name = "%s_%d%s" % (stem, suffix_idx, ext)
+                    suffix_idx += 1
+                    continue
+            elif cand_ci in existing_ci:
+                cand_name = "%s_%d%s" % (stem, suffix_idx, ext)
+                suffix_idx += 1
+                continue
+            break
+        try:
+            media_mod.copy_media(src, media_dst_dir, cand_name)
         except (OSError, ValueError):
             return ""
-        ref = "%s/%s" % (media_sub, fname)
+        used_names_ci.add(cand_name.casefold())
+        ref = "%s/%s" % (media_sub, cand_name)
         copied_cache[cache_key] = ref
         copied += 1
         return ref
 
-    title_name = (matched_sessions[0]["name"] or matched_sessions[0]["talker"]) if len(matched_sessions) == 1 else (
-        talker or "微信聊天记录")
+    title_name = md_single_line(
+        (matched_sessions[0]["name"] or matched_sessions[0]["talker"]) if len(matched_sessions) == 1 else (
+            talker or "微信聊天记录")
+    )
     t_min = _safe_fmt_ts(rows[0]["ts"], "%Y-%m-%d %H:%M", fallback="0000-00-00 00:00")
     t_max = _safe_fmt_ts(rows[-1]["ts"], "%Y-%m-%d %H:%M", fallback="0000-00-00 00:00")
 
@@ -1510,7 +1551,7 @@ def export_segment_markdown(
         "- **消息条数**：%d 条" % len(rows),
     ]
     if keyword:
-        lines.append("- **关键词筛选**：`%s`" % keyword)
+        lines.append("- **关键词筛选**：%s" % md_inline_code(keyword))
     lines.extend(["- **导出时间**：%s" % datetime.datetime.now().strftime("%Y-%m-%d %H:%M"), ""])
 
     prev_day = None
@@ -1521,12 +1562,12 @@ def export_segment_markdown(
             lines.extend(["", "## %s" % day, ""])
             prev_day = day
         when = _safe_fmt_ts(r["ts"], "%H:%M", fallback="00:00")
-        who = "我" if r["is_self"] else (r["sender_name"] or "对方")
-        tlabel = (" · `%s`" % (r["talker_name"] or r["talker"])) if multi_talker else ""
+        who = md_single_line("我" if r["is_self"] else (r["sender_name"] or "对方"))
+        tlabel = (" · %s" % md_inline_code(r["talker_name"] or r["talker"])) if multi_talker else ""
         lines.append("### `%s` %s%s" % (when, who, tlabel))
         lines.append("")
         if r.get("quoted"):
-            lines.append("> 引用：%s" % r["quoted"].replace("\n", " "))
+            lines.append("> 引用：%s" % md_single_line(r["quoted"]))
             lines.append("")
 
         rec_obj = None
@@ -1540,18 +1581,18 @@ def export_segment_markdown(
             lines.extend(_render_record_md(rec_obj, resolve_path, depth=1))
             lines.append("")
         else:
-            txt = (r["text"] or "").strip()
-            if txt and not (r["kind"] == "image" and txt == "[图片]" and r.get("media_path")):
+            txt = (r["text"] or "").strip() if isinstance(r.get("text"), str) else ""
+            mref = resolve_path(r["media_path"]) if r.get("media_path") else ""
+            if txt and not (r["kind"] == "image" and txt == "[图片]" and mref):
                 lines.append(txt)
                 lines.append("")
-            if r.get("url") and r["url"] not in txt:
-                lines.append("<%s>" % r["url"])
+            safe_url = md_safe_url(r.get("url"))
+            if safe_url and safe_url not in txt:
+                lines.append("<%s>" % safe_url)
                 lines.append("")
-            if r.get("media_path"):
-                mref = resolve_path(r["media_path"])
-                if mref:
-                    lines.append(_md_media_line(mref))
-                    lines.append("")
+            if mref:
+                lines.append(md_media_line(mref))
+                lines.append("")
 
     with open(md_file, "w", encoding="utf-8") as f:
         f.write("\n".join(lines).rstrip() + "\n")
