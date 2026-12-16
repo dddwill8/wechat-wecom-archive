@@ -369,12 +369,12 @@ function shQuote(s){ return "'" + String(s).replace(/'/g, "'\\''") + "'"; }
 
 function linkify(text){
   const raw = String(text || '');
-  const re = /https?:\/\/[^\s\u4e00-\u9fff<>"'`]+/gi;
+  const re = /https?:\/\/[^\s\u4e00-\u9fff\u3000-\u303f\uff00-\uffef\u2014\u2018-\u201d\u2026<>"'`]+/gi;
   let out = '', last = 0, m;
   while ((m = re.exec(raw)) !== null){
     if (m.index > last) out += esc(raw.slice(last, m.index));
     const url = m[0];
-    const trimmed = url.replace(/[).,;，。；）】\]!?！？]+$/, '');
+    const trimmed = url.replace(/[).,;!?\]"']+$/, '');
     const tail = url.slice(trimmed.length);
     if (trimmed){
       const safeU = esc(trimmed);

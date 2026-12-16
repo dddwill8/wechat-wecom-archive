@@ -24,7 +24,7 @@ from typing import Dict, List, Optional, Tuple
 import zstandard
 
 from . import media as media_mod
-from . import parser
+from . import parser, paths
 from .media import normalize_ts
 
 ZSTD = zstandard.ZstdDecompressor()
@@ -671,15 +671,7 @@ class Builder:
         self.load_contacts()
         self.load_talkers()
         msg_dir = os.path.join(self.dec, "message")
-        shards: List[Tuple[int, str]] = []
-        if os.path.isdir(msg_dir):
-            for fname in os.listdir(msg_dir):
-                m = re.match(r"^message_(\d+)\.db$", fname)
-                if m:
-                    fpath = os.path.join(msg_dir, fname)
-                    if os.path.isfile(fpath):
-                        shards.append((int(m.group(1)), fpath))
-        shards.sort(key=lambda x: x[0])
+        shards = paths.find_message_shards(msg_dir)
         if not shards:
             raise SystemExit("找不到解密后的消息库（message_*.db）：%s" % msg_dir)
 

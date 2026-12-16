@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 
 from wxarchive import media as media_mod
+from wxarchive import paths as wx_paths
 from wxarchive.archive import Builder, SCHEMA, export_segment_markdown, normalize_ts, unzstd
 from wxarchive.paths import Account
 
@@ -113,6 +114,28 @@ class WechatArchiveTest(unittest.TestCase):
             (msg_dir / "message_10.db").unlink()
             self.assertEqual(acc.message_dbs(), [])
             self.assertEqual(os.path.basename(acc.message_db), "message_0.db")
+
+    def test_pick_account_compares_total_multishard_storage_size(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            # 账号 A 有较大的 message_0.db（100 字节），单分片总计 100 字节
+            a_msg = base / "xwechat_files" / "wxid_single" / "db_storage" / "message"
+            a_msg.mkdir(parents=True)
+            (a_msg / "message_0.db").write_bytes(b"A" * 100)
+
+            # 账号 B 无 message_0.db，但有 message_1.db（80 字节）+ message_2.db（90 字节）= 170 字节 > 100 字节
+            b_msg = base / "xwechat_files" / "wxid_multi" / "db_storage" / "message"
+            b_msg.mkdir(parents=True)
+            (b_msg / "message_1.db").write_bytes(b"B" * 80)
+            (b_msg / "message_2.db").write_bytes(b"B" * 90)
+            (b_msg / "message_2.db-wal").write_bytes(b"W" * 500)  # 非分片文件不计入
+
+            shards_b = wx_paths.find_message_shards(str(b_msg))
+            self.assertEqual([idx for idx, _ in shards_b], [1, 2])
+
+            picked = wx_paths.pick_account(container=str(base))
+            self.assertEqual(picked.wxid, "wxid_multi")
+            self.assertEqual(picked.msg_storage_size(), 170)
 
     def test_multishard_idempotent_voice_fts_and_media_status(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -17,7 +17,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from wxarchive import cli, keycap
+from wxarchive import cli, keycap, paths
 from wxarchive.archive import SCHEMA
 from wxarchive.wecom import crypto as wecom_crypto
 from wxarchive.wecom import keycap as wecom_keycap
@@ -247,7 +247,8 @@ class SearchCommandTest(unittest.TestCase):
                 " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                 (uid, talker, tname, sender, sname, is_self, ts, ltype, kind, text, url, quoted),
             )
-            con.execute("INSERT INTO msg_fts(text, talker_name, uid) VALUES (?,?,?)", (text, tname, uid))
+            fts_text = text + ("\n" + quoted if quoted else "")
+            con.execute("INSERT INTO msg_fts(text, talker_name, uid) VALUES (?,?,?)", (fts_text, tname, uid))
         con.commit()
         con.close()
         return adb
@@ -276,10 +277,11 @@ class SearchCommandTest(unittest.TestCase):
             self.assertIn("合同评审群", out_1)
             self.assertIn("法务", out_1)
 
-            # 2 字中文：命中 quoted / talker_name / text
+            # 2 字中文：命中 quoted / talker_name / text，并输出缩进引用摘要
             out_2 = self._run_search(tmpdir, "合同")
             self.assertIn("共 3 条", out_2)
             self.assertNotIn("群A", out_2)
+            self.assertIn("        ↳ 引用：王五：合同已签", out_2)
 
             # 通配符字面量 % 和 _ 不应匹配全部行
             out_pct = self._run_search(tmpdir, "%")
@@ -290,10 +292,55 @@ class SearchCommandTest(unittest.TestCase):
             self.assertIn("共 1 条", out_underscore)
             self.assertIn("项目_组", out_underscore)
 
-            # 4 字中文走 FTS5
+            # 4 字中文走 FTS5，命中 quoted 时同样输出缩进引用摘要
             out_4 = self._run_search(tmpdir, "采购合同")
             self.assertIn("共 1 条", out_4)
             self.assertIn("采购合同已归档", out_4)
+
+            out_4_quoted = self._run_search(tmpdir, "合同已签")
+            self.assertIn("共 1 条", out_4_quoted)
+            self.assertIn("群B", out_4_quoted)
+            self.assertIn("        ↳ 引用：王五：合同已签", out_4_quoted)
+
+    def test_search_fts_orders_by_ts_desc_and_quoted_dedup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            adb = os.path.join(tmpdir, "archive.db")
+            con = sqlite3.connect(adb)
+            con.executescript(SCHEMA)
+            # uid 字典序靠前但 ts 更早，uid 字典序靠后但 ts 更新；另有同秒记录与 text == quoted 记录
+            rows = [
+                ("Msg_0001:1", "t1", "早期会话", "s1", "甲", 0, 1000, 1, "text", "年度总结方案一", "", "", ""),
+                ("Msg_0002:1", "t2", "中期会话", "s2", "乙", 0, 2000, 1, "text", "年度总结方案二", "", "", ""),
+                ("Msg_zzzz:1", "t3", "最新会话A", "s3", "丙", 0, 3000, 49, "quote", "年度总结确认", "", "领导：请看\n年度总结附件", "media/a.pdf"),
+                ("Msg_yyyy:2", "t4", "最新会话B", "s4", "丁", 0, 3000, 49, "quote", "年度总结纯引用", "", "年度总结纯引用", ""),
+            ]
+            for uid, talker, tname, sender, sname, is_self, ts, ltype, kind, text, url, quoted, mpath in rows:
+                con.execute(
+                    "INSERT INTO messages(uid, talker, talker_name, sender, sender_name, is_self, ts,"
+                    " local_type, kind, text, url, quoted, media_path)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (uid, talker, tname, sender, sname, is_self, ts, ltype, kind, text, url, quoted, mpath),
+                )
+                fts_text = text + ("\n" + quoted if quoted else "")
+                con.execute("INSERT INTO msg_fts(text, talker_name, uid) VALUES (?,?,?)", (fts_text, tname, uid))
+            con.commit()
+            con.close()
+
+            # 3+ 字 FTS5 检索 + --limit 2：必须严格按 ts DESC, rowid DESC 截取最新两条，而非按 uid 升序截断
+            out = self._run_search(tmpdir, "年度总结", limit=2)
+            self.assertIn("共 2 条", out)
+            self.assertNotIn("早期会话", out)
+            self.assertNotIn("中期会话", out)
+            pos_b = out.index("最新会话B")
+            pos_a = out.index("最新会话A")
+            # 同秒（ts=3000）按 rowid DESC 排，最新会话B（rowid=4）在最新会话A（rowid=3）之前
+            self.assertLess(pos_b, pos_a)
+            # text == quoted 时不重复打印引用摘要；非重复 quoted 打印在 media_path 之前且换行替换为空格
+            self.assertEqual(out.count("↳ 引用："), 1)
+            pos_quote = out.index("        ↳ 引用：领导：请看 年度总结附件")
+            pos_media = out.index("        → media/a.pdf")
+            self.assertLess(pos_a, pos_quote)
+            self.assertLess(pos_quote, pos_media)
 
     def test_search_fts_operational_error_falls_back_to_like(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -401,6 +448,70 @@ class CliRoutingAndArgsTest(unittest.TestCase):
             out = buf.getvalue()
             self.assertIn("x86_64", out)
             self.assertIn("缺失", out)
+
+    def test_wx_export_and_doctor_support_non_zero_first_shard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            work = base / "work"
+            dec_msg = work / "decrypted" / "message"
+            dec_msg.mkdir(parents=True)
+
+            acc_root = base / "xwechat_files" / "wxid_shard2"
+            acc_msg = acc_root / "db_storage" / "message"
+            acc_msg.mkdir(parents=True)
+            (acc_msg / "message_2.db").write_bytes(b"shard2")
+            acc = paths.Account(root=str(acc_root), container=str(base), wxid="wxid_shard2")
+
+            # 1) decrypted/message 为空目录时，_wx_export 仍拦截返回 1
+            args_exp = SimpleNamespace(workdir=str(work), wxid=None, max_media_mb=50, viewer_limit=0)
+            buf_empty = io.StringIO()
+            with (
+                mock.patch("wxarchive.cli.paths.pick_account", return_value=acc),
+                contextlib.redirect_stdout(buf_empty),
+            ):
+                rc_empty = cli._wx_export(args_exp)
+            self.assertEqual(rc_empty, 1)
+            self.assertIn("还没有解密后的库", buf_empty.getvalue())
+
+            # 2) decrypted/message 仅有 message_2.db（无 message_0.db）时，_wx_export 正常放行
+            (dec_msg / "message_2.db").write_bytes(b"dec_shard2")
+            mock_builder = mock.MagicMock()
+            mock_builder.run.return_value = {"new": 2, "dup": 0, "media_ok": 0, "media_miss": 0, "media_skipped": 0}
+            mock_builder.export_jsonl.return_value = 2
+            mock_builder.export_markdown.return_value = 1
+            with (
+                mock.patch("wxarchive.cli.paths.pick_account", return_value=acc),
+                mock.patch("wxarchive.cli.media_mod.derive_media_key", return_value=None),
+                mock.patch("wxarchive.cli.archive_mod.Builder", return_value=mock_builder),
+                mock.patch("wxarchive.cli.viewer.build", return_value=str(work / "index.html")),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                rc_ok = cli._wx_export(args_exp)
+            self.assertEqual(rc_ok, 0)
+            mock_builder.run.assert_called_once()
+
+            # 3) _wx_doctor 对仅有 message_2.db 的账号展示分片数量，对无分片账号展示缺失
+            acc_empty_root = base / "xwechat_files" / "wxid_empty"
+            (acc_empty_root / "db_storage").mkdir(parents=True)
+            acc_empty = paths.Account(root=str(acc_empty_root), container=str(base), wxid="wxid_empty")
+            buf_doc = io.StringIO()
+            args_doc = SimpleNamespace(workdir=str(work), wxid=None)
+            with (
+                mock.patch("wxarchive.cli.paths.find_app", return_value=None),
+                mock.patch("wxarchive.cli.platform.machine", return_value="arm64"),
+                mock.patch("wxarchive.cli.keycap.sip_status", return_value="disabled"),
+                mock.patch("wxarchive.cli.keycap.sip_disabled", return_value=True),
+                mock.patch("wxarchive.cli.shutil.which", return_value="/usr/bin/lldb"),
+                mock.patch("wxarchive.cli.paths.find_accounts", return_value=[acc, acc_empty]),
+                mock.patch("wxarchive.cli.paths.pick_account", return_value=acc),
+                mock.patch("wxarchive.cli.media_mod.derive_media_key", return_value=None),
+                contextlib.redirect_stdout(buf_doc),
+            ):
+                rc_doc = cli._wx_doctor(args_doc)
+            self.assertEqual(rc_doc, 0)
+            out_doc = buf_doc.getvalue()
+            self.assertIn("消息库     ok（1 个分片）", out_doc)
+            self.assertIn("消息库     缺失", out_doc)
 
     def test_resolve_archive_base_avoids_double_vid(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
