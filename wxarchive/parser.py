@@ -26,6 +26,11 @@ _XML_TAG_RE = re.compile(r"<(?:/?[A-Za-z_][^<>]*|\?[^<>]*\?)>")
 _WECHAT_INLINE_TAG_RE = re.compile(r"</?(?:a|_wc_custom_link_)\b[^<>]*>", re.I)
 _XML_DECL_RE = re.compile(r"<\?xml[^<>?]*\?>", re.I)
 _VOICE_LEN_RE = re.compile(r"^[0-9]{1,12}\Z")
+_WECHAT_INTERNAL_SENDER_RE = re.compile(
+    r"^(?:wxid_[A-Za-z0-9_-]{4,64}|gh_[A-Za-z0-9_-]{4,64}|[A-Za-z0-9._-]{1,64}@openim)\Z"
+)
+_SENDER_PREFIX_BAD_RE = re.compile(r'[\s:/<>"`]')
+_SYSMSG_TMPL_VAR_RE = re.compile(r"\$([A-Za-z0-9_.-]{1,64})\$")
 BAD_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 BAD_AMP_RE = re.compile(r"&(?!(?:amp|lt|gt|quot|apos|#[0-9]+|#x[0-9a-fA-F]+);)")
 
@@ -102,6 +107,36 @@ def _clean_wechat_text(s: str) -> str:
         s = _BR_RE.sub("\n", s)
         s = _WECHAT_INLINE_TAG_RE.sub("", s)
     return s.strip()
+
+
+def strip_sender_prefix(
+    content: str,
+    sender: str = "",
+    is_group: bool = False,
+    known_users: Optional[Set[str]] = None,
+) -> Tuple[str, str]:
+    """零误伤剥离微信群聊消息头部的 `<sender>:\n` 发送者前缀，返回 `(prefix_sender, body)`。"""
+    if not isinstance(content, str) or not content:
+        return "", ""
+    nl = content.find("\n", 0, 98)
+    if nl <= 0:
+        return "", content
+    if nl >= 2 and content[nl - 2:nl] == ":\r":
+        head = content[:nl - 2]
+    elif content[nl - 1] == ":":
+        head = content[:nl - 1]
+    else:
+        return "", content
+    if not head or head.endswith("@chatroom") or _SENDER_PREFIX_BAD_RE.search(head):
+        return "", content
+    if sender and head == sender:
+        return head, content[nl + 1:]
+    if is_group and (
+        (known_users and head in known_users)
+        or bool(_WECHAT_INTERNAL_SENDER_RE.match(head))
+    ):
+        return head, content[nl + 1:]
+    return "", content
 
 
 def sanitize_http_url(url: object) -> str:
@@ -254,7 +289,7 @@ def parse(local_type: int, content: str, packed: bytes = b"") -> Dict:
 
     if main == MAIN_SYSTEM:
         out["kind"] = "system"
-        out["text"] = strip_tags(content)[:500]
+        out["text"] = _parse_sysmsg(content)
         return out
 
     if main == MAIN_APPMSG:
@@ -263,6 +298,92 @@ def parse(local_type: int, content: str, packed: bytes = b"") -> Dict:
     out["kind"] = "other"
     out["text"] = strip_tags(content)[:300] or "[type=%d]" % main
     return out
+
+
+def _parse_sysmsg(content: str) -> str:
+    """结构化清洗 `<sysmsg>` 撤回/模板系统消息，剔除控制字段噪声。"""
+    if not content:
+        return ""
+    if "<" not in content:
+        return strip_tags(content)[:500]
+
+    def _node_text(el, path: str) -> str:
+        node = el.find(path)
+        if node is None:
+            return ""
+        return "".join(node.itertext()).strip()
+
+    root = _parse_xml_lenient(content)
+    if root is not None:
+        # 1. 撤回消息优先：仅取 <replacemsg>，剔除 <session>/<msgid>/<announcement_id> 等兄弟控制标签
+        rep = _node_text(root, "./revokemsg/replacemsg") or _node_text(root, ".//replacemsg")
+        if rep:
+            cleaned = strip_tags(rep)[:500]
+            if cleaned:
+                return cleaned
+
+        # 2. 模板系统消息（<content_template>）
+        ct = root if root.tag == "content_template" else root.find(".//content_template")
+        if ct is not None:
+            plain = _node_text(ct, "plain")
+            if plain:
+                cleaned = strip_tags(plain)[:500]
+                if cleaned:
+                    return cleaned
+            tmpl = _child_text(ct, "template")
+            if tmpl:
+                links: Dict[str, str] = {}
+                for link in ct.findall("./link_list/link"):
+                    lname = (link.attrib.get("name") or "").strip()
+                    if not lname:
+                        continue
+                    hidden = (link.attrib.get("hidden") or "").strip().lower()
+                    if hidden in ("1", "true"):
+                        links[lname] = ""
+                        continue
+                    members: List[str] = []
+                    for m in link.findall("./memberlist/member"):
+                        mname = _child_text(m, "nickname") or _child_text(m, "username")
+                        if mname:
+                            members.append(mname)
+                    if members:
+                        sep_node = link.find("separator")
+                        sep = (
+                            sep_node.text
+                            if (sep_node is not None and sep_node.text and sep_node.text.strip())
+                            else "、"
+                        )
+                        val = sep.join(members)
+                    else:
+                        val = (
+                            _child_text(link, "title")
+                            or _child_text(link, "nickname")
+                            or _child_text(link, "content")
+                            or _child_text(link, "plain")
+                        )
+                    links[lname] = val
+                rendered = _SYSMSG_TMPL_VAR_RE.sub(lambda m: links.get(m.group(1), ""), tmpl)
+                cleaned = strip_tags(rendered)[:500]
+                if cleaned:
+                    return cleaned
+
+        # 3. 顶层 <plain> 兜底
+        top_plain = _node_text(root, "plain") or _node_text(root, ".//plain")
+        if top_plain:
+            cleaned = strip_tags(top_plain)[:500]
+            if cleaned:
+                return cleaned
+
+        return strip_tags(content)[:500]
+
+    # 外层 XML 损坏时的线性兜底
+    rep_lin = _find_safe_linear(content, "replacemsg")
+    if rep_lin:
+        return rep_lin[:500]
+    plain_lin = _find_safe_linear(content, "plain")
+    if plain_lin:
+        return plain_lin[:500]
+    return strip_tags(content)[:500]
 
 
 def _parse_voip(content: str) -> str:
@@ -434,6 +555,10 @@ def _parse_refermsg(content: str, root=None, _depth: int = 0) -> str:
     rtype = _child_text(rm, "type")
     rcontent = _child_text(rm, "content")
     rtext = _child_text(rm, "ref_msg_text")
+    chatusr = _child_text(rm, "chatusr")
+    fromusr = _child_text(rm, "fromusr")
+    ref_sender = chatusr or (fromusr if not fromusr.endswith("@chatroom") else "")
+    _, rcontent = strip_sender_prefix(rcontent, sender=ref_sender, is_group=True)
 
     summary = ""
     if rtype == "1":
@@ -661,9 +786,15 @@ def _parse_recordinfo(el, fallback_title: str = "", depth: int = 0) -> Dict:
             ref = di.find("refermsgitem")
             if ref is not None:
                 ref_who = _child_text(ref, "displayname")
-                ref_txt = _clean_wechat_text(_child_text(ref, "content"))
+                ref_chatusr = _child_text(ref, "chatusr")
+                ref_fromusr = _child_text(ref, "fromusr")
+                ref_sender = ref_chatusr or (ref_fromusr if not ref_fromusr.endswith("@chatroom") else "")
+                _, ref_raw = strip_sender_prefix(
+                    _child_text(ref, "content"), sender=ref_sender, is_group=True,
+                )
+                ref_txt = _clean_wechat_text(ref_raw)
                 if ref_txt:
-                    item["quoted"] = ("%s: %s" % (ref_who, ref_txt)) if ref_who else ref_txt
+                    item["quoted"] = ("%s：%s" % (ref_who, ref_txt)) if ref_who else ref_txt
             item["text"] = txt
             urls = extract_urls(txt)
             if urls:
