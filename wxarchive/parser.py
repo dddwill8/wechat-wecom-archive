@@ -63,6 +63,17 @@ def strip_tags(s: str) -> str:
     return html.unescape(s).strip()
 
 
+def sanitize_http_url(url: str) -> str:
+    """去首尾空白后仅保留 http:// 与 https:// 协议，其余一律返回空串。"""
+    u = (url or "").strip()
+    if not u:
+        return ""
+    low = u.lower()
+    if low.startswith("http://") or low.startswith("https://"):
+        return u
+    return ""
+
+
 def extract_urls(text: str) -> List[str]:
     if not text:
         return []
@@ -150,7 +161,7 @@ def _parse_appmsg(content: str, out: Dict, _depth: int = 0) -> Dict:
     app_el = root.find(".//appmsg") if root is not None else None
     title = (_child_text(app_el, "title") if app_el is not None else None) or _find_safe(content, "title") or ""
     des = (_child_text(app_el, "des") if app_el is not None else None) or _find_safe(content, "des") or ""
-    url = (_child_text(app_el, "url") if app_el is not None else None) or _find_safe(content, "url") or ""
+    url = sanitize_http_url((_child_text(app_el, "url") if app_el is not None else None) or _find_safe(content, "url") or "")
     app_type = (_child_text(app_el, "type") if app_el is not None else None) or _find_safe(content, "type") or ""
     out["appmsg_type"] = app_type
     out["title"] = title
@@ -433,8 +444,10 @@ def _parse_recordinfo(el, fallback_title: str = "", depth: int = 0) -> Dict:
             item["text"] = "[文件] " + fname
         elif dt == "5":
             item["kind"] = "link"
-            url = (_child_text(di, "link") or _child_text(di, "weburlitem/link")
-                   or _child_text(di, "weburlitem/url") or _child_text(di, "streamweburl"))
+            url = sanitize_http_url(
+                _child_text(di, "link") or _child_text(di, "weburlitem/link")
+                or _child_text(di, "weburlitem/url") or _child_text(di, "streamweburl")
+            )
             ltitle = dtitle or _child_text(di, "weburlitem/title")
             ldesc = ddesc or _child_text(di, "weburlitem/desc")
             item["url"] = url
@@ -451,7 +464,7 @@ def _parse_recordinfo(el, fallback_title: str = "", depth: int = 0) -> Dict:
             item["text"] = "[视频号] " + (("「%s」" % nick) if nick else "") + fdesc
         elif dt == "32":
             item["kind"] = "link"
-            item["url"] = _child_text(di, "streamweburl")
+            item["url"] = sanitize_http_url(_child_text(di, "streamweburl"))
             item["text"] = "[音频/音乐] " + (dtitle or ddesc)
         elif dt == "37":
             item["kind"] = "emoji"
