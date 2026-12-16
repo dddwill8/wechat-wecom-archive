@@ -25,9 +25,10 @@ import json
 import os
 import plistlib
 import re
+import stat
 import struct
-from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 CONTAINER_CANDIDATES = [
     "~/Library/Containers/com.tencent.WeWorkMac/Data",
@@ -41,8 +42,12 @@ WECOM_APP_CANDIDATES = [
     "~/Applications/WeCom.app",
 ]
 
-_VID_RE = re.compile(r"^\d{10,22}$")
-_HEX32_RE = re.compile(r"^[0-9A-Fa-f]{32}$")
+_VID_RE = re.compile(r"\A\d{10,22}\Z")
+_HEX32_RE = re.compile(r"\A[0-9A-Fa-f]{32}\Z")
+
+_PROFILE_JSON_MAX_BYTES = 4 * 1024 * 1024
+_JSON_MAX_NODES = 100_000
+_CONV_SNAPSHOT_MAX_BYTES = 32 * 1024 * 1024
 
 
 def _expand(p: str) -> str:
@@ -84,44 +89,86 @@ def find_container() -> Optional[str]:
     return None
 
 
+def _stat_regular(path: str) -> Optional[os.stat_result]:
+    if not path:
+        return None
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    return st if stat.S_ISREG(st.st_mode) else None
+
+
+def _is_safe_regular_file(path: str) -> bool:
+    return _stat_regular(path) is not None
+
+
+def _is_safe_dir(path: str) -> bool:
+    if not path:
+        return False
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISDIR(st.st_mode)
+
+
+def _read_regular_bytes(path: str, max_bytes: int) -> Optional[bytes]:
+    if not path:
+        return None
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            os.close(fd)
+            return None
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            data = f.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            return None
+        return data
+    except OSError:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        return None
+
+
 def _file_latest_mtime(path: str) -> float:
-    if not path or not os.path.exists(path):
+    st = _stat_regular(path)
+    if st is None:
         return 0.0
-    t = os.path.getmtime(path)
-    wal = path + "-wal"
-    if os.path.exists(wal):
-        try:
-            t = max(t, os.path.getmtime(wal))
-        except OSError:
-            pass
+    t = st.st_mtime
+    wal_st = _stat_regular(path + "-wal")
+    if wal_st is not None:
+        t = max(t, wal_st.st_mtime)
     return t
-
-
-def _encode_varint(val: int) -> bytes:
-    out = bytearray()
-    while val >= 0x80:
-        out.append((val & 0x7F) | 0x80)
-        val >>= 7
-    out.append(val)
-    return bytes(out)
 
 
 def _parse_conv_snapshot_hints(snap_path: str) -> Dict[str, str]:
     """从明文 conv_snapshot 中提取 {id_str: 会话显示名}，用于给无名会话补名。"""
-    if not snap_path or not os.path.isfile(snap_path):
-        return {}
-    try:
-        with open(snap_path, "rb") as f:
-            blob = f.read()
-    except OSError:
-        return {}
-    if len(blob) < 12:
+    blob = _read_regular_bytes(snap_path, _CONV_SNAPSHOT_MAX_BYTES)
+    if blob is None or len(blob) < 12:
         return {}
     n = struct.unpack_from("<I", blob, 0)[0]
     off = 4 + n
     if off + 4 > len(blob):
         return {}
     plen = struct.unpack_from("<I", blob, off)[0]
+    if plen <= 0 or off + 4 + plen > len(blob):
+        return {}
     payload = blob[off + 4: off + 4 + plen]
 
     from . import pb
@@ -172,10 +219,16 @@ class WeComAccount:
     cache_mapping_dir: str = ""     # .../WXWork/Data/<vid>/CacheMapping
 
     def __post_init__(self) -> None:
-        self.data_dir = os.path.join(self.data_root, "Data")
-        self.cache_dir = os.path.join(self.data_root, "Cache")
-        self.emotion_dir = os.path.join(self.data_root, "Emotion")
-        self.cache_mapping_dir = os.path.join(self.data_root, "CacheMapping")
+        if self.data_root:
+            self.data_dir = os.path.join(self.data_root, "Data")
+            self.cache_dir = os.path.join(self.data_root, "Cache")
+            self.emotion_dir = os.path.join(self.data_root, "Emotion")
+            self.cache_mapping_dir = os.path.join(self.data_root, "CacheMapping")
+        else:
+            self.data_dir = ""
+            self.cache_dir = ""
+            self.emotion_dir = ""
+            self.cache_mapping_dir = ""
 
     @property
     def wxid(self) -> str:
@@ -188,18 +241,26 @@ class WeComAccount:
     # ---- 核心数据库路径 ----
     @property
     def message_db(self) -> str:
+        if not self.data_dir:
+            return ""
         return os.path.join(self.data_dir, "message.db")
 
     @property
     def session_db(self) -> str:
+        if not self.data_dir:
+            return ""
         return os.path.join(self.data_dir, "session.db")
 
     @property
     def user_db(self) -> str:
+        if not self.data_dir:
+            return ""
         return os.path.join(self.data_dir, "user.db")
 
     @property
     def file_db(self) -> str:
+        if not self.data_dir:
+            return ""
         return os.path.join(self.data_dir, "file.db")
 
     @property
@@ -234,66 +295,94 @@ class WeComAccount:
 
     def data_db_files(self) -> List[str]:
         """返回 WXWork/Data/<vid>/Data 下的全部主 .db 文件（不含 Backup）。"""
-        if not os.path.isdir(self.data_dir):
+        if not self.data_dir or not _is_safe_dir(self.data_dir):
             return []
-        return sorted(
-            os.path.join(self.data_dir, f)
-            for f in os.listdir(self.data_dir)
-            if f.endswith(".db") and os.path.isfile(os.path.join(self.data_dir, f))
-        )
+        try:
+            entries = os.listdir(self.data_dir)
+        except OSError:
+            return []
+        out: List[str] = []
+        for f in sorted(entries):
+            if not f.endswith(".db"):
+                continue
+            fp = os.path.join(self.data_dir, f)
+            if _is_safe_regular_file(fp):
+                out.append(fp)
+        return out
 
     def profile_core_db_files(self) -> List[str]:
         """返回 Profile 下需要解密的核心业务库（跳过 FTS 分词索引库）。"""
+        if not self.profile_dir or not _is_safe_dir(self.profile_dir):
+            return []
         cands = [
             self.profile_info_db,
             self.profile_session_db,
             self.profile_contact_db,
             self.profile_voice_db,
         ]
-        return [p for p in cands if p and os.path.isfile(p)]
+        out: List[str] = []
+        for p in cands:
+            if not p:
+                continue
+            parent = os.path.dirname(p)
+            if _is_safe_dir(parent) and _is_safe_regular_file(p):
+                out.append(p)
+        return out
 
     def cache_mapping_dbs(self) -> List[str]:
-        if not os.path.isdir(self.cache_mapping_dir):
+        if not self.cache_mapping_dir or not _is_safe_dir(self.cache_mapping_dir):
             return []
-        return sorted(
-            os.path.join(self.cache_mapping_dir, f)
-            for f in os.listdir(self.cache_mapping_dir)
-            if f.endswith(".db") and os.path.isfile(os.path.join(self.cache_mapping_dir, f))
-        )
+        try:
+            entries = os.listdir(self.cache_mapping_dir)
+        except OSError:
+            return []
+        out: List[str] = []
+        for f in sorted(entries):
+            if not f.endswith(".db"):
+                continue
+            fp = os.path.join(self.cache_mapping_dir, f)
+            if _is_safe_regular_file(fp):
+                out.append(fp)
+        return out
 
     def media_roots(self) -> List[Tuple[str, str]]:
         """返回 [(目录绝对路径, 默认媒体类别提示), ...] 供附件索引扫描。"""
         roots: List[Tuple[str, str]] = []
-        if self.profile_dir and os.path.isdir(self.profile_dir):
+        if self.profile_dir and _is_safe_dir(self.profile_dir):
             caches = os.path.join(self.profile_dir, "Caches")
-            for sub, kind in (
-                ("Images", "image"),
-                ("Files", "file"),
-                ("Videos", "video"),
-                ("Voices", "voice"),
-                ("Emotions", "image"),
-                ("Video_Thumbnail", "thumb"),
-                ("Emotion_Thumbnail", "thumb"),
-                ("Link_Thumbnail", "thumb"),
-            ):
-                p = os.path.join(caches, sub)
-                if os.path.isdir(p):
-                    roots.append((p, kind))
+            if _is_safe_dir(caches):
+                for sub, kind in (
+                    ("Images", "image"),
+                    ("Files", "file"),
+                    ("Videos", "video"),
+                    ("Voices", "voice"),
+                    ("Emotions", "image"),
+                    ("Video_Thumbnail", "thumb"),
+                    ("Emotion_Thumbnail", "thumb"),
+                    ("Link_Thumbnail", "thumb"),
+                ):
+                    p = os.path.join(caches, sub)
+                    if _is_safe_dir(p):
+                        roots.append((p, kind))
             p_files = os.path.join(self.profile_dir, "Files")
-            if os.path.isdir(p_files):
+            if _is_safe_dir(p_files):
                 roots.append((p_files, "file"))
-        if os.path.isdir(self.cache_dir):
+        if self.cache_dir and _is_safe_dir(self.cache_dir):
             roots.append((self.cache_dir, "image"))
-        if os.path.isdir(self.emotion_dir):
+        if self.emotion_dir and _is_safe_dir(self.emotion_dir):
             roots.append((self.emotion_dir, "image"))
-        dl_dir = os.path.join(self.container, "Downloads")
-        if os.path.isdir(dl_dir):
-            roots.append((dl_dir, "file"))
+        if self.container and _is_safe_dir(self.container):
+            dl_dir = os.path.join(self.container, "Downloads")
+            if _is_safe_dir(dl_dir):
+                roots.append((dl_dir, "file"))
         return roots
 
     def has_active_wal(self) -> bool:
         for p in (self.message_db, self.session_db, self.profile_info_db, self.profile_session_db):
-            if p and os.path.exists(p + "-wal") and os.path.getsize(p + "-wal") > 32:
+            if not p:
+                continue
+            st = _stat_regular(p + "-wal")
+            if st is not None and st.st_size > 32:
                 return True
         return False
 
@@ -306,87 +395,167 @@ class WeComAccount:
 
     def msg_storage_size(self) -> int:
         total = 0
-        for p in (self.message_db, self.message_db + "-wal",
-                  self.profile_info_db, self.profile_info_db + "-wal"):
-            if p and os.path.isfile(p):
-                try:
-                    total += os.path.getsize(p)
-                except OSError:
-                    pass
+        for base in (self.message_db, self.profile_info_db):
+            if not base:
+                continue
+            for p in (base, base + "-wal"):
+                st = _stat_regular(p)
+                if st is not None:
+                    total += st.st_size
         return total
 
     def conv_name_hints(self) -> Dict[str, str]:
         return _parse_conv_snapshot_hints(self.conv_snapshot_path)
 
 
+def _extract_json_vids(obj: Any, max_nodes: int = _JSON_MAX_NODES) -> Optional[Set[str]]:
+    """迭代遍历 JSON 对象，提取全部精确匹配 _VID_RE 的字符串、纯整数与字典键。"""
+    found: Set[str] = set()
+    stack: List[Any] = [obj]
+    visited = 0
+    while stack:
+        visited += 1
+        if visited > max_nodes:
+            return None
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            for k, v in cur.items():
+                if isinstance(k, str) and _VID_RE.match(k):
+                    found.add(k)
+                stack.append(v)
+        elif isinstance(cur, list):
+            stack.extend(cur)
+        elif isinstance(cur, str):
+            if _VID_RE.match(cur):
+                found.add(cur)
+        elif isinstance(cur, int) and not isinstance(cur, bool):
+            s = str(cur)
+            if _VID_RE.match(s):
+                found.add(s)
+    return found
+
+
+def _profile_json_vid_hits(profile_dir: str, vid_set: Set[str]) -> Set[str]:
+    """结构化解析 setting.json 与 io_data.json，返回该 Profile 命中的全部 vid 集合。"""
+    hits: Set[str] = set()
+    for fname in ("setting.json", "io_data.json"):
+        raw = _read_regular_bytes(os.path.join(profile_dir, fname), _PROFILE_JSON_MAX_BYTES)
+        if raw is None:
+            continue
+        try:
+            text = raw.decode("utf-8-sig")
+            parsed = json.loads(text)
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            continue
+        extracted = _extract_json_vids(parsed)
+        if extracted is None:
+            continue
+        hits.update(extracted & vid_set)
+    return hits
+
+
+def _profile_activity_key(profiles_root: str, profile_id: str) -> Tuple[bool, bool, float, int, str]:
+    """同 vid 多 Profile 活跃度排序键：
+    (has_info_db, has_active_wal, latest_profile_mtime, info_db_total_size, profile_id)
+    """
+    pdir = os.path.join(profiles_root, profile_id)
+    msgs_dir = os.path.join(pdir, "Messages1")
+    info_st: Optional[os.stat_result] = None
+    info_wal_st: Optional[os.stat_result] = None
+    sess_st: Optional[os.stat_result] = None
+    sess_wal_st: Optional[os.stat_result] = None
+    if _is_safe_dir(msgs_dir):
+        info_db = os.path.join(msgs_dir, "Info.db")
+        sess_db = os.path.join(msgs_dir, "Session.db")
+        info_st = _stat_regular(info_db)
+        info_wal_st = _stat_regular(info_db + "-wal")
+        sess_st = _stat_regular(sess_db)
+        sess_wal_st = _stat_regular(sess_db + "-wal")
+
+    has_info_db = info_st is not None
+    has_active_wal = (
+        (info_wal_st is not None and info_wal_st.st_size > 32)
+        or (sess_wal_st is not None and sess_wal_st.st_size > 32)
+    )
+
+    mtimes: List[float] = []
+    for st in (
+        info_st,
+        info_wal_st,
+        sess_st,
+        sess_wal_st,
+        _stat_regular(os.path.join(pdir, "conv_snapshot")),
+        _stat_regular(os.path.join(pdir, "setting.json")),
+        _stat_regular(os.path.join(pdir, "io_data.json")),
+    ):
+        if st is not None:
+            mtimes.append(st.st_mtime)
+    latest_profile_mtime = max(mtimes) if mtimes else 0.0
+
+    info_db_total_size = (
+        (info_st.st_size if info_st is not None else 0)
+        + (info_wal_st.st_size if info_wal_st is not None else 0)
+    )
+    return (has_info_db, has_active_wal, latest_profile_mtime, info_db_total_size, profile_id)
+
+
 def _bind_profiles(vids: List[str], profiles_root: str) -> Dict[str, str]:
-    """返回 {vid: profile_hash} 的自动一对一映射。"""
-    if not vids or not os.path.isdir(profiles_root):
+    """返回 {vid: profile_hash} 的安全一对一映射（零盲绑，同 vid 多 Profile 按活跃度择优）。"""
+    if not vids or not profiles_root or not _is_safe_dir(profiles_root):
+        return {}
+    try:
+        entries = os.listdir(profiles_root)
+    except OSError:
         return {}
     profs = [
-        p for p in sorted(os.listdir(profiles_root))
-        if _HEX32_RE.match(p) and os.path.isdir(os.path.join(profiles_root, p))
+        p for p in sorted(entries)
+        if _HEX32_RE.match(p) and _is_safe_dir(os.path.join(profiles_root, p))
     ]
     if not profs:
         return {}
 
-    vid_to_prof: Dict[str, str] = {}
-    used_profs = set()
-
-    # 第 1 优先级：setting.json 精确包含唯一 vid
+    vid_set = set(vids)
+    vid_candidates: Dict[str, List[str]] = {}
     for p in profs:
-        sfile = os.path.join(profiles_root, p, "setting.json")
-        if not os.path.isfile(sfile):
+        pdir = os.path.join(profiles_root, p)
+        hits = _profile_json_vid_hits(pdir, vid_set)
+        if len(hits) != 1:
             continue
-        try:
-            raw = open(sfile, "r", encoding="utf-8", errors="ignore").read()
-        except OSError:
-            continue
-        hits = [v for v in vids if v in raw]
-        if len(hits) == 1 and hits[0] not in vid_to_prof:
-            vid_to_prof[hits[0]] = p
-            used_profs.add(p)
+        owner_vid = next(iter(hits))
+        vid_candidates.setdefault(owner_vid, []).append(p)
 
-    # 第 2 优先级：单账号单 Profile 兜底，或按 conv_snapshot + mtime 最近邻绑定剩余项
-    rem_vids = [v for v in vids if v not in vid_to_prof]
-    rem_profs = [p for p in profs if p not in used_profs]
-    if len(rem_vids) == 1 and len(rem_profs) == 1:
-        vid_to_prof[rem_vids[0]] = rem_profs[0]
-        return vid_to_prof
-
-    for p in list(rem_profs):
-        snap = os.path.join(profiles_root, p, "conv_snapshot")
-        if not os.path.isfile(snap):
-            continue
-        try:
-            raw_b = open(snap, "rb").read()
-        except OSError:
-            continue
-        cands = [v for v in rem_vids if v not in vid_to_prof
-                 and (_encode_varint(int(v)) in raw_b or v.encode() in raw_b)]
+    vid_to_prof: Dict[str, str] = {}
+    for v, cands in vid_candidates.items():
         if len(cands) == 1:
-            vid_to_prof[cands[0]] = p
-            used_profs.add(p)
-
+            vid_to_prof[v] = cands[0]
+        else:
+            vid_to_prof[v] = max(cands, key=lambda p: _profile_activity_key(profiles_root, p))
     return vid_to_prof
 
 
 def find_accounts(container: Optional[str] = None) -> List[WeComAccount]:
     """枚举本地所有存在消息库的企业微信身份账号。"""
     container = container or find_container()
-    if not container:
+    if not container or not _is_safe_dir(container):
         return []
     wxdata = os.path.join(container, "Library", "Application Support", "WXWork", "Data")
     profiles_root = os.path.join(container, "Documents", "Profiles")
-    if not os.path.isdir(wxdata):
+    if not _is_safe_dir(wxdata):
+        return []
+
+    try:
+        entries = os.listdir(wxdata)
+    except OSError:
         return []
 
     vids: List[str] = []
-    for name in sorted(os.listdir(wxdata)):
+    for name in sorted(entries):
         if not _VID_RE.match(name):
             continue
-        mdb = os.path.join(wxdata, name, "Data", "message.db")
-        if os.path.isfile(mdb):
+        vid_dir = os.path.join(wxdata, name)
+        data_dir = os.path.join(vid_dir, "Data")
+        mdb = os.path.join(data_dir, "message.db")
+        if _is_safe_dir(vid_dir) and _is_safe_dir(data_dir) and _is_safe_regular_file(mdb):
             vids.append(name)
 
     mapping = _bind_profiles(vids, profiles_root)
@@ -418,14 +587,22 @@ def pick_account(vid: Optional[str] = None,
             "没有找到企业微信 5.x 本地数据目录（~/Library/Containers/com.tencent.WeWorkMac/Data）。\n"
             "请确认已安装并登录过企业微信 macOS 客户端，且当前终端拥有「完全磁盘访问权限」。"
         )
-    if vid:
-        q = vid.strip()
+    q = (vid or "").strip()
+    if q:
         for a in accounts:
             if a.vid == q or (a.profile_id and a.profile_id.upper() == q.upper()):
                 return a
-        matches = [a for a in accounts if a.vid.endswith(q) or (a.profile_id and a.profile_id.upper().startswith(q.upper()))]
+        matches = [
+            a for a in accounts
+            if a.vid.endswith(q) or (a.profile_id and a.profile_id.upper().startswith(q.upper()))
+        ]
         if len(matches) == 1:
             return matches[0]
+        if len(matches) > 1:
+            raise SystemExit(
+                "企业微信账号=%s 匹配到多个候选：%s，请指定完整 vid 或 profile_id"
+                % (vid, [a.vid for a in matches])
+            )
         raise SystemExit("找不到企业微信账号=%s，可选 vid：%s" % (vid, [a.vid for a in accounts]))
 
     if prefer_keys:
