@@ -1,0 +1,431 @@
+"""企业微信 paths.py 多账号 Profile 绑定、句柄安全与容器路径容错纯离线单测。"""
+from __future__ import annotations
+
+import json
+import os
+import struct
+import tempfile
+import unittest
+import warnings
+from pathlib import Path
+from unittest import mock
+
+from wxarchive.wecom import paths as wecom_paths
+
+
+def _encode_varint(val: int) -> bytes:
+    out = bytearray()
+    while val >= 0x80:
+        out.append((val & 0x7F) | 0x80)
+        val >>= 7
+    out.append(val)
+    return bytes(out)
+
+
+def _pb_varint_field(fno: int, val: int) -> bytes:
+    return _encode_varint((fno << 3) | 0) + _encode_varint(val)
+
+
+def _pb_bytes_field(fno: int, data: bytes) -> bytes:
+    return _encode_varint((fno << 3) | 2) + _encode_varint(len(data)) + data
+
+
+def _build_conv_snapshot(entries: list[tuple[int, int, str]], *, header: bytes = b"HDR", override_plen: int | None = None) -> bytes:
+    payload = bytearray()
+    for cid, peer, name in entries:
+        sub = bytearray()
+        if cid:
+            sub.extend(_pb_varint_field(1, cid))
+        if peer:
+            sub.extend(_pb_varint_field(2, peer))
+        if name:
+            sub.extend(_pb_bytes_field(3, name.encode("utf-8")))
+        payload.extend(_pb_bytes_field(1, bytes(sub)))
+    plen = len(payload) if override_plen is None else override_plen
+    return struct.pack("<I", len(header)) + header + struct.pack("<I", plen) + bytes(payload)
+
+
+def _make_vid_account_dir(container: Path, vid: str, *, msg_size: int = 128) -> Path:
+    data_dir = container / "Library" / "Application Support" / "WXWork" / "Data" / vid / "Data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    (data_dir / "message.db").write_bytes(b"\x00" * msg_size)
+    return data_dir.parent
+
+
+def _make_profile_dir(container: Path, pid: str) -> Path:
+    pdir = container / "Documents" / "Profiles" / pid
+    pdir.mkdir(parents=True, exist_ok=True)
+    return pdir
+
+
+class TestWeComPathsHardening(unittest.TestCase):
+    def test_regex_rejects_trailing_newline(self) -> None:
+        self.assertIsNotNone(wecom_paths._VID_RE.match("1688851234567890"))
+        self.assertIsNone(wecom_paths._VID_RE.match("1688851234567890\n"))
+        self.assertIsNone(wecom_paths._VID_RE.match("\n1688851234567890"))
+
+        pid = "A" * 32
+        self.assertIsNotNone(wecom_paths._HEX32_RE.match(pid))
+        self.assertIsNone(wecom_paths._HEX32_RE.match(pid + "\n"))
+        self.assertIsNone(wecom_paths._HEX32_RE.match("\n" + pid))
+
+    def test_multi_account_active_profile_selection_and_zero_cross_bind(self) -> None:
+        """vid1 有旧/新双 Profile，vid2 无 Profile：vid1 选活跃 Profile，vid2 零跨号错绑。"""
+        vid1 = "1688851000000001"
+        vid2 = "1688851000000002"
+        old_pid = "0" * 31 + "1"
+        active_pid = "F" * 31 + "2"
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_vid_account_dir(root, vid1)
+            _make_vid_account_dir(root, vid2)
+
+            old_pdir = _make_profile_dir(root, old_pid)
+            (old_pdir / "setting.json").write_text(json.dumps({"vid": vid1}), encoding="utf-8")
+            old_info = old_pdir / "Messages1" / "Info.db"
+            old_info.parent.mkdir(parents=True, exist_ok=True)
+            old_info.write_bytes(b"old")
+            os.utime(old_info, (1700000000, 1700000000))
+            os.utime(old_pdir / "setting.json", (1700000000, 1700000000))
+
+            active_pdir = _make_profile_dir(root, active_pid)
+            (active_pdir / "setting.json").write_text(json.dumps({"vid": vid1}), encoding="utf-8")
+            active_info = active_pdir / "Messages1" / "Info.db"
+            active_info.parent.mkdir(parents=True, exist_ok=True)
+            active_info.write_bytes(b"active")
+            os.utime(active_info, (1700009999, 1700009999))
+            os.utime(active_pdir / "setting.json", (1700009999, 1700009999))
+
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", ResourceWarning)
+                accts = {a.vid: a for a in wecom_paths.find_accounts(str(root))}
+
+            self.assertEqual([w for w in caught if issubclass(w.category, ResourceWarning)], [])
+            self.assertEqual(accts[vid1].profile_id, active_pid)
+            self.assertEqual(accts[vid2].profile_id, "")
+            self.assertEqual(accts[vid2].profile_dir, "")
+
+    def test_profile_activity_tiebreakers(self) -> None:
+        """验证同 vid 多 Profile 按 (has_info_db, has_active_wal, latest_mtime, info_size, pid) 择优。"""
+        vid = "1688852000000001"
+        pid_no_info = "A" * 32
+        pid_with_info = "B" * 32
+        pid_with_wal = "C" * 32
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_vid_account_dir(root, vid)
+
+            p1 = _make_profile_dir(root, pid_no_info)
+            (p1 / "setting.json").write_text(json.dumps({"vid": vid}), encoding="utf-8")
+            os.utime(p1 / "setting.json", (1800000000, 1800000000))
+
+            p2 = _make_profile_dir(root, pid_with_info)
+            (p2 / "setting.json").write_text(json.dumps({"vid": vid}), encoding="utf-8")
+            (p2 / "Messages1").mkdir()
+            (p2 / "Messages1" / "Info.db").write_bytes(b"x" * 100)
+            os.utime(p2 / "Messages1" / "Info.db", (1700000000, 1700000000))
+
+            accts = wecom_paths.find_accounts(str(root))
+            self.assertEqual(accts[0].profile_id, pid_with_info)
+
+            p3 = _make_profile_dir(root, pid_with_wal)
+            (p3 / "setting.json").write_text(json.dumps({"vid": vid}), encoding="utf-8")
+            (p3 / "Messages1").mkdir()
+            (p3 / "Messages1" / "Info.db").write_bytes(b"x" * 10)
+            (p3 / "Messages1" / "Info.db-wal").write_bytes(b"w" * 64)
+            os.utime(p3 / "Messages1" / "Info.db", (1600000000, 1600000000))
+            os.utime(p3 / "Messages1" / "Info.db-wal", (1600000000, 1600000000))
+
+            accts = wecom_paths.find_accounts(str(root))
+            self.assertEqual(accts[0].profile_id, pid_with_wal)
+
+    def test_bind_profiles_rejects_false_positives_and_blind_bind(self) -> None:
+        """拒绝裸子串、前缀包含、双文件冲突、损坏 JSON、conv_snapshot 兜底与单账号零证据盲绑。"""
+        vid_short = "168885123456"
+        vid_long = "1688851234567890"
+        vid_other = "1688859999999999"
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            profs = root / "Documents" / "Profiles"
+
+            # 1) 单账号单 Profile 但无 JSON 证据：零盲绑
+            p_empty = _make_profile_dir(root, "1" * 32)
+            self.assertEqual(wecom_paths._bind_profiles([vid_short], str(profs)), {})
+
+            # 2) conv_snapshot 含聊天对象 vid（varint 与 ASCII）：绝不绑定
+            (p_empty / "conv_snapshot").write_bytes(
+                _encode_varint(int(vid_short)) + vid_short.encode("ascii")
+            )
+            self.assertEqual(wecom_paths._bind_profiles([vid_short], str(profs)), {})
+
+            # 3) 裸子串（路径含数字串）与长短 vid 前缀包含：不命中 vid_short
+            p_sub = _make_profile_dir(root, "2" * 32)
+            (p_sub / "setting.json").write_text(
+                json.dumps({
+                    "cache_path": f"/Users/demo/{vid_short}/cache",
+                    "longer_id": vid_long,
+                    "flag": True,
+                }),
+                encoding="utf-8",
+            )
+            self.assertEqual(wecom_paths._bind_profiles([vid_short], str(profs)), {})
+
+            # 4) setting.json 与 io_data.json 指向不同 vid：歧义拒绝
+            p_conflict = _make_profile_dir(root, "3" * 32)
+            (p_conflict / "setting.json").write_text(json.dumps({"vid": vid_long}), encoding="utf-8")
+            (p_conflict / "io_data.json").write_text(json.dumps({"vid": vid_other}), encoding="utf-8")
+            self.assertEqual(
+                wecom_paths._bind_profiles([vid_long, vid_other], str(profs)).get(vid_other),
+                None,
+            )
+            # p_sub 命中了 vid_long（作为合法精确字符串），验证 p_conflict 不被绑定给 vid_other
+            self.assertNotIn(vid_other, wecom_paths._bind_profiles([vid_long, vid_other], str(profs)))
+
+            # 5) 损坏 JSON 与非 UTF-8 字节：安全跳过，绝不回退裸子串搜索
+            p_bad = _make_profile_dir(root, "4" * 32)
+            (p_bad / "setting.json").write_bytes(b'{"vid": "' + vid_other.encode() + b'", broken')
+            (p_bad / "io_data.json").write_bytes(b"\xff\xfe" + vid_other.encode())
+            self.assertNotIn(
+                vid_other,
+                wecom_paths._bind_profiles([vid_long, vid_other], str(profs)),
+            )
+
+            # 独立目录验证损坏 JSON 与非 UTF-8 字节单独存在时同样不绑定
+            profs_bad = root / "bad_only_profiles"
+            p_bad_only = profs_bad / ("5" * 32)
+            p_bad_only.mkdir(parents=True, exist_ok=True)
+            (p_bad_only / "setting.json").write_bytes(b'{"vid": "' + vid_other.encode() + b'", broken')
+            (p_bad_only / "io_data.json").write_bytes(b"\xff\xfe" + vid_other.encode())
+            self.assertEqual(wecom_paths._bind_profiles([vid_other], str(profs_bad)), {})
+
+    def test_bind_profiles_accepts_io_data_int_vid_dict_key_and_bom(self) -> None:
+        """合法 io_data.json、整数 vid、字典键 vid 与 utf-8-sig BOM JSON 可准确绑定。"""
+        vid1 = "1688853000000001"
+        vid2 = "1688853000000002"
+        vid3 = "1688853000000003"
+        pid1 = "A" * 31 + "1"
+        pid2 = "B" * 31 + "2"
+        pid3 = "C" * 31 + "3"
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            profs = root / "Documents" / "Profiles"
+
+            # io_data.json 整数 vid + 10 位时间戳不干扰
+            p1 = _make_profile_dir(root, pid1)
+            (p1 / "io_data.json").write_text(
+                json.dumps({"account": {"vid": int(vid1), "ts": 1700000000, "active": True}}),
+                encoding="utf-8",
+            )
+
+            # utf-8-sig BOM JSON
+            p2 = _make_profile_dir(root, pid2)
+            (p2 / "setting.json").write_bytes(
+                json.dumps({"current_vid": vid2}).encode("utf-8-sig")
+            )
+
+            # 字典键作为 vid
+            p3 = _make_profile_dir(root, pid3)
+            (p3 / "setting.json").write_text(
+                json.dumps({"users": {vid3: {"nick": "Alice"}}}),
+                encoding="utf-8",
+            )
+
+            mapping = wecom_paths._bind_profiles([vid1, vid2, vid3], str(profs))
+            self.assertEqual(mapping, {vid1: pid1, vid2: pid2, vid3: pid3})
+
+    def test_extract_json_vids_node_limit(self) -> None:
+        big = [{"k": "1688851234567890"} for _ in range(50)]
+        self.assertIsNone(wecom_paths._extract_json_vids(big, max_nodes=10))
+
+    def test_permission_errors_symlinks_wal_dir_and_empty_container(self) -> None:
+        """无权限目录、悬空软链、软链目录/文件、-wal 为目录、container='' 均安全容错。"""
+        vid = "1688854000000001"
+        pid = "D" * 32
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            outside = root / "outside"
+            outside.mkdir()
+            (outside / "secret.db").write_bytes(b"secret")
+            (outside / "secret.json").write_text(json.dumps({"vid": vid}), encoding="utf-8")
+
+            # 1) container="" / data_root="" 不泄露相对路径 Downloads
+            cwd_orig = os.getcwd()
+            (root / "Downloads").mkdir()
+            try:
+                os.chdir(root)
+                empty_acc = wecom_paths.WeComAccount(vid=vid, container="", data_root="")
+                self.assertEqual(empty_acc.data_dir, "")
+                self.assertEqual(empty_acc.cache_dir, "")
+                self.assertEqual(empty_acc.emotion_dir, "")
+                self.assertEqual(empty_acc.cache_mapping_dir, "")
+                self.assertEqual(empty_acc.message_db, "")
+                self.assertEqual(empty_acc.media_roots(), [])
+            finally:
+                os.chdir(cwd_orig)
+
+            # 2) 构建容器含软链与 -wal 目录
+            cont = root / "container"
+            data_root = _make_vid_account_dir(cont, vid)
+            data_dir = data_root / "Data"
+            os.symlink(outside / "secret.db", data_dir / "link.db")
+            os.symlink(outside / "missing.db", data_dir / "dangling.db")
+            # message.db-wal 伪装为目录（macOS 目录 st_size=64 > 32）
+            (data_dir / "message.db-wal").mkdir()
+
+            cm_dir = data_root / "CacheMapping"
+            cm_dir.mkdir()
+            (cm_dir / "ok.db").write_bytes(b"ok")
+            os.symlink(outside / "secret.db", cm_dir / "link.db")
+
+            # 软链 Downloads / Cache / Emotion 应被 media_roots 拒绝
+            os.symlink(outside, cont / "Downloads")
+            os.symlink(outside, data_root / "Cache")
+            os.symlink(outside, data_root / "Emotion")
+
+            pdir = _make_profile_dir(cont, pid)
+            os.symlink(outside / "secret.json", pdir / "setting.json")
+            # 软链 Profile 目录应被 _bind_profiles 跳过
+            os.symlink(outside, cont / "Documents" / "Profiles" / ("E" * 32))
+
+            accts = wecom_paths.find_accounts(str(cont))
+            self.assertEqual(len(accts), 1)
+            acc = accts[0]
+            # setting.json 是软链，应被拒绝绑定
+            self.assertEqual(acc.profile_id, "")
+            self.assertEqual(acc.data_db_files(), [str(data_dir / "message.db")])
+            self.assertEqual(acc.cache_mapping_dbs(), [str(cm_dir / "ok.db")])
+            self.assertEqual(acc.media_roots(), [])
+            self.assertFalse(acc.has_active_wal())
+
+            # 3) Profile 软链 Info.db 被 profile_core_db_files 拒绝
+            acc_with_p = wecom_paths.WeComAccount(
+                vid=vid,
+                container=str(cont),
+                data_root=str(data_root),
+                profile_id=pid,
+                profile_dir=str(pdir),
+            )
+            (pdir / "Messages1").mkdir()
+            os.symlink(outside / "secret.db", pdir / "Messages1" / "Info.db")
+            (pdir / "Messages1" / "Session.db").write_bytes(b"ok")
+            self.assertEqual(acc_with_p.profile_core_db_files(), [str(pdir / "Messages1" / "Session.db")])
+
+            # 4) 无权限目录 0o000 安全返回空集合（finally 恢复权限）
+            if os.geteuid() != 0:
+                os.chmod(data_dir, 0o000)
+                os.chmod(cm_dir, 0o000)
+                profs_dir = cont / "Documents" / "Profiles"
+                os.chmod(profs_dir, 0o000)
+                try:
+                    self.assertEqual(acc.data_db_files(), [])
+                    self.assertEqual(acc.cache_mapping_dbs(), [])
+                    self.assertEqual(wecom_paths._bind_profiles([vid], str(profs_dir)), {})
+                finally:
+                    os.chmod(data_dir, 0o755)
+                    os.chmod(cm_dir, 0o755)
+                    os.chmod(profs_dir, 0o755)
+
+                wxdata = cont / "Library" / "Application Support" / "WXWork" / "Data"
+                os.chmod(wxdata, 0o000)
+                try:
+                    self.assertEqual(wecom_paths.find_accounts(str(cont)), [])
+                finally:
+                    os.chmod(wxdata, 0o755)
+
+    def test_parse_conv_snapshot_hints_edge_cases(self) -> None:
+        """覆盖正常解析、多值冲突剔除、plen 截断/零长拒绝、软链拒绝与超限拒绝。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # 正常解析 + 多值冲突剔除（peer 200 对应两个不同名字应被剔除）
+            snap_ok = root / "conv_snapshot"
+            snap_ok.write_bytes(_build_conv_snapshot([
+                (1001, 2001, "研发群"),
+                (1002, 2002, "产品A"),
+                (1003, 2002, "产品B"),
+            ]))
+            hints = wecom_paths._parse_conv_snapshot_hints(str(snap_ok))
+            self.assertEqual(hints.get("1001"), "研发群")
+            self.assertEqual(hints.get("2001"), "研发群")
+            self.assertEqual(hints.get("1002"), "产品A")
+            self.assertEqual(hints.get("1003"), "产品B")
+            self.assertNotIn("2002", hints)
+
+            # plen 截断越界拒绝
+            snap_trunc = root / "conv_trunc"
+            snap_trunc.write_bytes(_build_conv_snapshot([(1001, 2001, "研发群")], override_plen=99999))
+            self.assertEqual(wecom_paths._parse_conv_snapshot_hints(str(snap_trunc)), {})
+
+            # plen == 0 拒绝
+            snap_zero = root / "conv_zero"
+            snap_zero.write_bytes(_build_conv_snapshot([(1001, 2001, "研发群")], override_plen=0))
+            self.assertEqual(wecom_paths._parse_conv_snapshot_hints(str(snap_zero)), {})
+
+            # 软链拒绝
+            snap_link = root / "conv_link"
+            os.symlink(snap_ok, snap_link)
+            self.assertEqual(wecom_paths._parse_conv_snapshot_hints(str(snap_link)), {})
+
+            # 超限拒绝
+            with mock.patch.object(wecom_paths, "_CONV_SNAPSHOT_MAX_BYTES", 8):
+                self.assertEqual(wecom_paths._parse_conv_snapshot_hints(str(snap_ok)), {})
+
+    def test_pick_account_matching_ambiguity_whitespace_and_prefer_keys(self) -> None:
+        """覆盖精确匹配、唯一后缀/前缀匹配、多账号歧义报错、纯空白 vid 与 prefer_keys 优选。"""
+        vid1 = "1688850000001234"
+        vid2 = "1688859999991234"
+        pid1 = "ABCD" + "1" * 28
+        pid2 = "ABCE" + "2" * 28
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_vid_account_dir(root, vid1, msg_size=1024)
+            _make_vid_account_dir(root, vid2, msg_size=4096)
+
+            p1 = _make_profile_dir(root, pid1)
+            (p1 / "setting.json").write_text(json.dumps({"vid": vid1}), encoding="utf-8")
+            p2 = _make_profile_dir(root, pid2)
+            (p2 / "setting.json").write_text(json.dumps({"vid": vid2}), encoding="utf-8")
+
+            # 精确匹配 vid 与 profile_id（大小写不敏感）
+            self.assertEqual(wecom_paths.pick_account(vid=vid1, container=str(root)).vid, vid1)
+            self.assertEqual(wecom_paths.pick_account(vid=pid2.lower(), container=str(root)).vid, vid2)
+
+            # 唯一后缀/前缀匹配
+            self.assertEqual(wecom_paths.pick_account(vid="001234", container=str(root)).vid, vid1)
+            self.assertEqual(wecom_paths.pick_account(vid="abce", container=str(root)).vid, vid2)
+
+            # 多账号模糊匹配歧义报错并列出候选
+            with self.assertRaises(SystemExit) as cm:
+                wecom_paths.pick_account(vid="1234", container=str(root))
+            self.assertIn(vid1, str(cm.exception))
+            self.assertIn(vid2, str(cm.exception))
+
+            with self.assertRaises(SystemExit) as cm_prof:
+                wecom_paths.pick_account(vid="abc", container=str(root))
+            self.assertIn(vid1, str(cm_prof.exception))
+            self.assertIn(vid2, str(cm_prof.exception))
+
+            # 纯空白 vid 不触发 endswith("") 误匹配，走默认最大存储优选 (vid2)
+            self.assertEqual(wecom_paths.pick_account(vid="   ", container=str(root)).vid, vid2)
+
+            # prefer_keys 优选已解锁账号 (vid1)
+            with mock.patch(
+                "wxarchive.wecom.crypto.account_has_valid_key",
+                side_effect=lambda acc, key: acc.vid == vid1 and key == "k1",
+            ):
+                picked = wecom_paths.pick_account(
+                    vid="  ",
+                    container=str(root),
+                    prefer_keys={vid1: "k1"},
+                )
+            self.assertEqual(picked.vid, vid1)
+
+
+if __name__ == "__main__":
+    unittest.main()
