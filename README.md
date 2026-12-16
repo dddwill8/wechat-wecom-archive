@@ -1,159 +1,266 @@
-# 微信聊天记录本地归档（macOS · 微信 4.x）
+# wxarchive — macOS 微信 (4.x) & 企业微信 (5.x) 聊天记录本地归档
 
-把 Mac 上加密的微信聊天记录，变成**可搜索、可浏览、可继续加工**的本地数据：
-文字、链接、图片、视频、文件，全部解开并落成普通文件。
+把 Mac 上加密的**个人微信 4.x** 与**企业微信 5.x** 本地聊天记录，完整还原为**可全文检索、可离线交互浏览、可按需切片导出 Markdown、可长期归档或投喂大模型**的纯本地开放数据：文字、引用回复、多层嵌套合并转发、语音转文字、外链卡片、图片、视频、各类办公文件全部解开并落盘为普通文件。
+
+> **项目说明**：本项目为独立维护的深度魔改与架构扩展版本，已与早期基础版本彻底解耦，内置个人微信 + 企业微信双端解密与同构归档引擎。
 
 ```bash
+# 个人微信（macOS 4.x，默认）
 python3 -m wxarchive run
-```
 
-跑完你会得到一个目录：
-
-```
-wxarchive_data/
-├── index.html        # 双击就能看的聊天浏览界面（含图片、视频、外链）
-├── archive.db        # 归一化后的 SQLite 库，带中文全文索引
-├── export.jsonl      # 每行一条消息，十年后任何编辑器都能打开
-├── chats.md          # 按会话导出的 Markdown
-├── media/            # 解密后的图片 / 视频 / 文件
-├── decrypted/        # 解密后的原始微信库（19 个 .db）
-└── keys.json         # 密钥缓存（权限 600，不要提交到任何仓库）
+# 企业微信（macOS 5.x，支持多企业账号批量归档）
+python3 -m wxarchive -p wecom key
+python3 -m wxarchive -p wecom run --all --no-capture
 ```
 
 ---
 
-## 1. 它到底做了什么
+## 1. 核心特性
 
-微信 4.x 的本地数据有三道门，工具按顺序开：
+- **个人微信 + 企业微信双端同构**：通过 `-p {wechat,wecom}` 切换目标客户端，底层共用同一套归一化 SQLite Schema（含 `FTS5 trigram` 中文子串全文索引）、JSONL、Markdown 与离线 Web 界面。
+- **企业微信 5.x 无感多账号归档**：
+  - 自动一对一绑定沙盒内 `WXWork/Data/<vid>/` 与 `Documents/Profiles/<32位Hash>/` 两套命名空间；
+  - **无需重启企业微信**：在线只读扫描运行中主进程内存，调用内置的 `CommonCrypto` 多线程 C 校验器，**一次扫描即可解锁内存中所有已加载的企业账号**；
+  - **WAL 离线事务合并 + 双库互补融合**：离线按页解密合并 `*-wal` 已提交帧，无需退出客户端即可读取最新消息；自动融合 `data/message.db` 与 `Messages1/Info.db`（结合 `conv_snapshot` 快照补全会话名）并跨库幂等去重；
+  - **四级明文附件定位与魔数修缀**：联合字节大小、内容 MD5、`_HD` 高清 Hash 目录与 `CacheMapping/*.db` 精准匹配原图与办公文档，自动按文件头魔数修正无后缀或伪后缀缓存文件。
+- **无限层「合并转发聊天记录」与内部媒体还原**：
+  - 递归解包个人微信（`<recorditem>` / `datatype=17`）与企业微信（无 `.proto` 依赖解析多层 Protobuf `ct=4` / `ct=123` 图文混排）的任意层嵌套合并转发树；
+  - 个人微信通过 `Rec/`、`RecTmp/Bubble` 与 `hardlink.db` 硬链接表联合索引，企业微信通过内嵌媒体描述符，将**合并转发包内部的图片、视频、文件**一并精准提取落盘。
+- **语音转文字离线提取与增量补齐**：自动提取个人微信 `packed_info_data`（Protobuf）与企业微信语音消息中已缓存的转写文本；个人微信历史语音后续在客户端点过「转文字」后，重跑增量同步会自动补齐正文并刷新全文索引。
+- **干净无污染的引用与卡片解析**：彻底剥离原始 XML / 二进制噪声标签，还原「发送者：被引用摘要」（含引用图片、语音、视频、名片及嵌套卡片）。
+- **新一代单文件离线浏览界面 (`index.html`)**：
+  - 双击即看、零服务端依赖，全量消息按页流畅懒加载（无条数截断）；
+  - 支持会话切换、关键词实时检索（正文 / 引用 / 链接）、自定义日期区间与快捷时间片（近 7/30/90 天、今年）；
+  - 支持多层合并转发面包屑下钻弹窗、图片点击灯箱放大预览（Lightbox）、视频内联播放；
+  - 内置**消息勾选模式**（支持单选、`Shift+点击` 连选、`↑ 选以上` / `↓ 选以下` 快捷批选）与**交互式 Markdown 导出弹窗**（支持一键复制或下载 `.md`，可选 Obsidian / Typora 友好的本机绝对路径或相对路径，并自动生成等价 CLI 独立打包命令）。
+- **定向 Markdown + 媒体切片打包 (`md` 子命令)**：支持按会话、起止时间、关键词过滤导出独立文件夹（`chat.md` + 仅含该片段引用附件的精简 `media/`），开箱即可分享、归档或喂给 AI。
+- **极简依赖与幂等增量**：仅依赖 `pycryptodome` 与 `zstandard` 两个第三方 Python 包；密钥首次抓取缓存至 `keys.json`（权限 `0600`）后即可重新开启 SIP，日常 `--no-capture` 增量同步不重复入库、不打断工作。
 
-| 关卡 | 微信的做法 | 本工具的做法 |
-|---|---|---|
-| 数据库 | SQLCipher 4（AES-256 + HMAC-SHA512）加密 `.db` | 从微信进程里取 32 字节密钥，按页解密 |
-| 消息体 | 每条消息体 zstd 压缩，正文是 XML 混排 | 解压 + 按类型解析成结构化字段 |
-| 媒体 | 图片 `.dat` 是 AES 头 + 单字节 XOR 尾的混合加密 | 复制一份并把 `.dat` 解成 jpg/png |
+---
 
-关键点是**第 1 关的密钥**：它只存在于微信进程的内存里，而且只在「数据库被打开的那一瞬间」出现。
-所以工具会在微信启动的瞬间挂一个断点，捕捉这次调用（见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)）。
+## 2. 归档产物目录结构
 
-第 3 关的媒体密钥不一样——它是**账号级、可离线派生**的，不需要微信在线，
-只用 `kvcomm` 文件名里的 code 和 wxid 算出来（见 [docs/MEDIA.md](docs/MEDIA.md)）。
+### 个人微信（默认 `./wxarchive_data`）
 
-## 2. 环境要求
+```text
+wxarchive_data/
+├── index.html        # 离线交互式浏览界面（双击即看，含时间筛选、勾选导出 MD、合并转发弹窗）
+├── archive.db        # 归一化 SQLite 数据库（带 FTS5 trigram 中文全文索引）
+├── export.jsonl      # 每行一条结构化 JSON 消息（含嵌套合并转发树，便于脚本与大模型消费）
+├── chats.md          # 按会话汇总导出的全量 Markdown
+├── md_exports/       # 执行 `md` 子命令时的默认定向切片导出目录（按需生成）
+├── media/            # 解密/提取后的高清图片、视频、办公文件（含合并转发内部媒体）
+├── decrypted/        # 解密后的原始微信 SQLCipher 数据库镜像
+└── keys.json         # 数据库密钥缓存（权限 0600，严禁提交到 Git）
+```
 
-> **⚠️ 仅支持 macOS。** Windows 版微信的数据库路径、加密参数、密钥获取方式
-> 与 macOS 4.x 完全不同（Windows 取密钥靠读进程内存，图片 `.dat` 是单字节 XOR），
-> 本工具的代码不能直接复用。Windows 用户请改用：
-> [**PyWxDump**](https://github.com/xaoyaoo/PyWxDump)（Windows 微信 3.x，全功能）或
-> [**chatlog**](https://github.com/sjzar/chatlog)（同时支持 Windows / macOS）。
+### 企业微信（`-p wecom`，默认 `./wecom_data`）
 
-- macOS（Apple Silicon / Intel 均可），微信 **4.x** 桌面版并已登录
-- Python **3.9+**
-- 两个 Python 包：`pycryptodome`、`zstandard`
-- 抓密钥时需要：`lldb`（Xcode Command Line Tools 自带）且 **SIP 关闭**
+多企业身份共用根级密钥池 `keys.json`，各企业账号归档产物按 16 位成员 ID（`vid`）物理隔离：
+
+```text
+wecom_data/
+├── keys.json         # 多企业账号密钥池缓存（权限 0600，一次扫描解锁全部已加载企业）
+└── <vid>/            # 每个企业账号独立目录
+    ├── index.html    # 企业微信离线交互式浏览界面
+    ├── archive.db    # 与个人微信 100% 同构的归一化 SQLite 库
+    ├── export.jsonl  # 全量消息 JSONL
+    ├── chats.md      # 按会话汇总的全量 Markdown
+    ├── media/        # 精准匹配并修正真实扩展名后的高清图片、视频、文件
+    └── decrypted/    # 解密并完成 WAL 离线合并的 data/、profile/ 与 cache_mapping/ 数据库
+```
+
+---
+
+## 3. 环境要求与安装
+
+> **⚠️ 仅支持 macOS。** Windows 版微信与企业微信的进程内存结构、数据库路径及加密细节与 macOS 版完全不同，本项目代码不适用 Windows（Windows 个人微信用户可参考 [PyWxDump](https://github.com/xaoyaoo/PyWxDump) 或 [chatlog](https://github.com/sjzar/chatlog)）。
+
+- **操作系统**：macOS（个人微信 `lldb` 寄存器断点取密钥针对 **Apple Silicon `arm64`**；企业微信内存段扫描支持 Apple Silicon / Intel）
+- **目标客户端**：微信 macOS **4.x** 桌面版，和 / 或 企业微信 macOS **5.x** 桌面版（已登录）
+- **Python 环境**：Python **3.9+**（自带 SQLite ≥ 3.34 以支持 FTS5 `trigram` 中文分词）
+- **Python 依赖**：仅 `pycryptodome`、`zstandard`
+- **系统工具链**：
+  - 首次提取密钥需要 Xcode Command Line Tools 自带的 `lldb`（企业微信首次提取还需同工具链自带的 `clang` 编译本地校验器），且提取期间需**临时关闭 SIP**（提取落盘后可立即重新开启）；
+  - 终端（Terminal / iTerm2 / IDE）需在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中开启授权，否则无法读取微信 / 企业微信的 `~/Library/Containers/...` 沙盒目录；
+  - *可选*：安装 `ffmpeg`（`brew install ffmpeg`），用于在个人微信遇到 `wxgf`（HEVC 动图/图片容器）时自动抽取首帧转为 PNG。
 
 ```bash
-xcode-select --install                 # 装 lldb
+# 1) 确保已安装 Xcode Command Line Tools（提供 lldb 与 clang）
+xcode-select --install
+
+# 2) 克隆仓库并安装依赖
+git clone https://github.com/dddwill8/wechat-wecom-archive.git && cd wechat-wecom-archive
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-## 3. 快速开始
+---
+
+## 4. 快速开始
+
+### A. 个人微信（默认 `-p wechat`）
 
 ```bash
-# 0) 先自检，确认环境、账号、密钥、媒体密钥都摸得到
+# 1) 环境、账号、缓存密钥与媒体密钥派生自检
 python3 -m wxarchive doctor
 
-# 1) 全流程（会自动重启一次微信去抓密钥）
+# 2) 首次全流程归档（若尚无有效密钥，会自动重启一次微信捕捉密钥并缓存至 keys.json）
 python3 -m wxarchive run
 
-# 2) 打开结果
+# 3) 日常增量同步（直接复用缓存密钥，不重启微信，此时 SIP 已重开也可正常跑）
+python3 -m wxarchive run --no-capture
+
+# 4) 双击或在终端打开离线浏览界面
 open wxarchive_data/index.html
 ```
 
-密钥抓到后会缓存在 `wxarchive_data/keys.json`，**以后不用再抓**，
-`run` 发现密钥还有效就直接复用。只有微信大版本升级导致密钥失效时才需要重抓。
+### B. 企业微信（`-p wecom`）
 
-### 常用命令
-
-| 命令 | 作用 |
-|---|---|
-| `python3 -m wxarchive doctor` | 环境 / 账号 / 密钥 / 归档状态自检 |
-| `python3 -m wxarchive run` | 全流程：密钥 → 解密 → 媒体 → 入库 → 生成界面 |
-| `python3 -m wxarchive run --no-capture` | 只复用缓存密钥（不重启微信） |
-| `python3 -m wxarchive key` | 只抓密钥 |
-| `python3 -m wxarchive decrypt` | 只解密数据库 |
-| `python3 -m wxarchive export` | 只做媒体解码 / 入库 / 生成界面 |
-| `python3 -m wxarchive search 飞利浦` | 命令行全文检索（中文子串） |
-| `python3 -m wxarchive list` | 列出会话 |
-| `--workdir DIR` | 指定输出目录（默认 `./wxarchive_data`） |
-| `--max-media-mb N` | 单个文件/视频超过 N MB 只记路径不拷贝（默认 50） |
-
-## 4. 能读到什么、读不到什么
-
-| 内容 | 支持情况 | 说明 |
-|---|---|---|
-| 文字消息 | ✅ | 剥离 XML，保留原文与换行 |
-| 外链 / 公众号文章 / 小程序卡片 | ✅ | 抽出 `url`，界面里可直接点开 |
-| 图片 | ✅ | `.dat` → `_h` 高清 PNG / `_t` 缩略 JPG；`wxgf` 需要 ffmpeg 转码 |
-| 视频 | ✅ | 微信本地保存的 `.mp4` 是**明文**，直接复制；封面 `_thumb.jpg` 一并带走 |
-| 文件 | ✅ | docx / xlsx / pdf / zip… 按 `msg/file/<年-月>/` 原样复制 |
-| 引用回复 | ✅ | `quoted` 字段保留被引用的原文 |
-| 语音 | ⚠️ 只存元数据 | 时长保留；`.silk` 转码需要额外解码器，未内置 |
-| 表情包 | ⚠️ 只记 `md5` | 未做 wxgf 转码 |
-| **手机上但没迁到电脑的记录** | ❌ | 桌面版只保存「登录之后」产生的消息，手机历史需要手动迁移 |
-
-> 关于最后一条：这是微信的产品设计——桌面版只保存登录之后产生的消息，不是工具的限制。
-> 迁移路径：手机微信 →「我 → 设置 → 通用 → 聊天记录迁移与备份 → 迁移到电脑」。
-
-## 5. 已知限制（都验证过，不是猜测）
-
-- **SIP 必须关闭**才能读微信进程内存。这是全局安全降级：关闭期间，任何本地程序都能读任意进程内存。
-  建议「用的时候关、用完打开」——密钥可复用，不需要每次抓。
-- **首次运行会重启一次微信**。数据不会丢，但请避开正在传文件、开会的时刻。
-- **媒体只解本地已有的**。对方发来但你从没点开过的原图，微信不会下载，本地也就没有。
-  微信还会自动清理旧视频正文，只留封面——所以视频可能「有消息、无文件」。
-- **`wxgf` 动图/图片**是微信自研容器（内部 HEVC），macOS 没有官方解码器；
-  装了 `ffmpeg` 会自动抽首帧成 PNG，否则保留 `.wxgf` 原始文件。
-- **中文全文检索**依赖 SQLite 的 `trigram` 分词器（SQLite ≥ 3.34）。
-- 只支持 **macOS**。Windows 的取密钥路径不同（走 `Weixin.exe` 内存扫描），本项目未实现。
-
-## 6. 隐私与合规
-
-这个工具做的是**读取你自己的账号、在你自己的电脑上**产生的数据。
-
-- 导出的数据只留在本机，工具不联网、不上传。
-- `keys.json`、`decrypted/`、`archive.db` 都是敏感文件，**不要提交到 git**（`.gitignore` 已挡）。
-- 群聊里是别人的发言。备份自用没问题，转给别人、公开发布、用于商业用途，
-  可能违反《个人信息保护法》与微信用户协议，请自己判断边界。
-
-更多见 [docs/PRIVACY.md](docs/PRIVACY.md)。
-
-## 7. 给别人用 / 在 WorkBuddy 里用
-
-朋友的电脑上不需要改代码，只要有 git、Python 和微信：
+企业微信**无需重启客户端**。若你加入了多个企业，建议先在运行中的企业微信左侧栏依次点选切换加载一遍需要归档的企业，以便一次把所有企业的密钥全部扫出：
 
 ```bash
-git clone <本仓库地址> && cd wechat-mac-archive
-python3 -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
-python3 -m wxarchive doctor     # 先看环境
-python3 -m wxarchive run
+# 1) 查看本机所有企业微信账号（vid / Profile 绑定 / 在线 WAL / 密钥与归档状态）
+python3 -m wxarchive -p wecom doctor
+
+# 2) 在线提取所有已加载企业的数据库密钥（需临时关闭 SIP，完成后可重开 SIP）
+python3 -m wxarchive -p wecom key
+
+# 3) 日常增量归档：一次性批量同步所有已解锁的企业账号（含 WAL 离线合并，无需退出企微）
+python3 -m wxarchive -p wecom run --all --no-capture
+
+#    或仅同步默认主企业 / 指定企业账号：
+python3 -m wxarchive -p wecom run --no-capture
+python3 -m wxarchive -p wecom --vid <账号vid> run --no-capture
+
+# 4) 打开对应企业账号的离线浏览界面
+open wecom_data/<账号vid>/index.html
 ```
 
-想直接让 WorkBuddy 代跑，把 [docs/WORKBUDDY.md](docs/WORKBUDDY.md) 里的那段话贴给它即可。
+### C. 命令行检索与定向 Markdown 切片导出
 
-## 8. 文档索引
+```bash
+# 列出已归档的全部会话、消息数与时间跨度
+python3 -m wxarchive list
+python3 -m wxarchive -p wecom --vid <账号vid> list
 
-| 文档 | 内容 |
+# 中文子串全文检索（个人微信 / 企业微信通用）
+python3 -m wxarchive search "方案评审" --limit 50
+python3 -m wxarchive -p wecom search "合同"
+
+# 按会话 + 时间段导出带图片与附件的独立 Markdown 打包目录（生成 chat.md + media/）
+python3 -m wxarchive md --talker "产品研发群" --from 2026-01-01 --to 2026-06-30 -o ./export_rd
+python3 -m wxarchive -p wecom --vid <账号vid> md --talker "项目组" --keyword "里程碑"
+
+# 若只想生成单个 .md 文件并直接引用本机归档库中的媒体绝对路径（适合直接放进本机 Obsidian）
+python3 -m wxarchive md --talker "文件传输助手" --no-copy-media -o ~/Desktop/notes.md
+```
+
+---
+
+## 5. 命令行参数参考
+
+> **参数位置提示**：全局参数（`-p`、`-w`、`--wxid` / `--vid`）需写在**子命令之前**；子命令专属参数（如 `--all`、`--no-capture`、`--talker`）写在**子命令之后**。
+
+### 全局参数与环境变量
+
+| 参数 / 环境变量 | 说明 |
 |---|---|
-| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 五层结构、密钥原理、数据流、库表设计 |
-| [docs/MEDIA.md](docs/MEDIA.md) | `.dat` V2 格式逐字节说明、媒体密钥派生、wxgf |
-| [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | 抓不到密钥 / 解密失败 / 图片打不开 等 |
-| [docs/PRIVACY.md](docs/PRIVACY.md) | 数据边界与法律提醒 |
-| [docs/WORKBUDDY.md](docs/WORKBUDDY.md) | 让 AI 助手代跑的提示词 |
+| `-p {wechat,wecom}`, `--platform` | 目标平台：`wechat`（个人微信，默认）或 `wecom`（企业微信） |
+| `-w DIR`, `--workdir DIR` | 指定工作目录（个人微信默认 `./wxarchive_data` 或环境变量 `WXARCHIVE_DIR`；企业微信默认 `./wecom_data` 或环境变量 `WECOM_ARCHIVE_DIR`） |
+| `--wxid ID` / `--vid ID` | 指定个人微信 `wxid` 或企业微信账号 `vid`（支持 `Profile Hash` 前缀匹配；未指定时自动选择主账号） |
 
-## 9. 免责声明
+### 子命令一览
 
-仅供个人备份与检索自用。请遵守当地法律与微信用户协议；因使用本工具造成的任何后果由使用者自负。
+| 子命令 | 主要可选参数 | 功能说明 |
+|---|---|---|
+| `doctor` | — | 检查客户端、SIP、工具链、Python 依赖、FTS5、账号目录、密钥有效性与归档统计 |
+| `key` | `[--seconds 45] [--no-restart]` | 提取并缓存数据库密钥到 `keys.json`（`--seconds` / `--no-restart` 仅个人微信断点模式使用） |
+| `decrypt` | `[--all]` | 解密原始数据库到 `decrypted/`（企业微信自动执行 WAL 离线帧合并，`--all` 批量解密全部已解锁企业） |
+| `export` | `[--all] [--max-media-mb 50]` | 基于已解密的库执行媒体解码/匹配、归一化入库，并生成 `index.html` / `export.jsonl` / `chats.md` |
+| `run` | `[--no-capture] [--all] [--max-media-mb 50] [--seconds 45] [--no-restart]` | 一键跑通全流程：密钥检查/提取 → 解密 → 媒体处理 → 增量入库 → 导出全部产物 |
+| `list` | — | 按最近活跃时间倒序列出已归档的所有会话 ID、会话名、消息数与起止日期 |
+| `search <关键词>` | `[--limit 30]` | 基于 SQLite FTS5 `trigram` 进行极速中文子串全文检索 |
+| `md` | `[-t/--talker 会话] [--from 起始] [--to 结束] [-k/--keyword 词] [-o/--out 路径] [--no-copy-media]` | 按会话（支持模糊匹配）、时间范围（`YYYY-MM-DD` 或 `YYYY-MM-DD HH:MM`）、关键词切片导出带图 Markdown |
 
-代码以 MIT 协议开源（见 [LICENSE](LICENSE)）。
+---
+
+## 6. 消息与媒体支持矩阵
+
+| 内容类型 | 个人微信 4.x | 企业微信 5.x | 处理细节说明 |
+|---|:---:|:---:|---|
+| 文字消息 | ✅ | ✅ | 剥离 XML / Protobuf 包装与控制字符，保留原文段落与换行 |
+| 引用回复 | ✅ | ✅ | 还原「发送者：被引用摘要」（含引用文本、媒体类型及嵌套卡片标题），无原始标签泄漏 |
+| **合并转发聊天记录（含多层嵌套）** | ✅ | ✅ | 递归还原为树形结构，界面支持多层面包屑弹窗下钻与单组导出 MD；**转发包内部的图片 / 视频 / 文件一并提取** |
+| 图文混排消息 | — | ✅ | 企业微信 `ct=123` 多图混排自动转为转发卡片树，单图配文自动扁平化为带文字的图片气泡 |
+| 外链 / 公众号 / 小程序 / 在线文档 | ✅ | ✅ | 提取标题、摘要与可点击 `url`（企业微信额外支持内嵌 JSON 应用卡片与在线文档链接） |
+| 图片 | ✅ | ✅ | 个人微信 `.dat`（V2/V0）离线解密为 PNG/JPG/GIF（优先 `_h` 高清图，`wxgf` 有 `ffmpeg` 时自动转 PNG）；企业微信优先匹配 `_HD` 原图并按文件头魔数修正真实后缀 |
+| 视频 | ✅ | ✅ | 本地已缓存的 `.mp4` / `.mov` 明文拷贝落盘，前端可直接内联播放（单文件超 `--max-media-mb` 默认 50MB 时只记路径不重复拷贝） |
+| 办公与常规文件 | ✅ | ✅ | `pdf` / `docx` / `xlsx` / `pptx` / `zip` 等按安全文件名拷贝并在浏览界面与 Markdown 中生成附件链接 |
+| **语音（含转文字）** | ✅ 转写 + 时长 | ✅ 转写 + 缓存 | 自动提取客户端本地已生成的「语音转文字」文本入库并支持全文检索；`.silk` / `.amr` 音频未内置转码为 MP3 |
+| 表情包 | ⚠️ 元数据 | ⚠️ 部分缓存 | 个人微信记录表情 `[表情]` 与 `md5`；企业微信若命中本地静态表情缓存则附带图片 |
+| 位置 / 名片 / 系统提示 | ✅ | ✅ | 提取位置 POI 名称、名片昵称、群成员变动与系统通知摘要 |
+| **未同步到电脑的手机历史记录** | ❌ | ❌ | 桌面客户端仅存储本地已同步的消息；如需归档更早历史，请先通过手机端「聊天记录迁移与备份 → 迁移到电脑」同步 |
+
+---
+
+## 7. 底层原理与架构设计
+
+个人微信 4.x 与企业微信 5.x 在 macOS 上的存储与加密体系截然不同，本项目在底层分别实现专有引擎，并在入库层统一收敛：
+
+| 维度 | 个人微信（macOS 4.x） | 企业微信（macOS 5.x） |
+|---|---|---|
+| **沙盒容器路径** | `~/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/<wxid>/` | `~/Library/Containers/com.tencent.WeWorkMac/Data/`（自动关联 `WXWork/Data/<vid>/` 与 `Documents/Profiles/<Hash>/`） |
+| **数据库加密方案** | **SQLCipher 4**：4096B 页，文件头 16B Salt，每页末尾 80B 保留区（16B IV + 64B HMAC-SHA512），`PBKDF2-HMAC-SHA512`（256000 / 64000 / 4000 轮）派生 32B `encKey`，AES-256-CBC 解密 | **wxSQLite3 变体 AES-128-CBC**：4096B 页，无页尾保留区；每页独立 `key = MD5(raw_key(16B) + LE32(page_no) + "sAlT")`，独立 `IV = MD5(4步 LCG(page_no + 1))`；第 1 页 `offset 16..24` 保留 8B SQLite 头明文碎片作 64 位自校验 |
+| **WAL 实时消息支持** | 启动或落盘后按 `.db` 页解密 | 离线解析 `*-wal` 提交帧，按帧内真实 `page_no` 独立解密并覆盖合并到主库镜像，无需退出客户端 |
+| **密钥提取机制** | 重启微信瞬间由 `lldb` 在 `CCKeyDerivationPBKDF` 下断点，直接读取寄存器入参拿 32B 原始密钥 | 无需重启，`lldb` 只读导出主进程可写内存段至 `0700` 临时目录，即时编译 8 线程 C 校验器匹配所有账号第 1 页，完毕立即物理清除内存切片 |
+| **消息体编码** | 按会话分表 `Msg_<md5>`，`zstd` 压缩 XML + `packed_info_data` Protobuf | `data/message.db` + `Messages1/Info.db` 双库融合，纯 Python 无 `.proto` 解析多层 Protobuf / XML / 内嵌 JSON，结合 `conv_snapshot` 补全会话名 |
+| **媒体还原策略** | `.dat` V2（AES-128-ECB 头 + 单字节 XOR 尾），由 `kvcomm` 统计文件名中的 UIN `code` 与 `wxid` 经 `MD5(f"{code}{wxid}")[:16]` **纯离线派生**密钥；合并转发联合 `Rec/`、`RecTmp/Bubble` 与 `hardlink.db` | 本地附件为明文，经「`字节数 + 内容 MD5` → `32位 Hash (_HD 优先)` → `文件名 + 字节数` → `>=4KB 全局唯一字节数`」四级索引定位，并按魔数修正扩展名 |
+
+### 代码模块结构
+
+```text
+wxarchive/
+├── cli.py          # 统一 CLI 路由分发（-p wechat / -p wecom）与通用查询/切片导出命令
+├── paths.py        # 个人微信 4.x 容器、多账号与 kvcomm UIN 发现
+├── keycap.py       # 个人微信 lldb CCKeyDerivationPBKDF 断点密钥捕获
+├── sqlcipher.py    # 个人微信 SQLCipher 4 按页解密与 KDF 轮数探测
+├── media.py        # 个人微信离线媒体密钥派生、.dat V2/V0 解密、wxgf 转码与 RecIndex 合并转发媒体索引
+├── parser.py       # 个人微信消息 XML / 引用 / 嵌套合并转发 / 语音转文字解析
+├── archive.py      # 统一 SQLite Schema、个人微信入库构建器与通用定向 Markdown 切片导出器
+├── viewer.py       # 双端自适应的单页离线交互式 HTML 浏览与导出界面生成器
+└── wecom/          # 企业微信 5.x 专有引擎子包
+    ├── paths.py    # 企业微信多账号发现、<vid> 与 <Profile Hash> 自动绑定、conv_snapshot 解析
+    ├── keycap.py   # 在线可写内存段导出 + CommonCrypto/pthread 多线程 C 密钥扫描器
+    ├── crypto.py   # wxSQLite3 AES-128-CBC 按页解密、LCG IV 派生、WAL 提交帧离线合并与完整性校验
+    ├── pb.py       # 零外部依赖的轻量 Protobuf Wire-Format 解码工具
+    ├── parser.py   # 企业微信混合编码消息、多层合并转发树、图文混排与内嵌 JSON 卡片解析
+    ├── media.py    # 企业微信多维明文附件索引、CacheMapping 解析与文件头魔数后缀修正
+    └── builder.py  # 企业微信双套库互补融合、跨库指纹去重与归一化入库构建器
+```
+
+---
+
+## 8. 已知限制与常见问题
+
+- **关于关闭 SIP**：macOS 开启 SIP（System Integrity Protection）时会阻止 `lldb` 附加受保护的桌面客户端进程。关闭 SIP 属于全局安全降级，建议遵循**「首次抓密钥时临时关闭 → 抓完存入 `keys.json` 后立即重开」**的原则。只要客户端不重置本地库密钥，后续日常 `run --no-capture` 完全不需要关闭 SIP。
+- **本地未缓存的媒体无法凭空恢复**：工具只做纯本地离线提取，不会联网向腾讯服务器拉取资源。你在客户端里从未点开下载过的高清大图/大文件，或已被客户端自动清理的过期视频，界面中会如实提示「本地未缓存该媒体文件」。
+- **企业微信部分企业账号未扫出密钥**：企业微信进程内存中只驻留当前登录运行期间实际加载过的企业密钥。若 `doctor` 显示某个历史企业账号未解锁，只需打开企业微信并在左侧栏点击切换到该企业，重跑一次 `python3 -m wxarchive -p wecom key` 即可增量写入密钥池。
+- **找不到数据目录**：请确认终端已获得 macOS「完全磁盘访问权限」，且微信 / 企业微信已在当前 macOS 用户下登录并产生过本地消息库。
+
+---
+
+## 9. 隐私安全与免责声明
+
+本工具的设计初衷是**让你在自己的电脑上，完整掌控属于你自己的聊天数据**。
+
+- **100% 纯离线运行**：全程无任何联网请求、无遥测、无上传，所有数据仅保存在你指定的本地目录中。
+- **严防敏感产物泄露**：`keys.json`、`decrypted/`、`archive.db`、`export.jsonl`、`chats.md`、`index.html` 及 `media/` 均包含高敏感个人或企业通信内容。仓库 `.gitignore` 已默认拦截 `wxarchive_data/`、`wecom_data/`、`out_*/`、`*keys*.json` 与 `*.db*`；如使用 `-w` 或 `md -o` 指定了自定义输出目录，请务必确保不要将其提交至公开或共享的代码仓库。
+- **合规边界与免责声明**：本项目仅供个人对本人合法登录账号的本机数据进行备份与检索自用。群聊及企业会话中包含他人的发言或商业信息，擅自传播、公开发布或用于非授权用途可能违反《个人信息保护法》、企业数据安全规范及客户端用户协议。请使用者自行判断并严守法律与合规边界；因使用本工具造成的任何后果由使用者自行承担。
+
+---
+
+## 10. 致谢与开源协议
+
+- **致谢**：本项目早期基于 [honghaifeng/wechat-archive](https://github.com/honghaifeng/wechat-archive) 的 macOS 个人微信 4.x 归档实现起步，感谢原作者在 SQLCipher 4 解密与 `.dat` 离线媒体密钥派生上的开源整理。在此基础上，本仓库已作为个人魔改项目完成全面重构并彻底与上游解耦独立演进（新增企业微信 5.x 全链路多账号解密与 WAL 合并引擎、多层合并转发及内部媒体精准还原、语音转文字提取、定向 Markdown 切片打包及新一代交互式离线浏览界面等）。
+- **开源协议**：本项目代码以 [MIT License](LICENSE) 开源。

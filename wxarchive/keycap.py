@@ -29,13 +29,14 @@ from . import paths, sqlcipher
 
 # lldb 里跑的脚本：装断点、收密钥、到点自动 detach
 _LLDB_SCRIPT = r'''
-import lldb, os, threading
+import lldb, os, time
 
 OUT = r"{out}"
 
 class C:
     keys = []
     hits = 0
+    kdf_hit_at = None
 
 def _dump():
     with open(OUT, "w") as f:
@@ -59,9 +60,11 @@ def on_kdf(frame, bp_loc, internal_dict):
         if hx not in C.keys:
             C.keys.append(hx)
             _dump()
-            print("WXCAP rounds=%d len=%d key=%s" % (x6, x2, hx))
+            print("WXCAP rounds=%d len=%d key=%s" % (x6, x2, hx), flush=True)
+            if x2 == 32 and x6 in (256000, 64000, 4000) and C.kdf_hit_at is None:
+                C.kdf_hit_at = time.time()
     except Exception as e:
-        print("WXCAP err %s" % e)
+        print("WXCAP err %s" % e, flush=True)
     return False
 
 @lldb.command("wxcap")
@@ -69,22 +72,38 @@ def setup(debugger, command, exe_ctx, result, internal_dict):
     target = exe_ctx.GetTarget()
     process = exe_ctx.GetProcess()
     bp = target.BreakpointCreateByName("CCKeyDerivationPBKDF")
-    bp.SetScriptCallbackFunction("__main__.on_kdf")
-    print("WXCAP breakpoint id=%d locs=%d" % (bp.GetID(), bp.GetNumLocations()))
+    bp.SetScriptCallbackFunction(__name__ + ".on_kdf")
+    print("WXCAP breakpoint id=%d locs=%d" % (bp.GetID(), bp.GetNumLocations()), flush=True)
     try:
         secs = int(command.strip()) if command.strip() else 45
     except Exception:
         secs = 45
-    def release():
-        try:
-            process.Detach()
-            print("WXCAP detached hits=%d keys=%d" % (C.hits, len(C.keys)))
-        except Exception:
-            pass
-    t = threading.Timer(secs, release)
-    t.daemon = True
-    t.start()
     _dump()
+
+    debugger.SetAsync(True)
+    listener = debugger.GetListener()
+    process.Continue()
+    deadline = time.time() + secs
+    ev = lldb.SBEvent()
+    while time.time() < deadline:
+        if C.kdf_hit_at is not None and time.time() - C.kdf_hit_at >= 5.0:
+            break
+        if listener.WaitForEvent(1, ev):
+            if lldb.SBProcess.EventIsProcessEvent(ev):
+                st = lldb.SBProcess.GetStateFromEvent(ev)
+                if st in (lldb.eStateExited, lldb.eStateDetached, lldb.eStateCrashed):
+                    break
+                if st == lldb.eStateStopped and not lldb.SBProcess.GetRestartedFromEvent(ev):
+                    process.Continue()
+
+    if process.GetState() == lldb.eStateRunning:
+        process.Stop()
+        for _ in range(30):
+            if process.GetState() != lldb.eStateRunning:
+                break
+            time.sleep(0.05)
+    process.Detach()
+    print("WXCAP detached hits=%d keys=%d" % (C.hits, len(C.keys)), flush=True)
 '''
 
 
@@ -177,16 +196,17 @@ def capture(account, seconds: int = 45, restart: bool = True,
     with open(script_path, "w") as f:
         f.write(_LLDB_SCRIPT.replace("{out}", out_path))
 
-    print("[3/4] 附加进程 %d 并在 CCKeyDerivationPBKDF 上等 %ds …" % (pid, seconds))
-    time.sleep(0.3)
+    print("[3/4] 附加进程 %d 并在 CCKeyDerivationPBKDF 上等 %ds（如弹出微信登录窗，请点「进入微信」）…" % (pid, seconds))
     cmd = ["lldb", "-p", str(pid), "-b",
            "-o", "command script import %s" % script_path,
            "-o", "wxcap %d" % seconds,
-           "-o", "continue", "-o", "quit"]
+           "-o", "quit"]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=seconds + 60)
     hits = [ln for ln in proc.stdout.splitlines() if "WXCAP" in ln]
     for ln in hits:
         print("      " + ln.strip())
+    if not hits and proc.stderr.strip():
+        print("      lldb stderr: %s" % proc.stderr.strip().splitlines()[-1])
 
     candidates = _parse_keys(out_path)
     print("[4/4] 收到 %d 个候选，验证中…" % len(candidates))
@@ -194,12 +214,19 @@ def capture(account, seconds: int = 45, restart: bool = True,
     # 用真实库验证，验证不过的不算数
     for hx in candidates:
         kb = bytes.fromhex(hx)
-        if len(kb) != 32:
-            continue
-        rounds = sqlcipher.best_rounds(account.message_db, kb)
-        if rounds:
-            print("      命中：%s（KDF 轮数 %d）" % (hx, rounds))
-            return kb
+        to_try = []
+        if len(kb) == 32:
+            to_try.append(kb)
+        elif len(kb) == 64:
+            try:
+                to_try.append(bytes.fromhex(kb.decode("ascii")))
+            except Exception:
+                pass
+        for raw in to_try:
+            rounds = sqlcipher.best_rounds(account.message_db, raw)
+            if rounds:
+                print("      命中：%s（KDF 轮数 %d）" % (raw.hex(), rounds))
+                return raw
     if candidates and keep_candidates:
         print("      候选都不匹配当前库，可能是别的应用的 PBKDF2 调用。")
     return None

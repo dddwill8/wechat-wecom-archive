@@ -129,15 +129,21 @@ class Account:
         return os.path.join(self.attach_dir, self.md5(talker))
 
     # ---- 媒体密钥的 code（UIN） ----
-    def media_code(self) -> Optional[int]:
-        """从 kvcomm 统计文件名里取第一个数字段，例如
-        key_2198118493_4066647863_1_1793258905_..._input.statistic -> 2198118493
-        """
+    def media_codes(self) -> List[int]:
+        """从 kvcomm 统计文件名里提取全部非零候选 UIN（跳过 key_0_*）。"""
+        seen, out = set(), []
         for f in self.kvcomm_files:
-            m = re.search(r"key_(\d+)_", os.path.basename(f))
+            m = re.search(r"key_(?:reportnow_)?(\d+)_", os.path.basename(f))
             if m:
-                return int(m.group(1))
-        return None
+                val = int(m.group(1))
+                if val > 0 and val not in seen:
+                    seen.add(val)
+                    out.append(val)
+        return out
+
+    def media_code(self) -> Optional[int]:
+        codes = self.media_codes()
+        return codes[0] if codes else None
 
 
 def _find_kvcomm(container: str) -> List[str]:

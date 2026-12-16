@@ -1,40 +1,59 @@
-"""命令行入口：``python3 -m wxarchive <命令>``。
+"""命令行入口：``python3 -m wxarchive [-p {wechat,wecom}] <命令>``。
 
-一条命令跑通全流程：
+个人微信（默认，保持原有习惯完全不变）：
 
     python3 -m wxarchive run
+    python3 -m wxarchive doctor
 
-分步执行（排查问题时用）：
+企业微信（``-p wecom``，密钥共用 ``wecom_data/keys.json``，归档按企业账号隔离在 ``wecom_data/<vid>/``）：
 
-    python3 -m wxarchive doctor      # 先看环境对不对
-    python3 -m wxarchive key         # 只取密钥
-    python3 -m wxarchive decrypt     # 只解密数据库
-    python3 -m wxarchive export      # 只做媒体解码 + 入库 + 生成界面
-    python3 -m wxarchive search 关键词
-    python3 -m wxarchive list
+    python3 -m wxarchive -p wecom doctor
+    python3 -m wxarchive -p wecom key                  # 临时关一次 SIP，一次扫出所有已加载企业的密钥
+    python3 -m wxarchive -p wecom run --no-capture     # 日常增量同步（默认选消息量最大的账号）
+    python3 -m wxarchive -p wecom run --all --no-capture   # 一次性更新所有已缓存密钥的企业账号
+    python3 -m wxarchive -p wecom --vid <账号ID> search 关键词
+    python3 -m wxarchive -p wecom --vid <账号ID> md --talker "项目群"
 """
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import os
-import plistlib
+import shutil
 import sqlite3
 import sys
 import time
-from typing import Optional
+from typing import List, Optional
 
 from . import archive as archive_mod
 from . import keycap, media as media_mod, paths, sqlcipher, viewer
+from .wecom import builder as wecom_builder
+from .wecom import crypto as wecom_crypto
+from .wecom import keycap as wecom_keycap
+from .wecom import paths as wecom_paths
 
 
-# ------------------------------------------------------------------ 工作目录
+# ------------------------------------------------------------------ 工作目录与密钥文件
 
 def workdir(path: Optional[str]) -> str:
     base = os.path.abspath(path or os.environ.get("WXARCHIVE_DIR") or "wxarchive_data")
     for sub in ("decrypted", "media"):
         os.makedirs(os.path.join(base, sub), exist_ok=True)
     return base
+
+
+def wecom_rootdir(path: Optional[str]) -> str:
+    base = os.path.abspath(path or os.environ.get("WECOM_ARCHIVE_DIR") or "wecom_data")
+    os.makedirs(base, exist_ok=True)
+    return base
+
+
+def wecom_account_dir(root_base: str, vid: str) -> str:
+    adir = os.path.join(root_base, vid)
+    for sub in ("decrypted", "media"):
+        os.makedirs(os.path.join(adir, sub), exist_ok=True)
+    return adir
 
 
 def keys_file(base: str) -> str:
@@ -44,23 +63,34 @@ def keys_file(base: str) -> str:
 def load_keys(base: str) -> dict:
     p = keys_file(base)
     if os.path.exists(p):
-        with open(p) as f:
+        with open(p, encoding="utf-8") as f:
             return json.load(f)
     return {}
 
 
 def save_keys(base: str, data: dict) -> None:
+    os.makedirs(base, exist_ok=True)
     p = keys_file(base)
-    with open(p, "w") as f:
-        json.dump(data, f, indent=2)
+    with open(p, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
     os.chmod(p, 0o600)
 
 
-# ------------------------------------------------------------------ 各子命令
+def _fts5_status() -> str:
+    try:
+        con = sqlite3.connect(":memory:")
+        con.execute("create virtual table t using fts5(a, tokenize='trigram')")
+        con.close()
+        return "ok（含 trigram，可中文子串检索）"
+    except Exception as exc:  # noqa: BLE001
+        return "不可用：%s" % exc
 
-def cmd_doctor(args) -> int:
+
+# ================================================================== 个人微信子命令
+
+def _wx_doctor(args) -> int:
     base = workdir(args.workdir)
-    print("== 环境 ==")
+    print("== 环境（个人微信） ==")
     print("  微信客户端        %s" % (paths.find_app() or "未找到（可继续，但取密钥需要它）"))
     print("  SIP               %s" % keycap.sip_status())
     print("  lldb              %s" % ("ok" if keycap.sip_disabled() else "需要关闭 SIP 才能附加进程"))
@@ -98,7 +128,7 @@ def cmd_doctor(args) -> int:
                                 rec.get("kdf_rounds", 256000))
         print("  数据库密钥       %s（%s）" % ("有效" if ok else "已失效，需要重新抓", rec["db_key"][:8] + "…"))
     else:
-        print("  数据库密钥       未抓取（运行 `cli.py key`）")
+        print("  数据库密钥       未抓取（运行 `python3 -m wxarchive key`）")
 
     mk = media_mod.derive_media_key(acc)
     if mk:
@@ -108,32 +138,26 @@ def cmd_doctor(args) -> int:
 
     print("\n== 归档 ==")
     adb = os.path.join(base, "archive.db")
+    _print_archive_summary(adb)
+    return 0
+
+
+def _print_archive_summary(adb: str, indent: str = "  ") -> None:
     if os.path.exists(adb):
         con = sqlite3.connect(adb)
         try:
             n = con.execute("select count(*) from messages").fetchone()[0]
             s = con.execute("select count(*) from sessions").fetchone()[0]
-            print("  消息 / 会话      %d / %d" % (n, s))
+            print("%s消息 / 会话      %d / %d" % (indent, n, s))
             for kind, c in con.execute("select kind,count(*) from messages group by kind order by 2 desc"):
-                print("      %-8s %d" % (kind, c))
+                print("%s    %-8s %d" % (indent, kind, c))
         finally:
             con.close()
     else:
-        print("  还没有归档（运行 `cli.py run`）")
-    return 0
+        print("%s还没有归档" % indent)
 
 
-def _fts5_status() -> str:
-    try:
-        con = sqlite3.connect(":memory:")
-        con.execute("create virtual table t using fts5(a, tokenize='trigram')")
-        con.close()
-        return "ok（含 trigram，可中文子串检索）"
-    except Exception as exc:  # noqa: BLE001
-        return "不可用：%s" % exc
-
-
-def cmd_key(args) -> int:
+def _wx_key(args) -> int:
     base = workdir(args.workdir)
     acc = paths.pick_account(args.wxid)
     print("账号：%s" % acc.wxid)
@@ -142,7 +166,7 @@ def cmd_key(args) -> int:
         print("\n没抓到可用的密钥。常见原因：")
         print("  · SIP 没关（csrutil status 应为 disabled）")
         print("  · 断点挂上之前微信已经打开了库 → 换 --seconds 60 再试")
-        print("  · 微信版本改了 KDF 实现 → 需要重新逆向（见 docs/TROUBLESHOOTING.md）")
+        print("  · 微信版本改了 KDF 实现 → 需要重新逆向")
         return 1
     rounds = sqlcipher.best_rounds(acc.message_db, key) or 256000
     keys = load_keys(base)
@@ -156,7 +180,7 @@ def cmd_key(args) -> int:
     return 0
 
 
-def cmd_decrypt(args) -> int:
+def _wx_decrypt(args) -> int:
     base = workdir(args.workdir)
     acc = paths.pick_account(args.wxid)
     rec = load_keys(base).get(acc.wxid, {})
@@ -173,7 +197,7 @@ def cmd_decrypt(args) -> int:
     return 0 if ok else 1
 
 
-def cmd_export(args) -> int:
+def _wx_export(args) -> int:
     base = workdir(args.workdir)
     acc = paths.pick_account(args.wxid)
     dec = os.path.join(base, "decrypted")
@@ -201,7 +225,7 @@ def cmd_export(args) -> int:
     return 0
 
 
-def cmd_run(args) -> int:
+def _wx_run(args) -> int:
     base = workdir(args.workdir)
     acc = paths.pick_account(args.wxid)
     print("账号：%s" % acc.wxid)
@@ -250,11 +274,301 @@ def cmd_run(args) -> int:
     return 0
 
 
+# ================================================================== 企业微信子命令
+
+def _wecom_merge_captured_keys(root_base: str, captured: dict) -> dict:
+    keys = load_keys(root_base)
+    now_str = time.strftime("%Y-%m-%d %H:%M:%S")
+    for vid, slot in captured.items():
+        cur = keys.get(vid) if isinstance(keys.get(vid), dict) else {}
+        cur.update(slot)
+        cur["captured_at"] = now_str
+        keys[vid] = cur
+    save_keys(root_base, keys)
+    return keys
+
+
+def _wecom_doctor(args) -> int:
+    root_base = wecom_rootdir(args.workdir)
+    app = wecom_paths.find_app()
+    ver = wecom_paths.app_version(app) if app else ""
+    pid = wecom_keycap.wecom_pid()
+    print("== 环境（企业微信） ==")
+    print("  企微客户端        %s" % (("%s (v%s)" % (app, ver)) if (app and ver) else (app or "未找到")))
+    print("  运行状态          %s" % (("运行中 (PID=%d)" % pid) if pid else "未运行"))
+    print("  SIP               %s" % keycap.sip_status())
+    print("  lldb / clang      %s / %s" % (
+        "ok" if shutil.which("lldb") else "缺失",
+        "ok" if shutil.which("clang") else "缺失",
+    ))
+    try:
+        import Crypto  # noqa: F401
+        print("  pycryptodome      ok")
+    except ImportError:
+        print("  pycryptodome      缺失 → pip install -r requirements.txt")
+    print("  sqlite FTS5       %s" % _fts5_status())
+    print("  工作根目录        %s" % root_base)
+
+    accts = wecom_paths.find_accounts()
+    if not accts:
+        print("\n== 企业账号 ==\n  未找到企业微信 5.x 本地容器目录")
+        return 1
+
+    keys = load_keys(root_base)
+    default_acc = wecom_paths.pick_account(args.wxid, prefer_keys=keys)
+
+    print("\n== 企业账号（共 %d 个） ==" % len(accts))
+    for a in accts:
+        rec = keys.get(a.vid)
+        cands = wecom_crypto.extract_candidate_keys(rec)
+        db_ok = bool(wecom_crypto.match_key_for_db(a.message_db, cands))
+        prof_ok = bool(a.profile_info_db and wecom_crypto.match_key_for_db(a.profile_info_db, cands))
+        active_tag = " [当前在线 WAL]" if a.has_active_wal() else ""
+        pick_tag = " ★默认目标" if a.vid == default_acc.vid else ""
+        mtime_s = (
+            datetime.datetime.fromtimestamp(a.latest_mtime()).strftime("%Y-%m-%d %H:%M")
+            if a.latest_mtime() > 0 else "未知"
+        )
+        key_parts = []
+        if db_ok:
+            key_parts.append("主库有效")
+        if prof_ok:
+            key_parts.append("Profile库有效")
+        key_status = " + ".join(key_parts) if key_parts else ("已失效" if cands else "未抓取")
+
+        adb = os.path.join(root_base, a.vid, "archive.db")
+        arch_status = "未归档"
+        if os.path.isfile(adb):
+            try:
+                con = sqlite3.connect(adb)
+                mcnt = con.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+                scnt = con.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
+                con.close()
+                arch_status = "%d 条消息 / %d 个会话" % (mcnt, scnt)
+            except sqlite3.Error:
+                arch_status = "库无法读取"
+
+        print("  vid=%s%s%s" % (a.vid, active_tag, pick_tag))
+        print("      Profile    %s（会话名快照 %d 个）" % (a.profile_id or "未绑定", len(a.conv_name_hints())))
+        print("      消息库体积 %.2f MB · 最近活跃 %s" % (a.msg_storage_size() / 1e6, mtime_s))
+        print("      密钥状态   %s" % key_status)
+        print("      归档状态   %s" % arch_status)
+
+    print("\n== 密钥缓存文件 ==")
+    print("  %s（已记录 %d 个账号）" % (keys_file(root_base), len(keys)))
+    return 0
+
+
+def _wecom_key(args) -> int:
+    root_base = wecom_rootdir(args.workdir)
+    accts = wecom_paths.find_accounts()
+    if not accts:
+        print("未找到任何本地企业微信账号。")
+        return 1
+    captured = wecom_keycap.capture_all(accts)
+    if not captured:
+        print("\n未提取到可用密钥。常见原因：")
+        print("  · SIP 尚未关闭（`csrutil status` 需为 disabled）")
+        print("  · 企业微信未登录运行（建议先打开企业微信，左侧切换加载需要归档的企业）")
+        return 1
+    keys = _wecom_merge_captured_keys(root_base, captured)
+    print("\n已更新密钥池：%s（权限 600）" % keys_file(root_base))
+    for vid in sorted(captured):
+        roles = [k for k in ("db_key", "profile_key") if captured[vid].get(k)]
+        print("  · 账号 %s 已解锁（%s）" % (vid, ", ".join(roles)))
+    if args.wxid and args.wxid not in keys:
+        print("  ⚠ 你指定的账号 %s 本次不在企微进程内存中；请在企微切换到该企业后重跑一次 key。" % args.wxid)
+    return 0
+
+
+def _wecom_select_targets(args, root_base: str, keys: dict) -> List[wecom_paths.WeComAccount]:
+    accts = wecom_paths.find_accounts()
+    if getattr(args, "all", False):
+        unlocked = [a for a in accts if wecom_crypto.account_has_valid_key(a, keys.get(a.vid))]
+        if not unlocked:
+            raise SystemExit("keys.json 中尚无任何已解锁的企业账号，请先运行：python3 -m wxarchive -p wecom key")
+        return unlocked
+    return [wecom_paths.pick_account(args.wxid, prefer_keys=keys)]
+
+
+def _wecom_decrypt(args) -> int:
+    root_base = wecom_rootdir(args.workdir)
+    keys = load_keys(root_base)
+    targets = _wecom_select_targets(args, root_base, keys)
+    any_ok = False
+    for acc in targets:
+        rec = keys.get(acc.vid)
+        if not wecom_crypto.account_has_valid_key(acc, rec):
+            print("账号 %s 尚无有效密钥，请先在企微登录该企业并运行：python3 -m wxarchive -p wecom key" % acc.vid)
+            continue
+        adir = wecom_account_dir(root_base, acc.vid)
+        print("== 解密企业账号 %s ==" % acc.vid)
+        ok, failed = wecom_crypto.decrypt_account(acc, os.path.join(adir, "decrypted"), rec)
+        print("  解密完成：%d 个成功，%d 个失败" % (ok, len(failed)))
+        if ok:
+            any_ok = True
+    return 0 if any_ok else 1
+
+
+def _wecom_export_one(acc: wecom_paths.WeComAccount, adir: str, max_media_mb: int) -> int:
+    dec = os.path.join(adir, "decrypted")
+    data_msg = os.path.join(dec, "data", "message.db")
+    prof_msg = os.path.join(dec, "profile", "Messages1", "Info.db")
+    if not os.path.isfile(data_msg) and not os.path.isfile(prof_msg):
+        print("账号 %s 还没有解密后的消息库，先运行 decrypt" % acc.vid)
+        return 1
+    adb = os.path.join(adir, "archive.db")
+    b = wecom_builder.WeComBuilder(acc, dec, adir, adb, max_media_mb=max_media_mb)
+    st = b.run()
+    n = b.export_jsonl(os.path.join(adir, "export.jsonl"))
+    m = b.export_markdown(os.path.join(adir, "chats.md"))
+    b.close()
+    html = viewer.build(adb, os.path.join(adir, "index.html"))
+    print("  新增 %d 条，重复 %d 条；附件命中 %d，未缓存 %d，超限未拷贝 %d"
+          % (st["new"], st["dup"], st["media_ok"], st["media_miss"], st["media_skipped"]))
+    print("  浏览界面  %s" % html)
+    print("  JSONL     %s（%d 条）" % (os.path.join(adir, "export.jsonl"), n))
+    print("  Markdown  %s（%d 个会话）" % (os.path.join(adir, "chats.md"), m))
+    print("  数据库    %s" % adb)
+    return 0
+
+
+def _wecom_export(args) -> int:
+    root_base = wecom_rootdir(args.workdir)
+    keys = load_keys(root_base)
+    if getattr(args, "all", False):
+        accts = [
+            a for a in wecom_paths.find_accounts()
+            if os.path.isdir(os.path.join(root_base, a.vid, "decrypted"))
+        ]
+        if not accts:
+            print("尚无任何已解密的企业账号目录。")
+            return 1
+    else:
+        accts = [wecom_paths.pick_account(args.wxid, prefer_keys=keys)]
+    rc = 0
+    for acc in accts:
+        print("== 归档导出企业账号 %s ==" % acc.vid)
+        adir = wecom_account_dir(root_base, acc.vid)
+        if _wecom_export_one(acc, adir, args.max_media_mb) != 0:
+            rc = 1
+    return rc
+
+
+def _wecom_run(args) -> int:
+    root_base = wecom_rootdir(args.workdir)
+    keys = load_keys(root_base)
+    accts_all = wecom_paths.find_accounts()
+    if not accts_all:
+        print("没有找到企业微信本地数据目录。")
+        return 1
+
+    # 判断是否需要先抓密钥
+    need_capture = False
+    if getattr(args, "all", False):
+        unlocked = [a for a in accts_all if wecom_crypto.account_has_valid_key(a, keys.get(a.vid))]
+        if not unlocked:
+            need_capture = True
+    else:
+        target = wecom_paths.pick_account(args.wxid, prefer_keys=keys)
+        if not wecom_crypto.account_has_valid_key(target, keys.get(target.vid)):
+            need_capture = True
+
+    if need_capture:
+        if args.no_capture:
+            print("没有可用的缓存密钥，且指定了 --no-capture（请先运行 `python3 -m wxarchive -p wecom key`）")
+            return 1
+        print("需要提取企业微信数据库密钥（无需重启企微，直接扫描当前运行进程）…")
+        captured = wecom_keycap.capture_all(accts_all)
+        if not captured:
+            return 1
+        keys = _wecom_merge_captured_keys(root_base, captured)
+
+    targets = _wecom_select_targets(args, root_base, keys)
+    any_ok = False
+    for acc in targets:
+        rec = keys.get(acc.vid)
+        if not wecom_crypto.account_has_valid_key(acc, rec):
+            print("账号 %s 仍无有效密钥（请在企微切换到该企业后重新运行 key）" % acc.vid)
+            continue
+        adir = wecom_account_dir(root_base, acc.vid)
+        print("\n================ 企业微信账号 %s ================" % acc.vid)
+        print("复用已缓存密钥，解密数据库（含 WAL 合并）…")
+        ok, failed = wecom_crypto.decrypt_account(acc, os.path.join(adir, "decrypted"), rec)
+        print("  %d 个库处理成功，%d 个未解开" % (ok, len(failed)))
+        if not ok:
+            continue
+        print("\n附件匹配与归一化入库…")
+        if _wecom_export_one(acc, adir, args.max_media_mb) == 0:
+            any_ok = True
+    return 0 if any_ok else 1
+
+
+def _resolve_archive_base(args) -> str:
+    """为 search / list / md 解析最终含 archive.db 的目录（兼容个人微信与企微子目录）。"""
+    if args.platform != "wecom":
+        return workdir(args.workdir)
+
+    root_base = wecom_rootdir(args.workdir)
+    # 若用户显式把 -w 指到了具体某个 <vid> 目录（自身已包含 archive.db），直接使用
+    if os.path.isfile(os.path.join(root_base, "archive.db")) and not args.wxid:
+        return root_base
+
+    if args.wxid:
+        acc = wecom_paths.pick_account(args.wxid, prefer_keys=load_keys(root_base))
+        return os.path.join(root_base, acc.vid)
+
+    # 未指定 --vid：优先在已生成 archive.db 的子目录中选消息数最多的账号
+    candidates = []
+    for entry in sorted(os.listdir(root_base)):
+        adb = os.path.join(root_base, entry, "archive.db")
+        if os.path.isfile(adb):
+            try:
+                con = sqlite3.connect(adb)
+                cnt = con.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+                con.close()
+            except sqlite3.Error:
+                cnt = 0
+            candidates.append((cnt, entry, os.path.join(root_base, entry)))
+    if candidates:
+        candidates.sort(reverse=True)
+        chosen = candidates[0]
+        if len(candidates) > 1:
+            print("（提示：当前默认使用企业账号 %s；如需切换可加 --vid <账号ID>）" % chosen[1])
+        return chosen[2]
+
+    acc = wecom_paths.pick_account(None, prefer_keys=load_keys(root_base))
+    return os.path.join(root_base, acc.vid)
+
+
+# ================================================================== 路由分发与通用查询子命令
+
+def cmd_doctor(args) -> int:
+    return _wecom_doctor(args) if args.platform == "wecom" else _wx_doctor(args)
+
+
+def cmd_key(args) -> int:
+    return _wecom_key(args) if args.platform == "wecom" else _wx_key(args)
+
+
+def cmd_decrypt(args) -> int:
+    return _wecom_decrypt(args) if args.platform == "wecom" else _wx_decrypt(args)
+
+
+def cmd_export(args) -> int:
+    return _wecom_export(args) if args.platform == "wecom" else _wx_export(args)
+
+
+def cmd_run(args) -> int:
+    return _wecom_run(args) if args.platform == "wecom" else _wx_run(args)
+
+
 def cmd_search(args) -> int:
-    base = workdir(args.workdir)
+    base = _resolve_archive_base(args)
     adb = os.path.join(base, "archive.db")
     if not os.path.exists(adb):
-        print("还没有归档，先运行 python3 -m wxarchive run")
+        hint = "python3 -m wxarchive -p wecom run" if args.platform == "wecom" else "python3 -m wxarchive run"
+        print("还没有归档（%s），先运行 %s" % (adb, hint))
         return 1
     con = sqlite3.connect(adb)
     con.row_factory = sqlite3.Row
@@ -270,6 +584,7 @@ def cmd_search(args) -> int:
                            " sender_name, is_self, kind, text, media_path from messages"
                            " where text like ? order by ts desc limit ?",
                            ("%%%s%%" % args.keyword, args.limit)).fetchall()
+    con.close()
     for r in rows:
         who = "我" if r["is_self"] else (r["sender_name"] or "")
         print("[%s] %s · %s：%s" % (r["time"], r["talker_name"], who,
@@ -281,56 +596,114 @@ def cmd_search(args) -> int:
 
 
 def cmd_list(args) -> int:
-    base = workdir(args.workdir)
+    base = _resolve_archive_base(args)
     adb = os.path.join(base, "archive.db")
     if not os.path.exists(adb):
-        print("还没有归档，先运行 python3 -m wxarchive run")
+        hint = "python3 -m wxarchive -p wecom run" if args.platform == "wecom" else "python3 -m wxarchive run"
+        print("还没有归档（%s），先运行 %s" % (adb, hint))
         return 1
     con = sqlite3.connect(adb)
     for talker, name, cnt, first, last in con.execute(
             "select talker,name,msg_count,first_ts,last_ts from sessions order by last_ts desc"):
-        print("%-28s %-16s %5d 条  %s ~ %s" % (
-            (name or talker)[:26], talker[:16], cnt,
+        print("%-28s %-20s %5d 条  %s ~ %s" % (
+            (name or talker)[:26], talker[:20], cnt,
             time.strftime("%Y-%m-%d", time.localtime(first)),
             time.strftime("%Y-%m-%d", time.localtime(last))))
+    con.close()
     return 0
 
 
-# ------------------------------------------------------------------ 参数
+def cmd_md(args) -> int:
+    base = _resolve_archive_base(args)
+    adb = os.path.join(base, "archive.db")
+    if not os.path.exists(adb):
+        hint = "python3 -m wxarchive -p wecom run" if args.platform == "wecom" else "python3 -m wxarchive run"
+        print("还没有归档（%s），先运行 %s" % (adb, hint))
+        return 1
+    out = args.out
+    if not out:
+        tag = (args.talker or "all").replace("/", "_")[:24]
+        out = os.path.join(base, "md_exports", "%s_%s" % (tag, time.strftime("%Y%m%d_%H%M%S")))
+    res = archive_mod.export_segment_markdown(
+        adb, base, out,
+        talker=args.talker,
+        date_from=args.date_from,
+        date_to=args.date_to,
+        keyword=args.keyword,
+        copy_media=not args.no_copy_media,
+    )
+    print("导出成功：%s（%d 条消息，%d 个媒体文件）" % (res["md"], res["messages"], res["media"]))
+    if res["media_dir"]:
+        print("媒体目录：%s" % res["media_dir"])
+    return 0
+
+
+# ------------------------------------------------------------------ 参数构建
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="wxarchive", description="微信聊天记录本地归档（macOS 4.x）")
-    p.add_argument("--workdir", "-w", help="工作目录（默认 ./wxarchive_data）")
-    p.add_argument("--wxid", help="指定账号（默认自动选择）")
+    p = argparse.ArgumentParser(
+        prog="wxarchive",
+        description="微信 (4.x) 与企业微信 (5.x) 聊天记录本地归档（macOS）",
+    )
+    p.add_argument(
+        "--platform", "-p",
+        choices=("wechat", "wecom"),
+        default="wechat",
+        help="目标客户端：wechat（个人微信，默认）或 wecom（企业微信）",
+    )
+    p.add_argument(
+        "--workdir", "-w",
+        help="工作目录（wechat 默认 ./wxarchive_data；wecom 默认 ./wecom_data）",
+    )
+    p.add_argument(
+        "--wxid", "--vid",
+        dest="wxid",
+        help="指定个人微信 wxid 或企业微信账号 vid（默认自动选择主账号）",
+    )
     sub = p.add_subparsers(dest="cmd", required=True)
 
     for name, fn, help_text in [
         ("run", cmd_run, "全流程：取密钥 → 解密 → 媒体 → 入库 → 生成界面"),
-        ("doctor", cmd_doctor, "环境与数据自检"),
-        ("key", cmd_key, "只抓数据库密钥"),
-        ("decrypt", cmd_decrypt, "只解密数据库"),
-        ("export", cmd_export, "只做媒体解码 / 入库 / 生成界面"),
-        ("list", cmd_list, "列出会话"),
+        ("doctor", cmd_doctor, "环境与多账号数据自检"),
+        ("key", cmd_key, "提取并缓存数据库密钥"),
+        ("decrypt", cmd_decrypt, "解密数据库（含 WAL 合并）"),
+        ("export", cmd_export, "媒体匹配 / 归一化入库 / 生成界面"),
+        ("list", cmd_list, "列出已归档会话"),
     ]:
         sp = sub.add_parser(name, help=help_text)
         sp.set_defaults(func=fn)
 
-    sp = sub.add_parser("search", help="全文检索")
+    sp = sub.add_parser("search", help="中文全文检索")
     sp.add_argument("keyword")
     sp.add_argument("--limit", type=int, default=30)
     sp.set_defaults(func=cmd_search)
 
+    sp = sub.add_parser("md", help="按会话/时间段导出带图片与媒体的 Markdown")
+    sp.add_argument("--talker", "-t", help="会话名称或 ID（支持模糊匹配）")
+    sp.add_argument("--from", dest="date_from", help="起始时间（YYYY-MM-DD 或 YYYY-MM-DD HH:MM）")
+    sp.add_argument("--to", dest="date_to", help="结束时间（YYYY-MM-DD 或 YYYY-MM-DD HH:MM）")
+    sp.add_argument("--keyword", "-k", help="按关键词进一步过滤")
+    sp.add_argument("--out", "-o", help="输出目录或 .md 文件路径（默认生成独立打包目录）")
+    sp.add_argument("--no-copy-media", action="store_true", help="不拷贝媒体文件，直接引用原绝对路径")
+    sp.set_defaults(func=cmd_md)
+
     # run/key 的额外参数
     for name in ("run", "key"):
         sp = sub._name_parser_map[name]
-        sp.add_argument("--seconds", type=int, default=45, help="断点等待秒数")
-        sp.add_argument("--no-restart", action="store_true", help="不重启微信（微信已打开库时抓不到）")
-    sub._name_parser_map["run"].add_argument("--no-capture", action="store_true",
-                                            help="不用抓密钥，只用缓存里的")
+        sp.add_argument("--seconds", type=int, default=45, help="断点等待秒数（个人微信抓密钥用）")
+        sp.add_argument("--no-restart", action="store_true", help="不重启客户端")
+    sub._name_parser_map["run"].add_argument(
+        "--no-capture", action="store_true", help="不提取新密钥，仅复用 keys.json 中的缓存",
+    )
+    for name in ("run", "decrypt", "export"):
+        sub._name_parser_map[name].add_argument(
+            "--all", action="store_true", help="（企业微信）批量同步所有已缓存密钥的企业账号",
+        )
     for name in ("run", "export"):
         sub._name_parser_map[name].add_argument(
             "--max-media-mb", type=int, default=50,
-            help="单个文件/视频超过这个体积就只记路径不拷贝（默认 50MB）")
+            help="单个文件/视频超过该体积只记路径不拷贝（默认 50MB）",
+        )
     return p
 
 

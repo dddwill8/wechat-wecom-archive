@@ -1,0 +1,14 @@
+# 虚拟环境与编译缓存
+.venv/
+__pycache__/
+*.py[cod]
+.DS_Store
+
+# 个人微信与企业微信敏感归档产物（含密钥、解密库、聊天记录与媒体）
+wxarchive_data/
+wecom_data/
+out_*/
+*keys*.json
+*.db
+*.db-wal
+*.db-shm
