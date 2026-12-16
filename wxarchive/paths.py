@@ -100,9 +100,28 @@ class Account:
         return username in (self.wxid, self.wxid_clean)
 
     # ---- 关键文件 ----
+    def message_dbs(self) -> List[str]:
+        """按分片整数序号升序返回全部主消息库 message_<k>.db。"""
+        msg_dir = os.path.join(self.db_storage, "message")
+        if not os.path.isdir(msg_dir):
+            return []
+        shards = []
+        for fname in os.listdir(msg_dir):
+            m = re.match(r"^message_(\d+)\.db$", fname)
+            if m:
+                fpath = os.path.join(msg_dir, fname)
+                if os.path.isfile(fpath):
+                    shards.append((int(m.group(1)), fpath))
+        shards.sort(key=lambda x: x[0])
+        return [p for _, p in shards]
+
     @property
     def message_db(self) -> str:
-        return os.path.join(self.db_storage, "message", "message_0.db")
+        default = os.path.join(self.db_storage, "message", "message_0.db")
+        if os.path.exists(default):
+            return default
+        dbs = self.message_dbs()
+        return dbs[0] if dbs else default
 
     @property
     def contact_db(self) -> str:

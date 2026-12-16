@@ -266,101 +266,195 @@ class Builder:
 
         _walk(rec)
 
+    # ---------------------------------------------------------------- FTS & 名称同步
+    def _update_fts_row(self, msg_rowid: int, uid: str, fts_text: str, talker_name: str) -> None:
+        row = self.cur.execute(
+            "select uid from msg_fts where rowid=?", (msg_rowid,)
+        ).fetchone()
+        if row and row[0] == uid:
+            self.cur.execute("delete from msg_fts where rowid=?", (msg_rowid,))
+        else:
+            # 兼容旧库无对齐 rowid 时回退 uid 清理
+            self.cur.execute("delete from msg_fts where uid=?", (uid,))
+        self.cur.execute(
+            "insert into msg_fts(rowid, text, talker_name, uid) values(?,?,?,?)",
+            (msg_rowid, fts_text, talker_name, uid),
+        )
+
+    def _sync_talker_names(self) -> None:
+        """通讯录有更新时，同步刷新历史消息与 msg_fts 中仍为旧名的 talker_name。"""
+        stale = []
+        for talker, old_name in self.cur.execute(
+            "select distinct talker, talker_name from messages"
+        ).fetchall():
+            new_name = self.names.get(talker)
+            if new_name and new_name != (old_name or ""):
+                stale.append((talker, new_name))
+        for talker, new_name in stale:
+            rows = self.cur.execute(
+                "select rowid, uid, text, quoted from messages"
+                " where talker=? and (talker_name is null or talker_name != ?)",
+                (talker, new_name),
+            ).fetchall()
+            for msg_rowid, uid, mtext, mquoted in rows:
+                fts_text = (mtext or "") + ("\n" + mquoted if mquoted else "")
+                self._update_fts_row(msg_rowid, uid, fts_text, new_name)
+            self.cur.execute(
+                "update messages set talker_name=? where talker=? and (talker_name is null or talker_name != ?)",
+                (new_name, talker, new_name),
+            )
+
+    def _rebuild_sessions(self) -> None:
+        latest_names: Dict[str, str] = {}
+        for talker, tname in self.cur.execute(
+            "select talker, talker_name from messages"
+            " where talker_name is not null and talker_name != '' and talker_name != talker"
+            " order by ts desc, rowid desc"
+        ):
+            if talker not in latest_names:
+                latest_names[talker] = tname
+        agg = self.cur.execute(
+            "select talker, count(*), min(ts), max(ts) from messages group by talker"
+        ).fetchall()
+        for talker, cnt, first_ts, last_ts in agg:
+            name = self.names.get(talker) or latest_names.get(talker) or talker
+            self.cur.execute(
+                "insert or replace into sessions(talker,name,msg_count,first_ts,last_ts)"
+                " values(?,?,?,?,?)",
+                (talker, name, cnt, first_ts, last_ts),
+            )
+
     # ---------------------------------------------------------------- 主流程
     def run(self, verbose: bool = True) -> Dict:
         self.load_contacts()
         self.load_talkers()
-        msg_db = os.path.join(self.dec, "message", "message_0.db")
-        if not os.path.exists(msg_db):
-            raise SystemExit("找不到解密后的 message_0.db：%s" % msg_db)
-        src = sqlite3.connect(msg_db)
-        s = src.cursor()
+        msg_dir = os.path.join(self.dec, "message")
+        shards: List[Tuple[int, str]] = []
+        if os.path.isdir(msg_dir):
+            for fname in os.listdir(msg_dir):
+                m = re.match(r"^message_(\d+)\.db$", fname)
+                if m:
+                    fpath = os.path.join(msg_dir, fname)
+                    if os.path.isfile(fpath):
+                        shards.append((int(m.group(1)), fpath))
+        shards.sort(key=lambda x: x[0])
+        if not shards:
+            raise SystemExit("找不到解密后的消息库（message_*.db）：%s" % msg_dir)
 
-        try:
-            for rowid, user_name in s.execute("select rowid, user_name from Name2Id"):
-                self.name2id[rowid] = user_name
-        except Exception:  # noqa: BLE001
-            pass
+        existing: Dict[str, Tuple[int, str, str, str]] = {}
+        for rowid, uid, kind, text, tname in self.cur.execute(
+            "select rowid, uid, kind, text, talker_name from messages"
+        ):
+            existing[uid] = (rowid, kind or "", text or "", tname or "")
 
-        tables = [r[0] for r in s.execute(
-            "select name from sqlite_master where type='table' and name like 'Msg_%'")]
-        for table in tables:
-            md5 = table[4:]
-            talker = self.talker_by_md5.get(md5, md5)
-            talker_name = self.names.get(talker, talker)
+        for shard_idx, msg_db in shards:
+            src = sqlite3.connect(msg_db)
             try:
-                rows = s.execute(
-                    "select local_id, server_id, local_type, create_time, message_content,"
-                    " packed_info_data, WCDB_CT_message_content, real_sender_id"
-                    " from [%s] order by create_time" % table).fetchall()
-            except Exception as exc:  # noqa: BLE001
-                if verbose:
-                    print("  跳过 %s：%s" % (table, exc))
-                continue
+                s = src.cursor()
+                name2id: Dict[int, str] = {}
+                try:
+                    for rowid, user_name in s.execute("select rowid, user_name from Name2Id"):
+                        name2id[rowid] = user_name
+                except Exception:  # noqa: BLE001
+                    pass
+                self.name2id = name2id
 
-            for lid, server_id, ltype, ts, content, packed, ct, sender_id in rows:
-                text = unzstd(content) if ct == 4 else (
-                    content.decode("utf-8", "ignore") if isinstance(content, bytes) else (content or ""))
-                info = parser.parse(ltype, text, packed or b"")
-                uid = "%s:%s" % (table, lid)
-                sender = self.name2id.get(sender_id, "")
-                is_self = 1 if self.account.is_me(sender) else 0
-                sname = "我" if is_self else self.names.get(sender, sender or "")
+                tables = [r[0] for r in s.execute(
+                    "select name from sqlite_master where type='table' and name like 'Msg_%'")]
+                for table in tables:
+                    md5 = table[4:]
+                    talker = self.talker_by_md5.get(md5, md5)
+                    talker_name = self.names.get(talker, talker)
+                    src_table = table if shard_idx == 0 else ("m%d:%s" % (shard_idx, table))
+                    try:
+                        rows = s.execute(
+                            "select local_id, server_id, local_type, create_time, message_content,"
+                            " packed_info_data, WCDB_CT_message_content, real_sender_id"
+                            " from [%s] order by create_time" % table).fetchall()
+                    except Exception as exc:  # noqa: BLE001
+                        if verbose:
+                            print("  跳过 %s：%s" % (src_table, exc))
+                        continue
 
-                exists = self.cur.execute(
-                    "select kind, text from messages where uid=?", (uid,)).fetchone()
-                if exists:
-                    # 旧语音后来在微信里点过「转文字」时，增量同步顺便补齐正文
-                    if info["kind"] == "voice" and len(info["text"]) > len(exists[1] or ""):
-                        self.cur.execute("update messages set text=? where uid=?", (info["text"], uid))
-                        self.cur.execute("delete from msg_fts where uid=?", (uid,))
-                        self.cur.execute("insert into msg_fts(text,talker_name,uid) values(?,?,?)",
-                                         (info["text"], talker_name, uid))
-                    self.stats["dup"] += 1
-                    continue
+                    for lid, server_id, ltype, ts, content, packed, ct, sender_id in rows:
+                        text = unzstd(content) if ct == 4 else (
+                            content.decode("utf-8", "ignore") if isinstance(content, bytes) else (content or ""))
+                        info = parser.parse(ltype, text, packed or b"")
+                        uid = ("%s:%s" % (table, lid)) if shard_idx == 0 else ("m%d:%s:%s" % (shard_idx, table, lid))
+                        sender = name2id.get(sender_id, "")
+                        is_self = 1 if self.account.is_me(sender) else 0
+                        sname = "我" if is_self else self.names.get(sender, sender or "")
 
-                media_path, media_src = "", ""
-                extra_json = ""
-                if info["kind"] == "image":
-                    media_path, media_src = self._save_image(uid, talker, ts, packed or b"", info["md5"])
-                elif info["kind"] == "video":
-                    media_path, media_src = self._save_video(uid, ts, info["md5"], packed or b"")
-                elif info["kind"] == "file":
-                    media_path, media_src = self._save_file(uid, ts, info["title"])
-                elif info["kind"] == "record" and info.get("record"):
-                    self._resolve_record_media(uid, md5, lid, ts, packed or b"", info["record"])
-                    extra_json = json.dumps(info["record"], ensure_ascii=False)
-                if media_path:
-                    self.stats["media_ok"] += 1
-                elif info["kind"] in ("image", "video", "file"):
-                    self.stats["media_miss"] += 1
+                        exists = existing.get(uid)
+                        if exists:
+                            msg_rowid, old_kind, old_text, _old_tname = exists
+                            # 旧语音后来在微信里点过「转文字」时，增量同步顺便补齐正文
+                            if info["kind"] == "voice" and len(info["text"]) > len(old_text):
+                                self.cur.execute("update messages set text=? where uid=?", (info["text"], uid))
+                                fts_text = info["text"] + ("\n" + info["quoted"] if info.get("quoted") else "")
+                                self._update_fts_row(msg_rowid, uid, fts_text, talker_name)
+                                existing[uid] = (msg_rowid, old_kind, info["text"], talker_name)
+                            self.stats["dup"] += 1
+                            continue
 
-                self.cur.execute(
-                    "insert or replace into messages(uid,talker,talker_name,sender,sender_name,"
-                    "is_self,ts,local_type,kind,text,url,quoted,media_path,media_kind,src_table,extra)"
-                    " values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (uid, talker, talker_name, sender, sname, is_self, ts, ltype,
-                     info["kind"], info["text"], info["url"], info["quoted"],
-                     media_path or "", info["kind"] if media_path else "", table, extra_json))
-                fts_text = info["text"] + ("\n" + info["quoted"] if info.get("quoted") else "")
-                self.cur.execute("insert into msg_fts(text,talker_name,uid) values(?,?,?)",
-                                 (fts_text, talker_name, uid))
-                if media_path:
-                    self.cur.execute(
-                        "insert or replace into media(id,uid,kind,name,src,out,size,status)"
-                        " values(?,?,?,?,?,?,?,?)",
-                        (uid, uid, info["kind"], os.path.basename(media_path),
-                         media_src, media_path,
-                         os.path.getsize(os.path.join(self.out_dir, media_path))
-                         if os.path.exists(os.path.join(self.out_dir, media_path)) else 0,
-                         "ok"))
-                self.stats["new"] += 1
-        src.close()
+                        media_path, media_src = "", ""
+                        extra_json = ""
+                        if info["kind"] == "image":
+                            media_path, media_src = self._save_image(uid, talker, ts, packed or b"", info["md5"])
+                        elif info["kind"] == "video":
+                            media_path, media_src = self._save_video(uid, ts, info["md5"], packed or b"")
+                        elif info["kind"] == "file":
+                            media_path, media_src = self._save_file(uid, ts, info["title"])
+                        elif info["kind"] == "record" and info.get("record"):
+                            self._resolve_record_media(uid, md5, lid, ts, packed or b"", info["record"])
+                            extra_json = json.dumps(info["record"], ensure_ascii=False)
 
-        self.cur.execute("""
-            insert or replace into sessions(talker,name,msg_count,first_ts,last_ts)
-            select talker, max(talker_name), count(*), min(ts), max(ts)
-            from messages group by talker""")
+                        is_media_kind = info["kind"] in ("image", "video", "file")
+                        media_kind = info["kind"] if is_media_kind else ""
+
+                        self.cur.execute(
+                            "insert or replace into messages(uid,talker,talker_name,sender,sender_name,"
+                            "is_self,ts,local_type,kind,text,url,quoted,media_path,media_kind,src_table,extra)"
+                            " values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                            (uid, talker, talker_name, sender, sname, is_self, ts, ltype,
+                             info["kind"], info["text"], info["url"], info["quoted"],
+                             media_path or "", media_kind, src_table, extra_json))
+                        msg_rowid = self.cur.lastrowid
+                        fts_text = info["text"] + ("\n" + info["quoted"] if info.get("quoted") else "")
+                        self.cur.execute(
+                            "insert into msg_fts(rowid,text,talker_name,uid) values(?,?,?,?)",
+                            (msg_rowid, fts_text, talker_name, uid))
+                        existing[uid] = (msg_rowid, info["kind"], info["text"], talker_name)
+
+                        if is_media_kind:
+                            if media_path:
+                                self.stats["media_ok"] += 1
+                                m_status = "ok"
+                                m_name = os.path.basename(media_path)
+                                m_out = media_path
+                                abs_out = os.path.join(self.out_dir, media_path)
+                                m_size = os.path.getsize(abs_out) if os.path.exists(abs_out) else 0
+                            elif media_src:
+                                m_status = "skipped"
+                                m_name = os.path.basename(media_src)
+                                m_out = ""
+                                m_size = os.path.getsize(media_src) if os.path.exists(media_src) else 0
+                            else:
+                                self.stats["media_miss"] += 1
+                                m_status = "missing"
+                                m_name = info.get("title") or ""
+                                m_out = ""
+                                m_size = 0
+                            self.cur.execute(
+                                "insert or replace into media(id,uid,kind,name,src,out,size,status)"
+                                " values(?,?,?,?,?,?,?,?)",
+                                (uid, uid, info["kind"], m_name, media_src, m_out, m_size, m_status))
+                        self.stats["new"] += 1
+            finally:
+                src.close()
+
+        self._sync_talker_names()
+        self._rebuild_sessions()
         self.cur.execute("insert or replace into meta(k,v) values('wxid',?)", (self.account.wxid,))
         self.cur.execute("insert or replace into meta(k,v) values('built_at',?)",
                          (datetime.datetime.now().isoformat(timespec="seconds"),))
@@ -407,8 +501,8 @@ class Builder:
                     datetime.datetime.fromtimestamp(first).strftime("%Y-%m-%d"),
                     datetime.datetime.fromtimestamp(last).strftime("%Y-%m-%d")))
                 prev_day = None
-                for ts, sender, is_self, kind, text, url, mpath in self.con.execute(
-                        "select ts,sender_name,is_self,kind,text,url,media_path from messages"
+                for ts, sender, is_self, kind, text, url, quoted, mpath in self.con.execute(
+                        "select ts,sender_name,is_self,kind,text,url,quoted,media_path from messages"
                         " where talker=? order by ts", (talker,)):
                     day = datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
                     if day != prev_day:
@@ -416,8 +510,11 @@ class Builder:
                         prev_day = day
                     when = datetime.datetime.fromtimestamp(ts).strftime("%H:%M")
                     who = "我" if is_self else (sender or "对方")
-                    line = "- `%s` **%s**：%s" % (when, who, text.replace("\n", " "))
-                    if url and url not in text:
+                    text_safe = text or ""
+                    line = "- `%s` **%s**：%s" % (when, who, text_safe.replace("\n", " "))
+                    if quoted:
+                        line += "（引用：%s）" % quoted.replace("\n", " ")
+                    if url and url not in text_safe:
                         line += " <%s>" % url
                     if mpath:
                         line += " → `%s`" % mpath
@@ -530,8 +627,9 @@ def export_segment_markdown(
         where.append("ts <= ?")
         params.append(ts_to)
     if keyword:
-        where.append("(text like ? or url like ?)")
-        params.extend(["%%%s%%" % keyword, "%%%s%%" % keyword])
+        where.append("(text like ? or url like ? or quoted like ?)")
+        kw_pat = "%%%s%%" % keyword
+        params.extend([kw_pat, kw_pat, kw_pat])
 
     sql = ("select uid,talker,talker_name,sender_name,is_self,ts,kind,text,url,quoted,media_path"
            + (",extra" if has_extra else ",'' as extra")
