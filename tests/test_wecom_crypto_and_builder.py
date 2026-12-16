@@ -969,10 +969,23 @@ class WeComBuilderDedupAndHealTest(unittest.TestCase):
             dec_dir = os.path.join(tmp, "dec")
             out_dir = os.path.join(tmp, "out")
             os.makedirs(os.path.join(out_dir, "media"), exist_ok=True)
-            data_msg, _, _ = self._init_dec_dirs(dec_dir)
+            data_msg, prof_msg, _ = self._init_dec_dirs(dec_dir)
             dcon = self._create_msg_table(data_msg)
             dcon.commit()
             dcon.close()
+            # 构造双库基线 Info.db：同指纹含 1 条已同步 svr:500 与 1 条未同步 prof:11（共 2 条）
+            # 主库已有 1 条 svr:500 -> expected_prof = 2 - 1 = 1，从而清理 1 条冗余 prof:10 并保留 prof:11
+            pcon = self._create_msg_table(prof_msg)
+            pcon.execute(
+                "INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)",
+                (10, "500", "R:1", "u1", 1700000100, 7, "[图片]", ""),
+            )
+            pcon.execute(
+                "INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)",
+                (11, "", "R:1", "u1", 1700000100, 7, "[图片]", ""),
+            )
+            pcon.commit()
+            pcon.close()
 
             # 预置存量重复库：1 条 svr 缺失媒体 + 2 条同指纹 prof（其中 1 条有本地媒体）
             archive_db = os.path.join(out_dir, "archive.db")
@@ -1239,29 +1252,31 @@ class WeComBuilderDedupAndHealTest(unittest.TestCase):
             dcon.close()
 
             b1 = wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db)
-            b1.run()
+            st1 = b1.run()
             b1.close()
+            self.assertEqual(st1["upgraded"], 1)
+            self.assertEqual(st1["new"], 6)
 
             acon = sqlite3.connect(archive_db)
             uids = [r[0] for r in acon.execute("SELECT uid FROM messages ORDER BY uid").fetchall()]
             fts_uids = [r[0] for r in acon.execute("SELECT uid FROM msg_fts ORDER BY uid").fetchall()]
             self.assertEqual(len(uids), 7)
             self.assertNotIn("wecom:R:1:svr:-1", uids)
-            self.assertIn("wecom:data:R:1:10", uids)
-            self.assertIn("wecom:data:R:2:11", uids)
-            self.assertIn("wecom:data:R:3:12", uids)
-            self.assertIn("wecom:data:R:2:13", uids)
-            self.assertIn("wecom:data:R:3:14", uids)
-            self.assertIn("wecom:data:R:3:15", uids)
+            self.assertIn("wecom:data:message_table:R:1:10", uids)
+            self.assertIn("wecom:data:message_table:R:2:11", uids)
+            self.assertIn("wecom:data:message_table:R:3:12", uids)
+            self.assertIn("wecom:data:message_table:R:2:13", uids)
+            self.assertIn("wecom:data:message_table:R:3:14", uids)
+            self.assertIn("wecom:data:message_table:R:3:15", uids)
             self.assertIn("wecom:R:1:svr:8888", uids)
             self.assertEqual(uids, fts_uids)
             # 原地升级保留既有本地 media_path 与 media 表记录
             upgraded_mp = acon.execute(
-                "SELECT media_path FROM messages WHERE uid='wecom:data:R:1:10'"
+                "SELECT media_path FROM messages WHERE uid='wecom:data:message_table:R:1:10'"
             ).fetchone()[0]
             self.assertEqual(upgraded_mp, local_img)
             m_row = acon.execute(
-                "SELECT status, out FROM media WHERE uid='wecom:data:R:1:10'"
+                "SELECT status, out FROM media WHERE uid='wecom:data:message_table:R:1:10'"
             ).fetchone()
             self.assertEqual(m_row, ("ok", local_img))
             acon.close()
@@ -1331,10 +1346,17 @@ class WeComBuilderDedupAndHealTest(unittest.TestCase):
             dec_dir = os.path.join(tmp, "dec")
             out_dir = os.path.join(tmp, "out")
             os.makedirs(out_dir, exist_ok=True)
-            data_msg, _, _ = self._init_dec_dirs(dec_dir)
+            data_msg, prof_msg, _ = self._init_dec_dirs(dec_dir)
             dcon = self._create_msg_table(data_msg)
             dcon.commit()
             dcon.close()
+            pcon = self._create_msg_table(prof_msg)
+            pcon.execute(
+                "INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)",
+                (10, "600", "R:1", "u1", 1700000300, 2, "重复消息", ""),
+            )
+            pcon.commit()
+            pcon.close()
 
             archive_db = os.path.join(out_dir, "archive.db")
             b_init = wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db)
@@ -1795,3 +1817,517 @@ class WeComBuilderDedupAndHealTest(unittest.TestCase):
             finally:
                 lock_con.execute("ROLLBACK")
                 lock_con.close()
+
+    def test_crit3_same_second_fp_budget_order_and_idempotency(self):
+        """CRIT-3：同秒同指纹正序/乱序不丢消息、命中 wecom:prof:* 不扣预算、多轮增量幂等且 FTS 对齐。"""
+        for order_name, prof_rows in [
+            (
+                "svr_first",
+                [
+                    (1, "101", "R:1", "2001", 1700000000, 2, "同秒消息"),
+                    (2, "", "R:1", "2001", 1700000000, 2, "同秒消息"),
+                ],
+            ),
+            (
+                "no_svr_first_out_of_order",
+                [
+                    (2, "", "R:1", "2001", 1700000000, 2, "同秒消息"),
+                    (1, "101", "R:1", "2001", 1700000000, 2, "同秒消息"),
+                ],
+            ),
+        ]:
+            with self.subTest(order=order_name), tempfile.TemporaryDirectory() as tmp:
+                acc = self._make_account(tmp)
+                dec_dir = os.path.join(tmp, "dec")
+                out_dir = os.path.join(tmp, "out")
+                os.makedirs(out_dir, exist_ok=True)
+                data_msg, prof_msg, _ = self._init_dec_dirs(dec_dir)
+                archive_db = os.path.join(out_dir, "archive.db")
+
+                dcon = self._create_msg_table(data_msg)
+                dcon.execute(
+                    "INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)",
+                    (10, "101", "R:1", "2001", 1700000000, 2, "同秒消息", ""),
+                )
+                dcon.commit()
+                dcon.close()
+
+                pcon = self._create_msg_table(prof_msg)
+                for mid, svrid, cid, sid, ts, ct, txt in prof_rows:
+                    pcon.execute(
+                        "INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)",
+                        (mid, svrid, cid, sid, ts, ct, txt, ""),
+                    )
+                pcon.commit()
+                pcon.close()
+
+                b1 = wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db)
+                st1 = b1.run()
+                b1.close()
+                self.assertEqual(st1["new"], 2)
+
+                acon = sqlite3.connect(archive_db)
+                uids1 = [r[0] for r in acon.execute("SELECT uid FROM messages ORDER BY uid").fetchall()]
+                fts1 = [r[0] for r in acon.execute("SELECT uid FROM msg_fts ORDER BY uid").fetchall()]
+                acon.close()
+                self.assertEqual(len(uids1), 2)
+                self.assertEqual(uids1, fts1)
+                self.assertIn("wecom:R:1:svr:101", uids1)
+                self.assertIn("wecom:prof:message_table:R:1:2", uids1)
+
+                # 重跑完全幂等
+                b2 = wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db)
+                st2 = b2.run()
+                b2.close()
+                self.assertEqual(st2["new"], 0)
+                self.assertEqual(st2["upgraded"], 0)
+
+                acon = sqlite3.connect(archive_db)
+                uids2 = [r[0] for r in acon.execute("SELECT uid FROM messages ORDER BY uid").fetchall()]
+                fts2 = [r[0] for r in acon.execute("SELECT uid FROM msg_fts ORDER BY uid").fetchall()]
+                acon.close()
+                self.assertEqual(uids2, uids1)
+                self.assertEqual(fts2, uids1)
+
+        # 命中已有 wecom:prof:* UID 时不扣减主库预算、不放行重复行 + 多轮增量（先 prof 后 data 再重跑）
+        with tempfile.TemporaryDirectory() as tmp:
+            acc = self._make_account(tmp)
+            dec_dir = os.path.join(tmp, "dec")
+            out_dir = os.path.join(tmp, "out")
+            os.makedirs(out_dir, exist_ok=True)
+            data_msg, prof_msg, _ = self._init_dec_dirs(dec_dir)
+            archive_db = os.path.join(out_dir, "archive.db")
+
+            # 第 1 轮：仅 prof，含 2 条同秒同内容无 svrid 消息
+            pcon = self._create_msg_table(prof_msg)
+            pcon.execute(
+                "INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)",
+                (1, "", "R:1", "2001", 1700000500, 2, "重复内容", ""),
+            )
+            pcon.execute(
+                "INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)",
+                (2, "", "R:1", "2001", 1700000500, 2, "重复内容", ""),
+            )
+            pcon.commit()
+            pcon.close()
+
+            b_p1 = wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db)
+            st_p1 = b_p1.run()
+            b_p1.close()
+            self.assertEqual(st_p1["new"], 2)
+
+            # 第 2 轮：其中 1 条同步到 data（svrid=201），Info.db 仍保留 2 条无 svrid（其中 id=2 已在 archive.db，id=1 已升级为 svr:201）
+            dcon = self._create_msg_table(data_msg)
+            dcon.execute(
+                "INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)",
+                (100, "201", "R:1", "2001", 1700000500, 2, "重复内容", ""),
+            )
+            dcon.commit()
+            dcon.close()
+
+            b_p2 = wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db)
+            st_p2 = b_p2.run()
+            b_p2.close()
+            self.assertEqual(st_p2["upgraded"], 1)
+            self.assertEqual(st_p2["new"], 0)
+
+            # 第 3 轮：再重跑 100% 幂等且 msg_fts 对齐
+            b_p3 = wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db)
+            st_p3 = b_p3.run()
+            b_p3.close()
+            self.assertEqual(st_p3["new"], 0)
+            self.assertEqual(st_p3["upgraded"], 0)
+
+            acon = sqlite3.connect(archive_db)
+            uids = [r[0] for r in acon.execute("SELECT uid FROM messages ORDER BY uid").fetchall()]
+            fts_uids = [r[0] for r in acon.execute("SELECT uid FROM msg_fts ORDER BY uid").fetchall()]
+            acon.close()
+            self.assertEqual(uids, ["wecom:R:1:svr:201", "wecom:prof:message_table:R:1:2"])
+            self.assertEqual(fts_uids, uids)
+
+    def test_crit3_heal_guards_no_info_db_and_bad_svr(self):
+        """CRIT-3：无 Info.db 重跑不误删未同步 prof；非法 svr:-1 不误删同指纹 prof。"""
+        # 场景 A：无 Info.db 仅跑 data -> 存量 prof:2 不被误删
+        with tempfile.TemporaryDirectory() as tmp:
+            acc = self._make_account(tmp)
+            dec_dir = os.path.join(tmp, "dec")
+            out_dir = os.path.join(tmp, "out")
+            os.makedirs(out_dir, exist_ok=True)
+            data_msg, _, _ = self._init_dec_dirs(dec_dir)
+            archive_db = os.path.join(out_dir, "archive.db")
+
+            dcon = self._create_msg_table(data_msg)
+            dcon.execute(
+                "INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)",
+                (1, "101", "R:1", "2001", 1700000100, 2, "同秒文本", ""),
+            )
+            dcon.commit()
+            dcon.close()
+
+            b_init = wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db)
+            for uid in ("wecom:R:1:svr:101", "wecom:prof:R:1:2"):
+                b_init.cur.execute(
+                    "INSERT INTO messages(uid, talker, talker_name, sender, sender_name,"
+                    " is_self, ts, local_type, kind, text, url, quoted, media_path, media_kind, src_table, extra)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (uid, "R:1", "R:1", "2001", "2001", 0, 1700000100, 2, "text", "同秒文本", "", "", "", "", "test", ""),
+                )
+                b_init.cur.execute(
+                    "INSERT INTO msg_fts(text, talker_name, uid) VALUES(?,?,?)",
+                    ("同秒文本", "R:1", uid),
+                )
+            b_init.close()
+
+            b_run = wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db)
+            b_run.run()
+            b_run.close()
+
+            acon = sqlite3.connect(archive_db)
+            uids = {r[0] for r in acon.execute("SELECT uid FROM messages").fetchall()}
+            acon.close()
+            self.assertEqual(uids, {"wecom:R:1:svr:101", "wecom:prof:R:1:2"})
+
+        # 场景 B：存量非法 svr:-1 + 同指纹 prof:2，提供 Info.db 重跑 -> prof:2 不被 bad_svr 误删
+        with tempfile.TemporaryDirectory() as tmp:
+            acc = self._make_account(tmp)
+            dec_dir = os.path.join(tmp, "dec")
+            out_dir = os.path.join(tmp, "out")
+            os.makedirs(out_dir, exist_ok=True)
+            data_msg, prof_msg, _ = self._init_dec_dirs(dec_dir)
+            archive_db = os.path.join(out_dir, "archive.db")
+
+            dcon = self._create_msg_table(data_msg)
+            dcon.commit()
+            dcon.close()
+            pcon = self._create_msg_table(prof_msg)
+            pcon.commit()
+            pcon.close()
+
+            b_init = wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db)
+            for uid in ("wecom:R:1:svr:-1", "wecom:prof:R:1:2"):
+                b_init.cur.execute(
+                    "INSERT INTO messages(uid, talker, talker_name, sender, sender_name,"
+                    " is_self, ts, local_type, kind, text, url, quoted, media_path, media_kind, src_table, extra)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (uid, "R:1", "R:1", "2001", "2001", 0, 1700000100, 2, "text", "负一碰撞", "", "", "", "", "test", ""),
+                )
+                b_init.cur.execute(
+                    "INSERT INTO msg_fts(text, talker_name, uid) VALUES(?,?,?)",
+                    ("负一碰撞", "R:1", uid),
+                )
+            b_init.close()
+
+            b_run = wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db)
+            b_run.run()
+            b_run.close()
+
+            acon = sqlite3.connect(archive_db)
+            uids = {r[0] for r in acon.execute("SELECT uid FROM messages").fetchall()}
+            acon.close()
+            self.assertIn("wecom:prof:R:1:2", uids)
+
+    def test_med2_cross_session_svrid_isolation_and_no_cross_media_backfill(self):
+        """MED-2：跨会话同 svrid 两会话完整入库且私密附件绝不跨会话错回填。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            acc = self._make_account(tmp)
+            dec_dir = os.path.join(tmp, "dec")
+            out_dir = os.path.join(tmp, "out")
+            os.makedirs(out_dir, exist_ok=True)
+            data_msg, prof_msg, _ = self._init_dec_dirs(dec_dir)
+            archive_db = os.path.join(out_dir, "archive.db")
+
+            img_dir = os.path.join(acc.profile_dir, "Caches", "Images", "2023-11")
+            os.makedirs(img_dir, exist_ok=True)
+            secret_bytes = b"\xff\xd8\xff\xe0" + b"SECRET_R200" * 20
+            secret_md5 = hashlib.md5(secret_bytes).hexdigest()
+            Path(os.path.join(img_dir, secret_md5 + ".jpg")).write_bytes(secret_bytes)
+
+            # data 中会话 R:100 有 svrid=777 的缺图消息
+            dcon = self._create_msg_table(data_msg)
+            dcon.execute(
+                "INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)",
+                (1, "777", "R:100", "2001", 1700000100, 14, b"\x00\x01" + ("e" * 32).encode("ascii"), ""),
+            )
+            dcon.commit()
+            dcon.close()
+
+            # prof 中会话 R:200 也有同 svrid=777 的私密图片消息（命中本地缓存）
+            pcon = self._create_msg_table(prof_msg)
+            pcon.execute(
+                "INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)",
+                (2, "777", "R:200", "2002", 1700000105, 14, b"\x00\x01" + secret_md5.encode("ascii"), ""),
+            )
+            pcon.commit()
+            pcon.close()
+
+            b1 = wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db)
+            st1 = b1.run()
+            b1.close()
+            self.assertEqual(st1["new"], 2)
+
+            acon = sqlite3.connect(archive_db)
+            rows = dict(acon.execute("SELECT uid, media_path FROM messages").fetchall())
+            acon.close()
+            self.assertIn("wecom:R:100:svr:777", rows)
+            self.assertIn("wecom:R:200:svr:777", rows)
+            # R:100 绝不被 R:200 的私密图片跨会话回填
+            self.assertEqual(rows["wecom:R:100:svr:777"], "")
+            self.assertTrue(rows["wecom:R:200:svr:777"])
+
+    def test_med2_multi_table_msgid_sentinels_and_legacy_uid_compat(self):
+        """MED-2：多消息表同 _msgid 与非正哨兵 -1/0/空串零碰撞；存量旧格式无 svrid UID 增量零重复。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            acc = self._make_account(tmp)
+            dec_dir = os.path.join(tmp, "dec")
+            out_dir = os.path.join(tmp, "out")
+            os.makedirs(out_dir, exist_ok=True)
+            data_msg, _, _ = self._init_dec_dirs(dec_dir)
+            archive_db = os.path.join(out_dir, "archive.db")
+
+            # 预置 1 条存量旧格式无 svrid UID（不带表名）：wecom:data:R:1:10
+            b_init = wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db)
+            b_init.cur.execute(
+                "INSERT INTO messages(uid, talker, talker_name, sender, sender_name,"
+                " is_self, ts, local_type, kind, text, url, quoted, media_path, media_kind, src_table, extra)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("wecom:data:R:1:10", "R:1", "R:1", "2001", "2001", 0, 1700000010, 2, "text", "旧表消息10", "", "", "", "", "data:MESSAGE_1", ""),
+            )
+            b_init.cur.execute(
+                "INSERT INTO msg_fts(text, talker_name, uid) VALUES(?,?,?)",
+                ("旧表消息10", "R:1", "wecom:data:R:1:10"),
+            )
+            b_init.close()
+
+            dcon = sqlite3.connect(data_msg)
+            for tbl in ("MESSAGE_1", "MESSAGE_2"):
+                dcon.execute(
+                    f'CREATE TABLE "{tbl}"('
+                    "message_id TEXT, server_id TEXT, conversation_id TEXT,"
+                    " sender_id TEXT, send_time INTEGER, content_type INTEGER, content TEXT, extra_content TEXT)"
+                )
+            # MESSAGE_1: msgid=10（应复用旧 UID）, -1, 0, ""
+            dcon.execute("INSERT INTO MESSAGE_1 VALUES('10', '', 'R:1', '2001', 1700000010, 2, '旧表消息10', '')")
+            dcon.execute("INSERT INTO MESSAGE_1 VALUES('-1', '', 'R:1', '2001', 1700000011, 2, '表1负一', '')")
+            dcon.execute("INSERT INTO MESSAGE_1 VALUES('0', '', 'R:1', '2001', 1700000012, 2, '表1零', '')")
+            dcon.execute("INSERT INTO MESSAGE_1 VALUES('', '', 'R:1', '2001', 1700000013, 2, '表1空串', '')")
+            # MESSAGE_2: 同 msgid=10（旧 UID 已被 MESSAGE_1 占用，必须落新表名 UID 不碰撞）+ 同哨兵 -1
+            dcon.execute("INSERT INTO MESSAGE_2 VALUES('10', '', 'R:1', '2001', 1700000020, 2, '表2消息10', '')")
+            dcon.execute("INSERT INTO MESSAGE_2 VALUES('-1', '', 'R:1', '2001', 1700000021, 2, '表2负一', '')")
+            dcon.commit()
+            dcon.close()
+
+            b1 = wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db)
+            st1 = b1.run()
+            b1.close()
+            self.assertEqual(st1["new"], 5)
+            self.assertEqual(st1["dup"], 1)
+
+            acon = sqlite3.connect(archive_db)
+            rows = dict(acon.execute("SELECT uid, text FROM messages").fetchall())
+            acon.close()
+            self.assertEqual(len(rows), 6)
+            self.assertEqual(rows["wecom:data:R:1:10"], "旧表消息10")
+            self.assertEqual(rows["wecom:data:message_2:R:1:10"], "表2消息10")
+            self.assertEqual(rows["wecom:data:message_1:R:1:r2"], "表1负一")
+            self.assertEqual(rows["wecom:data:message_1:R:1:r3"], "表1零")
+            self.assertEqual(rows["wecom:data:message_1:R:1:r4"], "表1空串")
+            self.assertEqual(rows["wecom:data:message_2:R:1:r2"], "表2负一")
+
+            # 重跑完全幂等
+            b2 = wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db)
+            st2 = b2.run()
+            b2.close()
+            self.assertEqual(st2["new"], 0)
+            self.assertEqual(st2["dup"], 6)
+
+    def test_med2_short_local_id_isolation_conv_col_order_unnamed_and_pick_col(self):
+        """MED-2：短本地 ID 不污染 num_to_talker、CONVERSATION 列序/无名会话正确桥接、_pick_col 收紧。"""
+        # 1) _pick_col 严格防误选
+        self.assertIsNone(wecom_builder._pick_col(["conversation_id", "is_hidden", "corp_id"], ("id",)))
+        self.assertIsNone(wecom_builder._pick_col(["conversation_id", "is_hidden", "corp_id"], ("RID", "LID", "id")))
+        self.assertIsNone(
+            wecom_builder._pick_col(["content_type", "extra_content", "local_extra_content"], ("content",))
+        )
+        self.assertEqual(
+            wecom_builder._pick_col(["content_type", "extra_content", "raw_content"], ("content",)),
+            "raw_content",
+        )
+        self.assertEqual(
+            wecom_builder._pick_col(["conversation_id", "id"], ("id",)),
+            "id",
+        )
+
+        # 2) 短本地 ID/LID 隔离与 CONVERSATION 列顺序/无名会话桥接
+        with tempfile.TemporaryDirectory() as tmp:
+            acc = self._make_account(tmp)
+            dec_dir = os.path.join(tmp, "dec")
+            out_dir = os.path.join(tmp, "out")
+            os.makedirs(out_dir, exist_ok=True)
+            data_msg, prof_msg, _ = self._init_dec_dirs(dec_dir)
+            archive_db = os.path.join(out_dir, "archive.db")
+
+            # session.db 含长远端群号 106912345678 与短数字会话 R:101
+            s_db = os.path.join(dec_dir, "data", "session.db")
+            scon = sqlite3.connect(s_db)
+            scon.execute("CREATE TABLE conversation_table(id TEXT PRIMARY KEY, name TEXT)")
+            scon.execute("INSERT INTO conversation_table VALUES('R:106912345678', '主库群')")
+            scon.execute("INSERT INTO conversation_table VALUES('R:101', '短号会话')")
+            scon.commit()
+            scon.close()
+
+            # Info.db CONVERSATION 故意把 ID/LID 排在 RID 之前，且无 name 列（无名会话）
+            pcon = self._create_msg_table(prof_msg)
+            pcon.execute("CREATE TABLE CONVERSATION(ID INTEGER, LID INTEGER, RID TEXT)")
+            pcon.execute("INSERT INTO CONVERSATION VALUES(101, 201, '106912345678')")
+            pcon.execute("INSERT INTO CONVERSATION VALUES(301, 401, '106988888888')")
+            # Info.db 消息使用本地短 ID=101 与 301
+            pcon.execute(
+                "INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)",
+                (1, "", "101", "2001", 1700000100, 2, "来自Info桥接主库", ""),
+            )
+            pcon.execute(
+                "INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)",
+                (2, "", "301", "2002", 1700000101, 2, "无名仅Info会话", ""),
+            )
+            pcon.commit()
+            pcon.close()
+
+            # data/message.db 中存在 conv_id='101'（绝不能被 Info.db 的本地短 ID=101 错并到 R:106912345678）
+            dcon = self._create_msg_table(data_msg)
+            dcon.execute(
+                "INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)",
+                (1, "5001", "101", "3001", 1700000102, 2, "主库短号消息", ""),
+            )
+            dcon.commit()
+            dcon.close()
+
+            b = wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db)
+            b.run()
+            # 短本地 ID/LID 不污染全局 num_to_talker
+            self.assertNotIn("101", b.num_to_talker)
+            self.assertNotIn("201", b.num_to_talker)
+            self.assertEqual(b.num_to_talker.get("106912345678"), "R:106912345678")
+            self.assertEqual(b._prof_conv_to_talker.get("101"), "R:106912345678")
+            self.assertEqual(b._prof_conv_to_talker.get("201"), "R:106912345678")
+            # 无名会话且 ID 在 RID 前时，按 RID 优先级解析 canonical
+            self.assertEqual(b._prof_conv_to_talker.get("301"), "106988888888")
+            b.close()
+
+            acon = sqlite3.connect(archive_db)
+            by_text = dict(acon.execute("SELECT text, talker FROM messages").fetchall())
+            acon.close()
+            self.assertEqual(by_text["来自Info桥接主库"], "R:106912345678")
+            self.assertEqual(by_text["无名仅Info会话"], "106988888888")
+            self.assertEqual(by_text["主库短号消息"], "101")
+
+    def test_med16_same_run_media_backfill_fts_rowid_plan_and_upgraded_stats(self):
+        """MED-16：同轮 data 新入库与 prof->svr 升级缺媒体即时回填、FTS5 rowid 删除计划与 upgraded 计数。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            acc = self._make_account(tmp)
+            dec_dir = os.path.join(tmp, "dec")
+            out_dir = os.path.join(tmp, "out")
+            os.makedirs(out_dir, exist_ok=True)
+            data_msg, prof_msg, _ = self._init_dec_dirs(dec_dir)
+            archive_db = os.path.join(out_dir, "archive.db")
+
+            img_dir = os.path.join(acc.profile_dir, "Caches", "Images", "2023-11")
+            os.makedirs(img_dir, exist_ok=True)
+            img1 = b"\xff\xd8\xff\xe0" + b"IMG1" * 20
+            img1_md5 = hashlib.md5(img1).hexdigest()
+            img2 = b"\xff\xd8\xff\xe0" + b"IMG2" * 20
+            img2_md5 = hashlib.md5(img2).hexdigest()
+            Path(os.path.join(img_dir, img1_md5 + ".jpg")).write_bytes(img1)
+            Path(os.path.join(img_dir, img2_md5 + ".jpg")).write_bytes(img2)
+
+            # 预置 1 条缺媒体的存量 prof 记录（待本轮 data 升级为 svr:902 后仍缺媒体，再由同轮 prof 回填）
+            # 以及 1 对冗余 prof+svr（验证 _heal_legacy_prof_duplicates 走 rowid 删除）
+            b_init = wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db)
+            b_init.cur.execute(
+                "INSERT INTO messages(uid, talker, talker_name, sender, sender_name,"
+                " is_self, ts, local_type, kind, text, url, quoted, media_path, media_kind, src_table, extra)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("wecom:prof:R:9:2", "R:9", "R:9", "2001", "2001", 0, 1700000200, 14, "image", "[图片]", "", "", "", "image", "prof:message_table", ""),
+            )
+            b_init.cur.execute("INSERT INTO msg_fts(rowid, text, talker_name, uid) VALUES(1, '[图片]', 'R:9', 'wecom:prof:R:9:2')")
+            b_init.cur.execute(
+                "INSERT INTO messages(uid, talker, talker_name, sender, sender_name,"
+                " is_self, ts, local_type, kind, text, url, quoted, media_path, media_kind, src_table, extra)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("wecom:prof:R:9:99", "R:9", "R:9", "2001", "2001", 0, 1700000300, 2, "text", "待自愈", "", "", "", "", "prof:message_table", ""),
+            )
+            b_init.cur.execute("INSERT INTO msg_fts(rowid, text, talker_name, uid) VALUES(2, '待自愈', 'R:9', 'wecom:prof:R:9:99')")
+            b_init.cur.execute(
+                "INSERT INTO messages(uid, talker, talker_name, sender, sender_name,"
+                " is_self, ts, local_type, kind, text, url, quoted, media_path, media_kind, src_table, extra)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("wecom:R:9:svr:903", "R:9", "R:9", "2001", "2001", 0, 1700000300, 2, "text", "待自愈", "", "", "", "", "data:message_table", ""),
+            )
+            b_init.cur.execute("INSERT INTO msg_fts(rowid, text, talker_name, uid) VALUES(3, '待自愈', 'R:9', 'wecom:R:9:svr:903')")
+            b_init.close()
+
+            # data: 新入库 svr:901（缺图） + 升级 prof:R:9:2 -> svr:902（仍缺图）
+            dcon = self._create_msg_table(data_msg)
+            dcon.execute(
+                "INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)",
+                (1, "901", "R:9", "2001", 1700000100, 14, b"\x00\x01" + ("a" * 32).encode("ascii"), ""),
+            )
+            dcon.execute(
+                "INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)",
+                (2, "902", "R:9", "2001", 1700000200, 14, b"\x00\x01" + ("b" * 32).encode("ascii"), ""),
+            )
+            dcon.commit()
+            dcon.close()
+
+            # prof: 带真实图片哈希的 svr:901 与 svr:902，以及 1 条 svr:903（用于触发自愈清理 prof:R:9:99）
+            pcon = self._create_msg_table(prof_msg)
+            pcon.execute(
+                "INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)",
+                (1, "901", "R:9", "2001", 1700000100, 14, b"\x00\x01" + img1_md5.encode("ascii"), ""),
+            )
+            pcon.execute(
+                "INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)",
+                (2, "902", "R:9", "2001", 1700000200, 14, b"\x00\x01" + img2_md5.encode("ascii"), ""),
+            )
+            pcon.execute(
+                "INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)",
+                (3, "903", "R:9", "2001", 1700000300, 2, "待自愈", ""),
+            )
+            pcon.commit()
+            pcon.close()
+
+            b = wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db)
+            traced_sql: list[str] = []
+            b.con.set_trace_callback(traced_sql.append)
+            st = b.run()
+            b.con.set_trace_callback(None)
+
+            # 验证 EXPLAIN QUERY PLAN：FTS5 按 rowid 删除走 VIRTUAL TABLE INDEX 0:= 定位，
+            # 区别于 WHERE uid=? 的全表扫描（VIRTUAL TABLE INDEX 0:）
+            rowid_plan = " ".join(
+                str(r) for r in b.con.execute("EXPLAIN QUERY PLAN DELETE FROM msg_fts WHERE rowid=1").fetchall()
+            ).upper()
+            uid_plan = " ".join(
+                str(r) for r in b.con.execute("EXPLAIN QUERY PLAN DELETE FROM msg_fts WHERE uid='x'").fetchall()
+            ).upper()
+            self.assertIn("INDEX 0:=", rowid_plan)
+            self.assertNotIn("INDEX 0:=", uid_plan)
+            b.close()
+
+            # 同轮全部即时回填，media_miss 不虚增，upgraded 独立计数不虚增 new
+            self.assertEqual(st["new"], 1)
+            self.assertEqual(st["upgraded"], 1)
+            self.assertEqual(st["media_ok"], 2)
+            self.assertEqual(st["media_miss"], 0)
+
+            # 对齐状态下绝不触发 DELETE FROM msg_fts WHERE uid=? 全表扫描，且确实走了 rowid 删除
+            self.assertTrue(any("DELETE FROM msg_fts WHERE rowid=" in s for s in traced_sql))
+            self.assertFalse(any("DELETE FROM msg_fts WHERE uid=" in s for s in traced_sql))
+
+            acon = sqlite3.connect(archive_db)
+            mpaths = dict(acon.execute("SELECT uid, media_path FROM messages").fetchall())
+            fts_uids = {r[0] for r in acon.execute("SELECT uid FROM msg_fts").fetchall()}
+            acon.close()
+            self.assertTrue(mpaths["wecom:R:9:svr:901"])
+            self.assertTrue(mpaths["wecom:R:9:svr:902"])
+            self.assertNotIn("wecom:prof:R:9:99", mpaths)
+            self.assertEqual(fts_uids, {"wecom:R:9:svr:901", "wecom:R:9:svr:902", "wecom:R:9:svr:903"})
