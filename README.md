@@ -50,7 +50,7 @@ wxarchive_data/
 ├── chats.md          # 按会话汇总导出的全量 Markdown
 ├── md_exports/       # 执行 `md` 子命令时的默认定向切片导出目录（按需生成）
 ├── media/            # 解密/提取后的高清图片、视频、办公文件（含合并转发内部媒体）
-├── decrypted/        # 解密并完成 WAL 离线合并的原始微信 SQLCipher 数据库镜像
+├── decrypted/        # 解密并完成 WAL 离线合并的原始微信 SQLCipher 数据库镜像（自动跳过微信客户端本地 *_fts.db 分词索引缓存库）
 └── keys.json         # 数据库密钥缓存（权限 0600，严禁提交到 Git）
 ```
 
@@ -177,7 +177,7 @@ python3 -m wxarchive md --talker "文件传输助手" --no-copy-media -o ~/Deskt
 |---|---|---|
 | `doctor` | — | 检查客户端、SIP、工具链、Python 依赖、FTS5、账号目录、密钥有效性与归档统计 |
 | `key` | `[--seconds 45] [--no-restart] [--max-dump-mb 1536]` | 提取并缓存数据库密钥到 `keys.json`（`--seconds` ≥ 1 与 `--no-restart` 仅个人微信断点模式使用；`--max-dump-mb` ≥ 0 仅企业微信内存导出使用，`0` 表示不限） |
-| `decrypt` | `[--all]` | 解密原始数据库到 `decrypted/`（个人微信与企业微信均自动执行 `*-wal` 已提交帧离线合并与校验回退，`--all` 批量解密全部已解锁企业） |
+| `decrypt` | `[--all]` | 解密原始数据库到 `decrypted/`（个人微信与企业微信均自动执行 `*-wal` 已提交帧离线合并与校验回退，个人微信自动跳过微信客户端本地 `*_fts.db` 分词索引缓存库，`--all` 批量解密全部已解锁企业） |
 | `export` | `[--all] [--max-media-mb 50] [--viewer-limit 0]` | 基于已解密的库执行媒体解码/匹配、归一化入库，并生成 `index.html` / `export.jsonl` / `chats.md`（`--max-media-mb` ≥ 0 默认 50，`0` 表示不限体积；`--viewer-limit` ≥ 0 限制离线 HTML 嵌入消息条数，`0` 表示全部） |
 | `run` | `[--no-capture] [--all] [--max-media-mb 50] [--viewer-limit 0] [--seconds 45] [--no-restart] [--max-dump-mb 1536]` | 一键跑通全流程：密钥检查/提取 → 解密 → 媒体处理 → 增量入库 → 导出全部产物（各数值参数边界同上：`--seconds` ≥ 1、`--max-dump-mb` ≥ 0、`--max-media-mb` ≥ 0 且 `0` 不限、`--viewer-limit` ≥ 0 且 `0` 导出全部） |
 | `list` | — | 按最近活跃时间倒序列出已归档的所有会话 ID、会话名、消息数与起止日期 |

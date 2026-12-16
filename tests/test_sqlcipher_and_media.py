@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import contextlib
 import errno
 import hashlib
 import hmac
+import io
 import os
 import sqlite3
 import stat
@@ -839,6 +841,95 @@ class SqlcipherTest(unittest.TestCase):
             self.assertFalse(
                 sqlcipher._verify_page_hmac(self.mac_key, b"\x00" * sqlcipher.PAGE, 0x100000000)
             )
+
+    def test_decrypt_storage_skips_fts_dbs_and_symlink_dirs(self):
+        with tempfile.TemporaryDirectory() as d:
+            plain_src_dir = os.path.join(d, "plain_src")
+            os.makedirs(plain_src_dir, exist_ok=True)
+            plain_db, _ = _build_plain_db_and_wal(plain_src_dir)
+            valid_src, _ = self._encrypt_plain_db_and_wal(d, plain_db, None, name="valid_tpl")
+            with open(valid_src, "rb") as f:
+                valid_enc_bytes = f.read()
+
+            # 构造合法 HMAC 但 B-tree 损坏的密文，若未被跳过必触发 err:corrupt:*
+            corrupt_plain = bytearray(plain_db)
+            corrupt_plain[sqlcipher.PAGE : sqlcipher.PAGE + 256] = b"\xFF" * 256
+            corrupt_src, _ = self._encrypt_plain_db_and_wal(
+                d, bytes(corrupt_plain), None, name="corrupt_tpl"
+            )
+            with open(corrupt_src, "rb") as f:
+                corrupt_enc_bytes = f.read()
+
+            stor_in = os.path.join(d, "db_storage")
+            stor_out = os.path.join(d, "decrypted")
+            valid_rels = [
+                os.path.join("message", "message_0.db"),
+                os.path.join("contact", "contact.db"),
+                os.path.join("misc", "drafts.db"),
+                os.path.join("misc", "EXTRA.DB"),
+            ]
+            for rel in valid_rels:
+                dst_p = os.path.join(stor_in, rel)
+                os.makedirs(os.path.dirname(dst_p), exist_ok=True)
+                with open(dst_p, "wb") as f:
+                    f.write(valid_enc_bytes)
+
+            fts_payloads = {
+                os.path.join("contact", "contact_fts.db"): corrupt_enc_bytes,
+                os.path.join("message", "message_fts.db"): b"\x99" * 1024,
+                os.path.join("favorite", "favorite_fts.db"): b"\xAA" * sqlcipher.PAGE,
+                os.path.join("message", "message_fts_0.db"): corrupt_enc_bytes,
+                "fts.db": b"\xBB" * 512,
+                os.path.join("contact", "CONTACT_FTS.DB"): b"\xCC" * 512,
+            }
+            for rel, payload in fts_payloads.items():
+                dst_p = os.path.join(stor_in, rel)
+                os.makedirs(os.path.dirname(dst_p), exist_ok=True)
+                with open(dst_p, "wb") as f:
+                    f.write(payload)
+
+            # 内部软链接子目录指向外部合法库，必须忽略不跟随
+            outside_dir = os.path.join(d, "outside_dir")
+            os.makedirs(outside_dir, exist_ok=True)
+            with open(os.path.join(outside_dir, "secret.db"), "wb") as f:
+                f.write(valid_enc_bytes)
+            os.symlink(outside_dir, os.path.join(stor_in, "linked_subdir"))
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                ok_cnt, failed = sqlcipher.decrypt_storage(
+                    stor_in, stor_out, self.raw_key, rounds=self.rounds, verbose=True
+                )
+            output_text = buf.getvalue()
+
+            self.assertEqual(ok_cnt, len(valid_rels))
+            self.assertEqual(failed, [])
+            self.assertNotIn("FAIL", output_text)
+
+            actual_rels = set()
+            for base, _, files in os.walk(stor_out):
+                for name in files:
+                    actual_rels.add(os.path.relpath(os.path.join(base, name), stor_out))
+            self.assertEqual(actual_rels, set(valid_rels))
+
+            for rel in valid_rels:
+                out_p = os.path.join(stor_out, rel)
+                self.assertEqual(stat.S_IMODE(os.stat(out_p).st_mode), 0o600)
+                con = sqlite3.connect(out_p)
+                try:
+                    self.assertEqual(con.execute("PRAGMA quick_check(1)").fetchall(), [("ok",)])
+                finally:
+                    con.close()
+
+            # db_storage 自身为软链接时直接返回 (0, []) 且不生成产物
+            stor_link = os.path.join(d, "db_storage_link")
+            stor_link_out = os.path.join(d, "decrypted_from_link")
+            os.symlink(stor_in, stor_link)
+            ok_link, failed_link = sqlcipher.decrypt_storage(
+                stor_link, stor_link_out, self.raw_key, rounds=self.rounds, verbose=False
+            )
+            self.assertEqual((ok_link, failed_link), (0, []))
+            self.assertFalse(os.path.exists(stor_link_out))
 
 
 class MediaTest(unittest.TestCase):
