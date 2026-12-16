@@ -50,7 +50,7 @@ wxarchive_data/
 ├── chats.md          # 按会话汇总导出的全量 Markdown
 ├── md_exports/       # 执行 `md` 子命令时的默认定向切片导出目录（按需生成）
 ├── media/            # 解密/提取后的高清图片、视频、办公文件（含合并转发内部媒体）
-├── decrypted/        # 解密后的原始微信 SQLCipher 数据库镜像
+├── decrypted/        # 解密并完成 WAL 离线合并的原始微信 SQLCipher 数据库镜像
 └── keys.json         # 数据库密钥缓存（权限 0600，严禁提交到 Git）
 ```
 
@@ -176,7 +176,7 @@ python3 -m wxarchive md --talker "文件传输助手" --no-copy-media -o ~/Deskt
 |---|---|---|
 | `doctor` | — | 检查客户端、SIP、工具链、Python 依赖、FTS5、账号目录、密钥有效性与归档统计 |
 | `key` | `[--seconds 45] [--no-restart] [--max-dump-mb 1536]` | 提取并缓存数据库密钥到 `keys.json`（`--seconds` / `--no-restart` 仅个人微信断点模式使用；`--max-dump-mb` 仅企业微信内存导出使用，`0` 表示不限） |
-| `decrypt` | `[--all]` | 解密原始数据库到 `decrypted/`（企业微信自动执行 WAL 离线帧合并，`--all` 批量解密全部已解锁企业） |
+| `decrypt` | `[--all]` | 解密原始数据库到 `decrypted/`（个人微信与企业微信均自动执行 `*-wal` 已提交帧离线合并与校验回退，`--all` 批量解密全部已解锁企业） |
 | `export` | `[--all] [--max-media-mb 50] [--viewer-limit 0]` | 基于已解密的库执行媒体解码/匹配、归一化入库，并生成 `index.html` / `export.jsonl` / `chats.md`（`--viewer-limit` 限制离线 HTML 嵌入消息条数，`0` 表示全部） |
 | `run` | `[--no-capture] [--all] [--max-media-mb 50] [--viewer-limit 0] [--seconds 45] [--no-restart] [--max-dump-mb 1536]` | 一键跑通全流程：密钥检查/提取 → 解密 → 媒体处理 → 增量入库 → 导出全部产物 |
 | `list` | — | 按最近活跃时间倒序列出已归档的所有会话 ID、会话名、消息数与起止日期 |
@@ -212,7 +212,7 @@ python3 -m wxarchive md --talker "文件传输助手" --no-copy-media -o ~/Deskt
 |---|---|---|
 | **沙盒容器路径** | `~/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/<wxid>/` | `~/Library/Containers/com.tencent.WeWorkMac/Data/`（自动关联 `WXWork/Data/<vid>/` 与 `Documents/Profiles/<Hash>/`） |
 | **数据库加密方案** | **SQLCipher 4**：4096B 页，文件头 16B Salt，每页末尾 80B 保留区（16B IV + 64B HMAC-SHA512），`PBKDF2-HMAC-SHA512`（256000 / 64000 / 4000 轮）派生 32B `encKey`，AES-256-CBC 解密 | **wxSQLite3 变体 AES-128-CBC**：4096B 页，无页尾保留区；每页独立 `key = MD5(raw_key(16B) + LE32(page_no) + "sAlT")`，独立 `IV = MD5(4步 LCG(page_no + 1))`；第 1 页 `offset 16..24` 保留 8B SQLite 头明文碎片作 64 位自校验 |
-| **WAL 实时消息支持** | 启动或落盘后按 `.db` 页解密 | 离线解析 `*-wal` 提交帧，按帧内真实 `page_no` 独立解密并覆盖合并到主库镜像，无需退出客户端 |
+| **WAL 实时消息支持** | 离线解析 `*-wal` 已提交帧（校验 WAL 累积校验和与每页 HMAC-SHA512），按帧内 `page_no` 解密覆盖合并至主库镜像并经 `PRAGMA quick_check(1)` 校验（异常自动回退主库镜像），无需退出微信客户端 | 离线解析 `*-wal` 提交帧，按帧内真实 `page_no` 独立解密并覆盖合并到主库镜像，无需退出客户端 |
 | **密钥提取机制** | 重启微信瞬间由 `lldb` 在 `CCKeyDerivationPBKDF` 下断点，直接读取寄存器入参拿 32B 原始密钥 | 无需重启，`lldb` 只读导出主进程可写内存段至 `0700` 临时目录，即时编译 8 线程 C 校验器匹配所有账号第 1 页，完毕立即物理清除内存切片 |
 | **消息体编码** | 按会话分表 `Msg_<md5>`，`zstd` 压缩 XML + `packed_info_data` Protobuf | `data/message.db` + `Messages1/Info.db` 双库融合，纯 Python 无 `.proto` 解析多层 Protobuf / XML / 内嵌 JSON，结合 `conv_snapshot` 补全会话名 |
 | **媒体还原策略** | `.dat` V2（AES-128-ECB 头 + 单字节 XOR 尾）与 V0（单字节 XOR），支持 PNG/JPG/GIF/WebP/wxgf，由 `kvcomm` 统计文件名中的 UIN `code` 与 `wxid` 经 `MD5(f"{code}{wxid}")[:16]` **纯离线派生**密钥；普通图片与合并转发联合跨月目录、`Rec/`、`RecTmp/Bubble` 与 `hardlink.db` 兜底，并支持增量画质自愈升级 | 本地附件为明文，经「`字节数 + 内容 MD5` → `32位 Hash (_HD 优先)` → `文件名 + 字节数` → `>=4KB 全局唯一字节数`」四级索引定位，并按魔数修正扩展名 |
@@ -224,7 +224,7 @@ wxarchive/
 ├── cli.py          # 统一 CLI 路由分发（-p wechat / -p wecom）与通用查询/切片导出命令
 ├── paths.py        # 个人微信 4.x 容器、多账号与 kvcomm UIN 发现
 ├── keycap.py       # 个人微信 lldb CCKeyDerivationPBKDF 断点密钥捕获
-├── sqlcipher.py    # 个人微信 SQLCipher 4 按页解密与 KDF 轮数探测
+├── sqlcipher.py    # 个人微信 SQLCipher 4 按页解密、页级 HMAC-SHA512 校验、WAL 离线帧合并与 KDF 轮数探测
 ├── media.py        # 个人微信离线媒体密钥派生、.dat V2/V0 解密、wxgf 转码与 RecIndex 合并转发媒体索引
 ├── parser.py       # 个人微信消息 XML / 引用 / 嵌套合并转发 / 语音转文字解析
 ├── archive.py      # 统一 SQLite Schema、个人微信入库构建器与通用定向 Markdown 切片导出器
@@ -255,7 +255,7 @@ wxarchive/
 本工具的设计初衷是**让你在自己的电脑上，完整掌控属于你自己的聊天数据**。
 
 - **100% 纯离线运行**：全程无任何联网请求、无遥测、无上传，所有数据仅保存在你指定的本地目录中。
-- **严防敏感产物泄露**：`keys.json`、`decrypted/`、`archive.db`、`export.jsonl`、`chats.md`、`index.html` 及 `media/` 均包含高敏感个人或企业通信内容。仓库 `.gitignore` 已默认拦截 `wxarchive_data/`、`wecom_data/`、`out_*/`、`*keys*.json` 与 `*.db*`；如使用 `-w` 或 `md -o` 指定了自定义输出目录，请务必确保不要将其提交至公开或共享的代码仓库。
+- **严防敏感产物泄露**：`keys.json`、`decrypted/`、`archive.db`、`export.jsonl`、`chats.md`、`index.html` 及 `media/` 均包含高敏感个人或企业通信内容。仓库 `.gitignore` 已默认拦截 `wxarchive_data/`、`wecom_data/`、`out_*/`、`export_*/`、`md_exports/`、`*keys*.json` 与 `*.db*`；如使用 `-w` 或 `md -o` 指定了自定义输出目录，请务必确保不要将其提交至公开或共享的代码仓库。
 - **合规边界与免责声明**：本项目仅供个人对本人合法登录账号的本机数据进行备份与检索自用。群聊及企业会话中包含他人的发言或商业信息，擅自传播、公开发布或用于非授权用途可能违反《个人信息保护法》、企业数据安全规范及客户端用户协议。请使用者自行判断并严守法律与合规边界；因使用本工具造成的任何后果由使用者自行承担。
 
 ---
