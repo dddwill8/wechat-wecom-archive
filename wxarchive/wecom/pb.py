@@ -8,6 +8,10 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional, Tuple
 
 
+_MAX_FIELD_NO = 0x1FFFFFFF
+_DEFAULT_MAX_FIELDS = 100_000
+
+
 def read_varint(buf: bytes, pos: int) -> Tuple[int, int]:
     shift = 0
     val = 0
@@ -15,6 +19,8 @@ def read_varint(buf: bytes, pos: int) -> Tuple[int, int]:
     while pos < n:
         b = buf[pos]
         pos += 1
+        if shift == 63 and b > 0x01:
+            raise ValueError("varint 溢出 uint64")
         val |= (b & 0x7F) << shift
         if not (b & 0x80):
             return val, pos
@@ -24,18 +30,22 @@ def read_varint(buf: bytes, pos: int) -> Tuple[int, int]:
     raise ValueError("varint 意外截断")
 
 
-def parse_fields(buf: bytes) -> List[Tuple[int, int, Any]]:
+def parse_fields(buf: bytes, max_fields: int = _DEFAULT_MAX_FIELDS) -> List[Tuple[int, int, Any]]:
     """严格解析单层 Protobuf，返回 ``[(field_no, wire_type, value), ...]``。"""
     if not isinstance(buf, (bytes, bytearray)):
         raise ValueError("输入必须是 bytes")
+    if max_fields <= 0:
+        raise ValueError("max_fields 必须为正整数")
     out: List[Tuple[int, int, Any]] = []
     pos = 0
     n = len(buf)
     while pos < n:
+        if len(out) >= max_fields:
+            raise ValueError("字段数超限")
         tag, pos = read_varint(buf, pos)
         fno, wt = tag >> 3, tag & 7
-        if fno <= 0:
-            raise ValueError("非法字段号 0")
+        if fno <= 0 or fno > _MAX_FIELD_NO:
+            raise ValueError("非法字段号 %d" % fno)
         if wt == 0:
             val, pos = read_varint(buf, pos)
         elif wt == 1:
