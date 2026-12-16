@@ -1076,13 +1076,20 @@ class Builder:
 
             ensure_fts_aligned(self.cur)
 
-            existing: Dict[str, Tuple[int, str, str, str, str, str]] = {}
-            for rowid, uid, kind, text, tname, mpath, extra in self.cur.execute(
-                "select rowid, uid, kind, text, talker_name, media_path, extra from messages"
+            existing: Dict[str, Tuple[int, str, str, str, str, str, str, str, str, str, int]] = {}
+            for (
+                rowid, uid, kind, text, tname, mpath, extra,
+                quoted, url, old_sender, old_sname, old_is_self,
+            ) in self.cur.execute(
+                "select rowid, uid, kind, text, talker_name, media_path, extra,"
+                " quoted, url, sender, sender_name, is_self from messages"
             ):
                 mpath = mpath or ""
                 extra = extra or ""
-                existing[uid] = (rowid, kind or "", text or "", tname or "", mpath, extra)
+                existing[uid] = (
+                    rowid, kind or "", text or "", tname or "", mpath, extra,
+                    quoted or "", url or "", old_sender or "", old_sname or "", int(old_is_self or 0),
+                )
                 if mpath:
                     mk = self._media_ref_key(mpath)
                     media_ref_counts[mk] = media_ref_counts.get(mk, 0) + 1
@@ -1130,6 +1137,10 @@ class Builder:
                     except Exception:  # noqa: BLE001
                         pass
                     self.name2id = name2id
+                    known_users = (
+                        {u for u in self.names if u and not u.endswith("@chatroom")}
+                        | {u for u in name2id.values() if u and not u.endswith("@chatroom")}
+                    )
 
                     tables = [
                         r[0]
@@ -1142,6 +1153,7 @@ class Builder:
                         md5 = table[4:]
                         talker = self.talker_by_md5.get(md5.lower(), md5)
                         talker_name = self.names.get(talker, talker)
+                        is_group = talker.endswith("@chatroom") or bool(media_mod.HEX32_FULL.match(talker.lower()))
                         src_table = table if shard_idx == 0 else ("m%d:%s" % (shard_idx, table))
                         try:
                             row_cur = s.execute(
@@ -1165,26 +1177,88 @@ class Builder:
                                 break
                             lid, server_id, ltype, ts, content, packed, ct, sender_id = row
                             ts = normalize_ts(ts)
-                            text = unzstd(content) if ct == 4 else (
+                            raw_text = unzstd(content) if ct == 4 else (
                                 content.decode("utf-8", "ignore") if isinstance(content, bytes) else (content or ""))
-                            info = parser.parse(ltype, text, packed or b"")
+                            raw_sender = name2id.get(sender_id, "")
+                            prefix_sender, clean_raw = parser.strip_sender_prefix(
+                                raw_text, sender=raw_sender, is_group=is_group, known_users=known_users,
+                            )
+                            info = parser.parse(ltype, clean_raw, packed or b"")
                             uid = ("%s:%s" % (table, lid)) if shard_idx == 0 else ("m%d:%s:%s" % (shard_idx, table, lid))
-                            sender = name2id.get(sender_id, "")
+                            sender = raw_sender or prefix_sender
                             is_self = 1 if self.account.is_me(sender) else 0
                             sname = "我" if is_self else self.names.get(sender, sender or "")
 
                             exists = existing.get(uid)
                             if exists:
-                                msg_rowid, old_kind, old_text, old_tname, old_media_path, old_extra = exists
-                                # 旧语音后来在微信里点过「转文字」时，增量同步顺便补齐正文
-                                if info["kind"] == "voice" and len(info["text"]) > len(old_text):
-                                    self.cur.execute("update messages set text=? where uid=?", (info["text"], uid))
+                                (
+                                    msg_rowid, old_kind, old_text, old_tname, old_media_path, old_extra,
+                                    old_quoted, old_url, old_sender, old_sname, old_is_self,
+                                ) = exists
+                                cur_kind = old_kind
+                                cur_text = old_text
+                                cur_tname = old_tname
+                                cur_media_path = old_media_path
+                                cur_extra = old_extra
+                                cur_quoted = old_quoted
+                                cur_url = old_url
+                                cur_sender = old_sender
+                                cur_sname = old_sname
+                                cur_is_self = old_is_self
+
+                                # 发言人反补与备注刷新
+                                if sender and (
+                                    not cur_sender
+                                    or is_self != cur_is_self
+                                    or (sname and sname != cur_sname and cur_sname in ("", cur_sender))
+                                ):
+                                    self.cur.execute(
+                                        "update messages set sender=?, sender_name=?, is_self=? where uid=?",
+                                        (sender, sname, is_self, uid),
+                                    )
+                                    cur_sender = sender
+                                    cur_sname = sname
+                                    cur_is_self = is_self
+
+                                # 正文/引用/系统消息增量清洗（含语音转文字补齐）
+                                need_voice_heal = info["kind"] == "voice" and len(info["text"]) > len(cur_text)
+                                need_prefix_heal = (
+                                    bool(prefix_sender)
+                                    and info["kind"] in ("text", "quote")
+                                    and (
+                                        info["text"] != cur_text
+                                        or info["quoted"] != cur_quoted
+                                        or info["kind"] != cur_kind
+                                        or info["url"] != cur_url
+                                    )
+                                )
+                                need_quoted_heal = (
+                                    info["kind"] in ("text", "quote")
+                                    and bool(info["quoted"])
+                                    and info["quoted"] != cur_quoted
+                                )
+                                need_sysmsg_heal = (
+                                    info["kind"] == "system"
+                                    and bool(info["text"])
+                                    and info["text"] != cur_text
+                                    and ("<" in clean_raw or bool(prefix_sender))
+                                )
+                                if need_voice_heal or need_prefix_heal or need_quoted_heal or need_sysmsg_heal:
+                                    self.cur.execute(
+                                        "update messages set kind=?, text=?, url=?, quoted=? where uid=?",
+                                        (info["kind"], info["text"], info["url"], info["quoted"], uid),
+                                    )
                                     fts_text = info["text"] + ("\n" + info["quoted"] if info.get("quoted") else "")
                                     self._update_fts_row(msg_rowid, uid, fts_text, talker_name)
-                                    existing[uid] = (msg_rowid, old_kind, info["text"], talker_name, old_media_path, old_extra)
-                                elif info["kind"] == "image":
-                                    old_media_key = self._media_ref_key(old_media_path) if old_media_path else None
-                                    img_rank = self._image_file_rank(old_media_path)
+                                    cur_kind = info["kind"]
+                                    cur_text = info["text"]
+                                    cur_tname = talker_name
+                                    cur_url = info["url"]
+                                    cur_quoted = info["quoted"]
+
+                                if info["kind"] == "image":
+                                    old_media_key = self._media_ref_key(cur_media_path) if cur_media_path else None
+                                    img_rank = self._image_file_rank(cur_media_path)
                                     new_mpath: Optional[str] = None
                                     new_msrc = ""
                                     if img_rank == 3:
@@ -1209,7 +1283,7 @@ class Builder:
                                         if variants:
                                             best_tier = media_mod._image_variant_tier(variants[0])
                                             old_msrc = existing_media.get(uid, ("", 0, ""))[0]
-                                            if self._needs_v2_corrupt_heal(old_media_path, old_msrc, variants):
+                                            if self._needs_v2_corrupt_heal(cur_media_path, old_msrc, variants):
                                                 new_mpath, new_msrc = self._save_image(
                                                     uid, talker, ts, packed or b"", info["md5"],
                                                     info.get("hdmd5", ""), variants=variants,
@@ -1232,7 +1306,7 @@ class Builder:
                                                     p for p in variants
                                                     if media_mod._image_variant_tier(p) in (0, 1)
                                                 ]
-                                                old_size = _safe_file_size(os.path.join(self.out_dir, old_media_path))
+                                                old_size = _safe_file_size(os.path.join(self.out_dir, cur_media_path))
                                                 new_mpath, new_msrc = self._save_image(
                                                     uid, talker, ts, packed or b"", info["md5"],
                                                     info.get("hdmd5", ""), variants=better,
@@ -1247,18 +1321,18 @@ class Builder:
                                         abs_new = os.path.join(self.out_dir, new_mpath)
                                         new_size = _safe_file_size(abs_new)
                                         existing_media[uid] = (new_msrc, new_size, "ok")
-                                        existing[uid] = (msg_rowid, old_kind, old_text, old_tname, new_mpath, old_extra)
-                                        _update_media_refs(old_media_path, new_mpath, old_key=old_media_key)
-                                    elif img_rank == 3 and old_media_path:
+                                        _update_media_refs(cur_media_path, new_mpath, old_key=old_media_key)
+                                        cur_media_path = new_mpath
+                                    elif img_rank == 3 and cur_media_path:
                                         self.cur.execute(
                                             "update messages set media_path='', media_kind='image' where uid=?",
                                             (uid,),
                                         )
                                         self._record_media_status(uid, info, None, "")
                                         existing_media[uid] = ("", 0, "missing")
-                                        existing[uid] = (msg_rowid, old_kind, old_text, old_tname, "", old_extra)
-                                        _update_media_refs(old_media_path, "", old_key=old_media_key)
-                                elif info["kind"] in ("video", "file") and not old_media_path:
+                                        _update_media_refs(cur_media_path, "", old_key=old_media_key)
+                                        cur_media_path = ""
+                                elif info["kind"] in ("video", "file") and not cur_media_path:
                                     media_path, media_src = None, ""
                                     if info["kind"] == "video":
                                         media_path, media_src = self._save_video(uid, ts, info["md5"], packed or b"")
@@ -1273,7 +1347,7 @@ class Builder:
                                         abs_new = os.path.join(self.out_dir, media_path)
                                         new_size = _safe_file_size(abs_new)
                                         existing_media[uid] = (media_src, new_size, "ok")
-                                        existing[uid] = (msg_rowid, old_kind, old_text, old_tname, media_path, old_extra)
+                                        cur_media_path = media_path
                                         _update_media_refs("", media_path)
                                     elif media_src:
                                         old_m_status = existing_media.get(uid, ("", 0, ""))[2]
@@ -1283,9 +1357,9 @@ class Builder:
                                             existing_media[uid] = (media_src, s_size, "skipped")
                                 elif info["kind"] == "record" and info.get("record"):
                                     old_rec_obj: Dict = {}
-                                    if old_extra:
+                                    if cur_extra:
                                         try:
-                                            parsed_old = json.loads(old_extra)
+                                            parsed_old = json.loads(cur_extra)
                                             if isinstance(parsed_old, dict):
                                                 old_rec_obj = parsed_old
                                         except Exception:  # noqa: BLE001
@@ -1303,9 +1377,14 @@ class Builder:
                                             "update messages set extra=? where uid=?",
                                             (new_extra, uid),
                                         )
-                                        existing[uid] = (msg_rowid, old_kind, old_text, old_tname, old_media_path, new_extra)
+                                        cur_extra = new_extra
                                         for old_p, new_p in rec_changes:
                                             _update_media_refs(old_p, new_p, old_key=old_rec_keys.get(old_p))
+
+                                existing[uid] = (
+                                    msg_rowid, cur_kind, cur_text, cur_tname, cur_media_path, cur_extra,
+                                    cur_quoted, cur_url, cur_sender, cur_sname, cur_is_self,
+                                )
                                 self.stats["dup"] += 1
                                 continue
 
@@ -1342,7 +1421,10 @@ class Builder:
                             self.cur.execute(
                                 "insert into msg_fts(rowid,text,talker_name,uid) values(?,?,?,?)",
                                 (msg_rowid, fts_text, talker_name, uid))
-                            existing[uid] = (msg_rowid, info["kind"], info["text"], talker_name, media_path or "", extra_json)
+                            existing[uid] = (
+                                msg_rowid, info["kind"], info["text"], talker_name, media_path or "", extra_json,
+                                info["quoted"], info["url"], sender, sname, is_self,
+                            )
                             if media_path:
                                 mk = self._media_ref_key(media_path)
                                 media_ref_counts[mk] = media_ref_counts.get(mk, 0) + 1
