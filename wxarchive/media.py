@@ -112,18 +112,21 @@ def _test_key(sample: str, key: MediaKey) -> bool:
 
 
 def derive_media_key(account) -> Optional[MediaKey]:
-    """从 kvcomm 文件名里的 code + wxid 派生，并用真实文件验证。"""
-    codes = []
-    code = account.media_code()
-    if code:
-        codes.append(code)
+    """从 kvcomm 文件名里的全部非零 code + wxid 派生，并用真实文件验证。"""
+    codes = list(account.media_codes()) if hasattr(account, "media_codes") else []
+    if not codes:
+        code = account.media_code()
+        if code:
+            codes.append(code)
     # 兜底：账号目录名里也可能带数字段
     for m in re.finditer(r"\d{6,}", account.wxid):
-        codes.append(int(m.group(0)))
+        val = int(m.group(0))
+        if val > 0 and val not in codes:
+            codes.append(val)
 
     samples = _v2_files(account)
     for c in codes:
-        for wid in {account.wxid, clean_wxid(account.wxid)}:
+        for wid in (clean_wxid(account.wxid), account.wxid):
             key = _derive(c, wid)
             if not samples:
                 return key          # 没有样本时只能先信它
@@ -305,7 +308,10 @@ def copy_media(src: str, out_dir: str, name: str) -> str:
     os.makedirs(out_dir, exist_ok=True)
     dst = os.path.join(out_dir, name)
     if not os.path.exists(dst) or os.path.getsize(dst) != os.path.getsize(src):
+        if os.path.exists(dst):
+            os.chmod(dst, 0o644)
         shutil.copy2(src, dst)
+        os.chmod(dst, 0o644)
     return dst
 
 
@@ -314,7 +320,152 @@ def guess_title_from_bytes(path: str) -> str:
     return os.path.basename(path)
 
 
+HEX16 = re.compile(r"[0-9a-f]{16}")
+
+
 def hex32_in(data: Optional[bytes]) -> List[str]:
     if not data:
         return []
     return HEX32.findall(data.decode("latin-1", "ignore"))
+
+
+def hex16_in(data: Optional[bytes]) -> List[str]:
+    if not data:
+        return []
+    return HEX16.findall(data.decode("latin-1", "ignore"))
+
+
+class RecIndex:
+    """精准索引合并转发媒体：Rec/<hex16>/（按序号路径）、RecTmp/Bubble、以及 hardlink.db。"""
+
+    def __init__(self, account, decrypted_dir: str = ""):
+        # (talker_md5, hex16) -> {"img": {key: [...]}, "vid": {key: [...]}, "file": {key: [...]}}
+        self.by_slot: dict = {}
+        self.by_file_name: dict = {}
+        # (talker_md5, lid_str) -> {idx_key: path}
+        self.by_bubble: dict = {}
+        # md5 -> [path, ...]
+        self.hardlink_img: dict = {}
+
+        root = account.attach_dir
+        if os.path.isdir(root):
+            for base, _, files in os.walk(root):
+                if not files:
+                    continue
+                rel = os.path.relpath(base, root)
+                parts = rel.split(os.sep)
+                if len(parts) < 5 or parts[2] != "Rec":
+                    continue
+                tmd5, h16, cat = parts[0], parts[3], parts[4]
+                slot = self.by_slot.setdefault((tmd5, h16), {"img": {}, "vid": {}, "file": {}})
+                for f in files:
+                    p = os.path.join(base, f)
+                    if cat == "Img":
+                        key = f[:-2] if f.endswith("_t") else f.split(".")[0]
+                        slot["img"].setdefault(key, []).append(p)
+                    elif cat == "V":
+                        if f.endswith("_t"):
+                            continue
+                        key = f.split(".")[0]
+                        slot["vid"].setdefault(key, []).append(p)
+                    elif cat == "F":
+                        key = parts[5] if len(parts) >= 6 else f.split(".")[0]
+                        slot["file"].setdefault(key, []).append(p)
+                        self.by_file_name.setdefault((tmd5, f), p)
+                        self.by_file_name.setdefault(("", f), p)
+
+        cache_root = getattr(account, "cache_dir", "")
+        if cache_root and os.path.isdir(cache_root):
+            for base, _, files in os.walk(cache_root):
+                if not files:
+                    continue
+                parts = os.path.relpath(base, cache_root).split(os.sep)
+                if len(parts) >= 6 and parts[1] == "Message" and parts[3] == "RecTmp" and parts[5] == "Bubble":
+                    tmd5 = parts[2]
+                    lid_str = parts[4].split("_")[0]
+                    bslot = self.by_bubble.setdefault((tmd5, lid_str), {})
+                    for f in files:
+                        key = f[:-2] if f.endswith("_b") else f.split(".")[0]
+                        bslot[key] = os.path.join(base, f)
+
+        if decrypted_dir:
+            self._load_hardlink(account, decrypted_dir)
+
+    def _load_hardlink(self, account, decrypted_dir: str) -> None:
+        import sqlite3
+        hl_db = os.path.join(decrypted_dir, "hardlink", "hardlink.db")
+        if not os.path.exists(hl_db):
+            return
+        try:
+            con = sqlite3.connect(hl_db)
+            dir2id = {r[0]: r[1] for r in con.execute("select rowid, username from dir2id")}
+            for md5, fname, d1, d2 in con.execute(
+                    "select md5, file_name, dir1, dir2 from image_hardlink_info_v4"):
+                u1, u2 = dir2id.get(d1), dir2id.get(d2)
+                if not (md5 and fname and u1 and u2):
+                    continue
+                p = os.path.join(account.attach_dir, u1, u2, "Img", fname)
+                if os.path.exists(p):
+                    self.hardlink_img.setdefault(md5, []).append(p)
+            con.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def get_slot(self, talker_md5: str, packed: bytes):
+        for h16 in hex16_in(packed):
+            slot = self.by_slot.get((talker_md5, h16))
+            if slot is not None:
+                return slot
+        return None
+
+    def get_bubble(self, talker_md5: str, lid: int):
+        return self.by_bubble.get((talker_md5, str(lid)))
+
+    def find_image(self, slot, bslot, idx_key: str, dataid: str = "",
+                   md5s: Tuple[str, ...] = ()) -> List[str]:
+        cands: List[str] = []
+        if slot:
+            for k in (idx_key, dataid):
+                if k and k in slot["img"]:
+                    cands.extend(slot["img"][k])
+                    break
+        if cands:
+            return sorted(cands, key=lambda p: (1 if os.path.basename(p).endswith("_t") else 0, p))
+        for m in md5s:
+            if m and m in self.hardlink_img:
+                return list(self.hardlink_img[m])
+        if bslot:
+            for k in (idx_key, dataid):
+                if k and k in bslot:
+                    return [bslot[k]]
+        return []
+
+    def find_video(self, slot, idx_key: str, dataid: str = "") -> Optional[str]:
+        if not slot:
+            return None
+        for k in (idx_key, dataid):
+            if k and k in slot["vid"]:
+                for p in slot["vid"][k]:
+                    if p.lower().endswith((".mp4", ".mov")):
+                        return p
+                return slot["vid"][k][0]
+        return None
+
+    def find_file(self, slot, talker_md5: str, idx_key: str, dataid: str = "",
+                  title: str = "") -> Optional[str]:
+        if slot:
+            for k in (idx_key, dataid):
+                if k and k in slot["file"]:
+                    if title:
+                        for p in slot["file"][k]:
+                            if os.path.basename(p) == title:
+                                return p
+                    return slot["file"][k][0]
+            if title:
+                for paths in slot["file"].values():
+                    for p in paths:
+                        if os.path.basename(p) == title:
+                            return p
+        if title:
+            return self.by_file_name.get((talker_md5, title)) or self.by_file_name.get(("", title))
+        return None

@@ -44,7 +44,8 @@ CREATE TABLE IF NOT EXISTS messages(
     quoted      TEXT,
     media_path  TEXT,
     media_kind  TEXT,
-    src_table   TEXT
+    src_table   TEXT,
+    extra       TEXT DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_msg_ts ON messages(ts);
 CREATE INDEX IF NOT EXISTS idx_msg_talker ON messages(talker, ts);
@@ -101,6 +102,21 @@ def _safe_name(s: str, limit: int = 40) -> str:
     return s[:limit] or "x"
 
 
+def _uid_tag(uid: str) -> str:
+    """保留会话前 16 位和完整消息 local_id，避免同会话文件撞名。"""
+    if ":" in uid:
+        tbl, lid = uid.rsplit(":", 1)
+        return "%s_%s" % (_safe_name(tbl, 16), _safe_name(lid, 16))
+    return _safe_name(uid, 24)
+
+
+def _safe_filename(title: str, limit: int = 60) -> str:
+    stem, ext = os.path.splitext(title or "")
+    ext = re.sub(r"[^\w.-]+", "", ext)[:16]
+    stem_limit = max(8, limit - len(ext))
+    return _safe_name(stem, stem_limit) + ext
+
+
 class Builder:
     def __init__(self, account, decrypted_dir: str, out_dir: str,
                  archive_db: str, media_key=None, max_media_mb: int = 50):
@@ -112,10 +128,14 @@ class Builder:
         self.key = media_key
         self.con = sqlite3.connect(archive_db)
         self.con.executescript(SCHEMA)
+        cols = {r[1] for r in self.con.execute("pragma table_info(messages)")}
+        if "extra" not in cols:
+            self.con.execute("alter table messages add column extra text default ''")
         self.cur = self.con.cursor()
         self.names: Dict[str, str] = {}
         self.name2id: Dict[int, str] = {}
         self.talker_by_md5: Dict[str, str] = {}
+        self.rec_index = media_mod.RecIndex(account, decrypted_dir=decrypted_dir)
         self.max_media_bytes = max_media_mb * 1024 * 1024
         self.stats = {"new": 0, "dup": 0, "media_ok": 0, "media_miss": 0,
                       "media_skipped": 0}
@@ -159,7 +179,7 @@ class Builder:
             self.account, talker, ts, media_mod.hex32_in(packed) or ([xml_md5] if xml_md5 else []))
         for src in variants:
             out = media_mod.save_image(src, self.media_dir, self.key,
-                                       name="%s_%s" % (_safe_name(uid, 24),
+                                       name="%s_%s" % (_uid_tag(uid),
                                                        os.path.basename(src).split(".")[0][:12]))
             if out:
                 return os.path.relpath(out, self.out_dir), os.path.basename(src)
@@ -176,7 +196,7 @@ class Builder:
         if os.path.getsize(src) > self.max_media_bytes:
             self.stats["media_skipped"] += 1
             return None, src
-        name = "%s_%s%s" % (_safe_name(uid, 24), os.path.basename(src)[:12],
+        name = "%s_%s%s" % (_uid_tag(uid), os.path.basename(src)[:12],
                             os.path.splitext(src)[1])
         dst = media_mod.copy_media(src, self.media_dir, name)
         return os.path.relpath(dst, self.out_dir), src
@@ -188,9 +208,63 @@ class Builder:
         if os.path.getsize(src) > self.max_media_bytes:
             self.stats["media_skipped"] += 1
             return None, src
-        name = "%s_%s" % (_safe_name(uid, 24), _safe_name(title, 60))
+        name = "%s_%s" % (_uid_tag(uid), _safe_filename(title, 60))
         dst = media_mod.copy_media(src, self.media_dir, name)
         return os.path.relpath(dst, self.out_dir), src
+
+    def _resolve_record_media(self, uid: str, talker_md5: str, lid: int, ts: int,
+                              packed: bytes, rec: Dict) -> None:
+        """递归为合并转发（及嵌套合并转发）里的图片/视频/文件精准导出本地缓存媒体。"""
+        slot = self.rec_index.get_slot(talker_md5, packed)
+        bslot = self.rec_index.get_bubble(talker_md5, lid)
+
+        def _walk(node: Dict, prefix: str = "") -> None:
+            for idx, it in enumerate(node.get("items") or []):
+                kind = it.get("kind")
+                did = it.get("dataid") or ""
+                idx_key = "%s%d" % (prefix, idx)
+                tag = "%s_r%s" % (_uid_tag(uid), idx_key)
+                if kind == "record" and it.get("record"):
+                    _walk(it["record"], prefix="%s_" % idx_key)
+                elif kind == "image":
+                    md5s = (it.get("fullmd5") or "", it.get("thumbfullmd5") or "")
+                    for src in self.rec_index.find_image(slot, bslot, idx_key, did, md5s):
+                        out = media_mod.save_image(src, self.media_dir, self.key,
+                                                   name="%s_%s" % (tag, os.path.basename(src).split(".")[0][:12]))
+                        if out:
+                            it["media_path"] = os.path.relpath(out, self.out_dir)
+                            self.stats["media_ok"] += 1
+                            break
+                elif kind == "video":
+                    src = self.rec_index.find_video(slot, idx_key, did)
+                    if src and os.path.exists(src):
+                        if os.path.getsize(src) > self.max_media_bytes:
+                            self.stats["media_skipped"] += 1
+                        else:
+                            ext = os.path.splitext(src)[1] or ".mp4"
+                            dst = media_mod.copy_media(src, self.media_dir,
+                                                       "%s_%s%s" % (tag, idx_key, ext))
+                            it["media_path"] = os.path.relpath(dst, self.out_dir)
+                            self.stats["media_ok"] += 1
+                elif kind == "file":
+                    fname = it.get("title") or ""
+                    src = self.rec_index.find_file(slot, talker_md5, idx_key, did, fname)
+                    if not src and fname:
+                        src = media_mod.find_file(self.account, fname, ts)
+                    if src and os.path.exists(src):
+                        if os.path.getsize(src) > self.max_media_bytes:
+                            self.stats["media_skipped"] += 1
+                        else:
+                            dst = media_mod.copy_media(
+                                src, self.media_dir,
+                                "%s_%s" % (tag, _safe_filename(fname or os.path.basename(src), 60)))
+                            it["media_path"] = os.path.relpath(dst, self.out_dir)
+                            self.stats["media_ok"] += 1
+                it.pop("dataid", None)
+                it.pop("fullmd5", None)
+                it.pop("thumbfullmd5", None)
+
+        _walk(rec)
 
     # ---------------------------------------------------------------- 主流程
     def run(self, verbose: bool = True) -> Dict:
@@ -234,18 +308,28 @@ class Builder:
                 sname = "我" if is_self else self.names.get(sender, sender or "")
 
                 exists = self.cur.execute(
-                    "select 1 from messages where uid=?", (uid,)).fetchone()
+                    "select kind, text from messages where uid=?", (uid,)).fetchone()
                 if exists:
+                    # 旧语音后来在微信里点过「转文字」时，增量同步顺便补齐正文
+                    if info["kind"] == "voice" and len(info["text"]) > len(exists[1] or ""):
+                        self.cur.execute("update messages set text=? where uid=?", (info["text"], uid))
+                        self.cur.execute("delete from msg_fts where uid=?", (uid,))
+                        self.cur.execute("insert into msg_fts(text,talker_name,uid) values(?,?,?)",
+                                         (info["text"], talker_name, uid))
                     self.stats["dup"] += 1
                     continue
 
                 media_path, media_src = "", ""
+                extra_json = ""
                 if info["kind"] == "image":
                     media_path, media_src = self._save_image(uid, talker, ts, packed or b"", info["md5"])
                 elif info["kind"] == "video":
                     media_path, media_src = self._save_video(uid, ts, info["md5"], packed or b"")
                 elif info["kind"] == "file":
                     media_path, media_src = self._save_file(uid, ts, info["title"])
+                elif info["kind"] == "record" and info.get("record"):
+                    self._resolve_record_media(uid, md5, lid, ts, packed or b"", info["record"])
+                    extra_json = json.dumps(info["record"], ensure_ascii=False)
                 if media_path:
                     self.stats["media_ok"] += 1
                 elif info["kind"] in ("image", "video", "file"):
@@ -253,13 +337,14 @@ class Builder:
 
                 self.cur.execute(
                     "insert or replace into messages(uid,talker,talker_name,sender,sender_name,"
-                    "is_self,ts,local_type,kind,text,url,quoted,media_path,media_kind,src_table)"
-                    " values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "is_self,ts,local_type,kind,text,url,quoted,media_path,media_kind,src_table,extra)"
+                    " values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (uid, talker, talker_name, sender, sname, is_self, ts, ltype,
                      info["kind"], info["text"], info["url"], info["quoted"],
-                     media_path or "", info["kind"] if media_path else "", table))
+                     media_path or "", info["kind"] if media_path else "", table, extra_json))
+                fts_text = info["text"] + ("\n" + info["quoted"] if info.get("quoted") else "")
                 self.cur.execute("insert into msg_fts(text,talker_name,uid) values(?,?,?)",
-                                 (info["text"], talker_name, uid))
+                                 (fts_text, talker_name, uid))
                 if media_path:
                     self.cur.execute(
                         "insert or replace into media(id,uid,kind,name,src,out,size,status)"
@@ -285,7 +370,7 @@ class Builder:
     # ---------------------------------------------------------------- 导出
     def export_jsonl(self, path: str, limit: int = 0) -> int:
         q = ("select uid,talker,talker_name,sender,sender_name,is_self,ts,kind,text,url,"
-             "quoted,media_path from messages order by ts")
+             "quoted,media_path,extra from messages order by ts")
         if limit:
             q += " limit %d" % limit
         n = 0
@@ -299,6 +384,11 @@ class Builder:
                     "ts": row[6], "kind": row[7], "text": row[8], "url": row[9],
                     "quoted": row[10], "media": row[11],
                 }
+                if row[12]:
+                    try:
+                        rec["record"] = json.loads(row[12])
+                    except Exception:  # noqa: BLE001
+                        pass
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
                 n += 1
         return n
@@ -337,3 +427,215 @@ class Builder:
     def close(self) -> None:
         self.con.commit()
         self.con.close()
+
+
+# ---------------------------------------------------------------- 定向 Markdown 导出
+
+def _md_media_line(rel_path: str, label: str = "") -> str:
+    if not rel_path:
+        return ""
+    low = rel_path.lower()
+    fname = label or os.path.basename(rel_path)
+    if low.endswith((".png", ".jpg", ".jpeg", ".gif", ".webp")):
+        return "![%s](<%s>)" % (fname, rel_path)
+    if low.endswith((".mp4", ".mov")):
+        return "[🎬 视频：%s](<%s>)" % (fname, rel_path)
+    return "[📎 %s](<%s>)" % (fname, rel_path)
+
+
+def _parse_date_bound(val: Optional[str], end: bool = False) -> Optional[int]:
+    if not val:
+        return None
+    s = val.strip()
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            dt = datetime.datetime.strptime(s, fmt)
+            if fmt == "%Y-%m-%d" and end:
+                dt = dt.replace(hour=23, minute=59, second=59)
+            return int(dt.timestamp())
+        except ValueError:
+            continue
+    raise SystemExit("时间格式无法识别：%s（请用 YYYY-MM-DD 或 YYYY-MM-DD HH:MM）" % val)
+
+
+def _render_record_md(rec: Dict, resolve_path, depth: int = 1) -> List[str]:
+    prefix = "> " * depth
+    title = rec.get("title") or "聊天记录"
+    items = rec.get("items") or []
+    lines = ["%s**📦 %s**（共 %d 条）" % (prefix, title, len(items)), prefix.rstrip()]
+    for it in items:
+        who = it.get("sender") or "未知"
+        tm = (" `%s`" % it["time"]) if it.get("time") else ""
+        if it.get("kind") == "record" and it.get("record"):
+            lines.append("%s- **%s**%s 转发了聊天记录：" % (prefix, who, tm))
+            lines.extend(_render_record_md(it["record"], resolve_path, depth + 1))
+            continue
+        lines.append("%s- **%s**%s" % (prefix, who, tm))
+        if it.get("quoted"):
+            lines.append("%s  > 引用：%s" % (prefix, it["quoted"].replace("\n", " ")))
+        txt = (it.get("text") or "").strip()
+        if txt and not (it.get("kind") == "image" and txt == "[图片]" and it.get("media_path")):
+            for ln in txt.splitlines():
+                lines.append("%s  %s" % (prefix, ln))
+        if it.get("url") and it["url"] not in txt:
+            lines.append("%s  <%s>" % (prefix, it["url"]))
+        if it.get("media_path"):
+            mref = resolve_path(it["media_path"])
+            if mref:
+                lines.append("%s  %s" % (prefix, _md_media_line(mref, it.get("title") or "")))
+    return lines
+
+
+def export_segment_markdown(
+    archive_db: str,
+    base_dir: str,
+    out_path: str,
+    talker: Optional[str] = None,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
+    keyword: Optional[str] = None,
+    copy_media: bool = True,
+) -> Dict:
+    """按会话 / 时间段 / 关键词导出带媒体与图片的 Markdown。
+
+    当 copy_media=True 时，若 out_path 为目录（或不以 .md 结尾），创建目录并生成
+    chat.md + media/（只拷贝本段用到的媒体）；若 out_path 以 .md 结尾，则在同目录建
+    <stem>_media/ 存放本段媒体。
+    """
+    con = sqlite3.connect(archive_db)
+    con.row_factory = sqlite3.Row
+    cols = {r[1] for r in con.execute("pragma table_info(messages)")}
+    has_extra = "extra" in cols
+
+    where, params = [], []
+    matched_sessions = []
+    if talker:
+        sessions = con.execute(
+            "select talker, name from sessions where talker=? or name=? or name like ? or talker like ?",
+            (talker, talker, "%%%s%%" % talker, "%%%s%%" % talker)).fetchall()
+        if not sessions:
+            con.close()
+            raise SystemExit("找不到匹配的会话：%s（可先运行 list 查看会话名）" % talker)
+        matched_sessions = [dict(r) for r in sessions]
+        t_ids = [r["talker"] for r in sessions]
+        where.append("talker in (%s)" % ",".join("?" * len(t_ids)))
+        params.extend(t_ids)
+
+    ts_from = _parse_date_bound(date_from, end=False)
+    ts_to = _parse_date_bound(date_to, end=True)
+    if ts_from is not None:
+        where.append("ts >= ?")
+        params.append(ts_from)
+    if ts_to is not None:
+        where.append("ts <= ?")
+        params.append(ts_to)
+    if keyword:
+        where.append("(text like ? or url like ?)")
+        params.extend(["%%%s%%" % keyword, "%%%s%%" % keyword])
+
+    sql = ("select uid,talker,talker_name,sender_name,is_self,ts,kind,text,url,quoted,media_path"
+           + (",extra" if has_extra else ",'' as extra")
+           + " from messages")
+    if where:
+        sql += " where " + " and ".join(where)
+    sql += " order by ts asc"
+    rows = [dict(r) for r in con.execute(sql, params).fetchall()]
+    con.close()
+
+    if not rows:
+        raise SystemExit("所选条件下没有匹配的消息。")
+
+    out_abs = os.path.abspath(out_path)
+    if out_abs.lower().endswith(".md"):
+        md_file = out_abs
+        out_root = os.path.dirname(md_file)
+        stem = os.path.splitext(os.path.basename(md_file))[0]
+        media_sub = stem + "_media"
+    else:
+        out_root = out_abs
+        md_file = os.path.join(out_root, "chat.md")
+        media_sub = "media"
+    os.makedirs(out_root, exist_ok=True)
+    media_dst_dir = os.path.join(out_root, media_sub)
+
+    copied = 0
+    copied_cache: Dict[str, str] = {}
+
+    def resolve_path(rel_media: str) -> str:
+        nonlocal copied
+        if not rel_media:
+            return ""
+        src = os.path.join(base_dir, rel_media)
+        if not copy_media:
+            return os.path.abspath(src)
+        if rel_media in copied_cache:
+            return copied_cache[rel_media]
+        if not os.path.exists(src):
+            return ""
+        fname = os.path.basename(src)
+        media_mod.copy_media(src, media_dst_dir, fname)
+        ref = "%s/%s" % (media_sub, fname)
+        copied_cache[rel_media] = ref
+        copied += 1
+        return ref
+
+    title_name = (matched_sessions[0]["name"] or matched_sessions[0]["talker"]) if len(matched_sessions) == 1 else (
+        talker or "微信聊天记录")
+    t_min = datetime.datetime.fromtimestamp(rows[0]["ts"]).strftime("%Y-%m-%d %H:%M")
+    t_max = datetime.datetime.fromtimestamp(rows[-1]["ts"]).strftime("%Y-%m-%d %H:%M")
+
+    lines = [
+        "# %s" % title_name,
+        "",
+        "- **时间范围**：%s ~ %s" % (t_min, t_max),
+        "- **消息条数**：%d 条" % len(rows),
+    ]
+    if keyword:
+        lines.append("- **关键词筛选**：`%s`" % keyword)
+    lines.extend(["- **导出时间**：%s" % datetime.datetime.now().strftime("%Y-%m-%d %H:%M"), ""])
+
+    prev_day = None
+    multi_talker = len({r["talker"] for r in rows}) > 1
+    for r in rows:
+        day = datetime.datetime.fromtimestamp(r["ts"]).strftime("%Y-%m-%d")
+        if day != prev_day:
+            lines.extend(["", "## %s" % day, ""])
+            prev_day = day
+        when = datetime.datetime.fromtimestamp(r["ts"]).strftime("%H:%M")
+        who = "我" if r["is_self"] else (r["sender_name"] or "对方")
+        tlabel = (" · `%s`" % (r["talker_name"] or r["talker"])) if multi_talker else ""
+        lines.append("### `%s` %s%s" % (when, who, tlabel))
+        lines.append("")
+        if r.get("quoted"):
+            lines.append("> 引用：%s" % r["quoted"].replace("\n", " "))
+            lines.append("")
+
+        rec_obj = None
+        if r["kind"] == "record" and r.get("extra"):
+            try:
+                rec_obj = json.loads(r["extra"])
+            except Exception:  # noqa: BLE001
+                rec_obj = None
+
+        if rec_obj and rec_obj.get("items"):
+            lines.extend(_render_record_md(rec_obj, resolve_path, depth=1))
+            lines.append("")
+        else:
+            txt = (r["text"] or "").strip()
+            if txt and not (r["kind"] == "image" and txt == "[图片]" and r.get("media_path")):
+                lines.append(txt)
+                lines.append("")
+            if r.get("url") and r["url"] not in txt:
+                lines.append("<%s>" % r["url"])
+                lines.append("")
+            if r.get("media_path"):
+                mref = resolve_path(r["media_path"])
+                if mref:
+                    lines.append(_md_media_line(mref))
+                    lines.append("")
+
+    with open(md_file, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines).rstrip() + "\n")
+
+    return {"md": md_file, "messages": len(rows), "media": copied,
+            "media_dir": media_dst_dir if (copy_media and copied) else ""}

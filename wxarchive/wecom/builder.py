@@ -1,0 +1,526 @@
+"""企业微信归一化入库构建器：解密后的双套库 + 明文附件缓存 → 标准 ``archive.db``。
+
+直接复用 ``wxarchive.archive.SCHEMA`` 的四张核心表（``messages``、``sessions``、``media``、``contacts``）
+及 ``msg_fts`` 中文 trigram 全文索引，使上层 ``viewer.py`` 与 ``export_segment_markdown`` 100% 零改动通用。
+
+同时支持读取并互补融合：
+1. ``decrypted/data/{user.db, session.db, message.db}``（5.x 跨平台主库）
+2. ``decrypted/profile/Messages1/{Session.db, Info.db}``（macOS Profile 原生库，补充最新未同步帧与同事名录）
+"""
+from __future__ import annotations
+
+import datetime
+import json
+import os
+import re
+import sqlite3
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+from .. import archive as archive_mod
+from . import media as wecom_media
+from . import parser as wecom_parser
+
+
+def _open_ro(path: str) -> sqlite3.Connection:
+    con = sqlite3.connect("file:%s?mode=ro" % path, uri=True)
+    con.text_factory = lambda b: b.decode("utf-8", "replace")
+    con.row_factory = sqlite3.Row
+    return con
+
+
+def _tables(con: sqlite3.Connection) -> List[str]:
+    return [r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+
+
+def _table_sql(con: sqlite3.Connection, table: str) -> str:
+    row = con.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
+    return str(row[0] or "") if row else ""
+
+
+def _cols(con: sqlite3.Connection, table: str) -> List[str]:
+    return [r[1] for r in con.execute('PRAGMA table_info("%s")' % table.replace('"', '""'))]
+
+
+def _pick_col(cols: List[str], candidates: Tuple[str, ...]) -> Optional[str]:
+    low = {c.lower(): c for c in cols}
+    for cand in candidates:
+        if cand.lower() in low:
+            return low[cand.lower()]
+    for cand in candidates:
+        cl = cand.lower()
+        for lc, orig in low.items():
+            if cl in lc:
+                return orig
+    return None
+
+
+def _uid_tag(uid: str) -> str:
+    clean = re.sub(r"[^\w.-]+", "_", uid or "")
+    return clean[-28:] or "msg"
+
+
+class WeComBuilder:
+    def __init__(self, account, decrypted_dir: str, out_dir: str,
+                 archive_db: str, max_media_mb: int = 50):
+        self.account = account
+        self.dec = decrypted_dir
+        self.out_dir = out_dir
+        self.media_dir = os.path.join(out_dir, "media")
+        self.db_path = archive_db
+        self.con = sqlite3.connect(archive_db)
+        self.con.executescript(archive_mod.SCHEMA)
+        cols = {r[1] for r in self.con.execute("PRAGMA table_info(messages)")}
+        if "extra" not in cols:
+            self.con.execute("ALTER TABLE messages ADD COLUMN extra TEXT DEFAULT ''")
+        self.cur = self.con.cursor()
+
+        # user_id_str -> (priority, display_name)
+        self._user_prio: Dict[str, Tuple[int, str]] = {}
+        self.users: Dict[str, str] = {}
+        # talker_id -> display_name
+        self.conv_names: Dict[str, str] = {}
+        # 数字会话 ID（如 Info.db 的 conv_id） -> 主库归一化 talker（如 R:1069... 或 S:a_b）
+        self.num_to_talker: Dict[str, str] = {}
+        # (talker, sender_id, ts_sec, ctype) / server_id 去重集合，防止两套库同一条消息重复入库
+        self._seen_fingerprints: Set[Tuple[str, str, int]] = set()
+        self._seen_server_ids: Set[str] = set()
+
+        self.media_index = wecom_media.WeComMediaIndex(account, decrypted_dir=decrypted_dir)
+        self.max_media_bytes = max_media_mb * 1024 * 1024
+        self.stats = {"new": 0, "dup": 0, "media_ok": 0, "media_miss": 0, "media_skipped": 0}
+
+        # 预加载已有归档里的消息指纹，保证多次增量同步时跨库幂等
+        for uid, talker, sender, ts, ltype in self.con.execute(
+                "SELECT uid, talker, sender, ts, local_type FROM messages"):
+            self._seen_fingerprints.add((str(talker), str(sender), int(ts or 0)))
+            if ":svr:" in str(uid):
+                self._seen_server_ids.add(str(uid).split(":svr:", 1)[1])
+
+    def _put_user(self, uid: str, name: str, prio: int,
+                  remark: str = "", nick: str = "") -> None:
+        uid = str(uid or "").strip()
+        name = str(name or "").strip()
+        if not uid or not name or name.lower() == "null":
+            return
+        old = self._user_prio.get(uid)
+        if old is None or prio >= old[0]:
+            self._user_prio[uid] = (prio, name)
+            self.users[uid] = name
+            self.cur.execute(
+                "INSERT OR REPLACE INTO contacts(username, name, remark, nick) VALUES(?,?,?,?)",
+                (uid, name, remark or "", nick or name),
+            )
+
+    # ---------------------------------------------------------------- 联系人与会话名
+    def load_contacts(self) -> None:
+        # 1) Profile Messages1/Session.db -> USER(RID, name, alias)
+        p_sess = os.path.join(self.dec, "profile", "Messages1", "Session.db")
+        if os.path.isfile(p_sess):
+            try:
+                con = _open_ro(p_sess)
+                if "USER" in _tables(con):
+                    ucols = _cols(con, "USER")
+                    rid_c = _pick_col(ucols, ("RID", "id", "user_id"))
+                    name_c = _pick_col(ucols, ("name", "nick_name"))
+                    alias_c = _pick_col(ucols, ("alias",))
+                    if rid_c and name_c:
+                        sel = '"%s", "%s"' % (rid_c, name_c) + ((', "%s"' % alias_c) if alias_c else "")
+                        for row in con.execute('SELECT %s FROM "USER"' % sel):
+                            uid = str(row[0] or "")
+                            nm = str(row[1] or "").strip()
+                            al = str(row[2] or "").strip() if alias_c and len(row) > 2 else ""
+                            if al:
+                                self._put_user(uid, al, 2, remark=al, nick=nm)
+                            if nm:
+                                self._put_user(uid, nm, 1, nick=nm)
+                con.close()
+            except sqlite3.Error:
+                pass
+
+        # 2) Data user.db -> user_table / wechat_contactV1 / room_robot / external_user_relation_v3
+        u_db = os.path.join(self.dec, "data", "user.db")
+        if os.path.isfile(u_db):
+            specs = [
+                ("user_table", ("id", "user_id"), (("name", 2), ("real_name", 2), ("account", 1))),
+                ("wechat_contactV1", ("wxid", "id"), (("name", 2), ("nick_name", 2))),
+                ("room_robot", ("robotid", "id"), (("name", 2),)),
+                ("external_user_relation_v3", ("user_id", "id"),
+                 (("remarks", 4), ("real_remarks", 3), ("corp_remark", 3))),
+            ]
+            try:
+                con = _open_ro(u_db)
+                avail = set(_tables(con))
+                for tbl, id_cands, col_prios in specs:
+                    if tbl not in avail:
+                        continue
+                    tcols = _cols(con, tbl)
+                    idc = _pick_col(tcols, id_cands)
+                    if not idc:
+                        continue
+                    picked = [(_pick_col(tcols, (cname,)), pr) for cname, pr in col_prios]
+                    picked = [(c, pr) for c, pr in picked if c]
+                    if not picked:
+                        continue
+                    sel = ", ".join('"%s"' % c for c, _ in picked)
+                    for row in con.execute('SELECT "%s", %s FROM "%s"' % (idc, sel, tbl)):
+                        uid = str(row[0] or "")
+                        for (_c, pr), val in zip(picked, list(row)[1:]):
+                            if val:
+                                self._put_user(uid, str(val), pr)
+                con.close()
+            except sqlite3.Error:
+                pass
+        self.con.commit()
+
+    def _register_talker_tokens(self, talker: str) -> None:
+        for tok in re.findall(r"\d{3,22}", talker):
+            if tok != self.account.vid:
+                self.num_to_talker.setdefault(tok, talker)
+
+    def load_sessions(self) -> None:
+        hints = self.account.conv_name_hints()
+
+        # 1) Data session.db -> conversation_table
+        s_db = os.path.join(self.dec, "data", "session.db")
+        if os.path.isfile(s_db):
+            try:
+                con = _open_ro(s_db)
+                for tbl in _tables(con):
+                    if "conversation" not in tbl.lower() or "user" in tbl.lower():
+                        continue
+                    tcols = _cols(con, tbl)
+                    idc = _pick_col(tcols, ("id", "conversation_id", "conv_id"))
+                    nmc = _pick_col(tcols, ("name", "roomname_remark", "display_name", "title"))
+                    if not idc:
+                        continue
+                    sel = '"%s"' % idc + ((', "%s"' % nmc) if nmc else "")
+                    for row in con.execute('SELECT %s FROM "%s"' % (sel, tbl)):
+                        cid = str(row[0] or "").strip()
+                        if not cid:
+                            continue
+                        raw_nm = str(row[1] or "").strip() if (nmc and len(row) > 1 and row[1]) else ""
+                        self._register_talker_tokens(cid)
+                        resolved = self._resolve_talker_name(cid, raw_nm, hints)
+                        if resolved:
+                            self.conv_names[cid] = resolved
+                con.close()
+            except sqlite3.Error:
+                pass
+
+        # 2) Profile Messages1/Info.db -> CONVERSATION
+        p_info = os.path.join(self.dec, "profile", "Messages1", "Info.db")
+        if os.path.isfile(p_info):
+            try:
+                con = _open_ro(p_info)
+                if "CONVERSATION" in _tables(con):
+                    ccols = _cols(con, "CONVERSATION")
+                    nmc = _pick_col(ccols, ("name", "title"))
+                    id_cols = [c for c in ccols if c.upper() in ("RID", "LID", "CONV_ID", "CONVID", "ID")]
+                    if nmc and id_cols:
+                        for row in con.execute('SELECT * FROM "CONVERSATION"'):
+                            d = dict(zip(ccols, row))
+                            nm = str(d.get(nmc) or "").strip()
+                            ids = [str(d[ic]) for ic in id_cols if d.get(ic)]
+                            # 若其中一个数字 ID 能对上 data/session.db 的 talker，则把其余数字 ID 一并桥接过去
+                            canonical = next((self.num_to_talker[i] for i in ids if i in self.num_to_talker), "")
+                            if not canonical and ids:
+                                canonical = ids[0]
+                            for i in ids:
+                                self.num_to_talker.setdefault(i, canonical)
+                            if nm and canonical and (canonical not in self.conv_names or self.conv_names[canonical] == canonical):
+                                self.conv_names[canonical] = nm
+                con.close()
+            except sqlite3.Error:
+                pass
+
+        # 用 hints 再补一轮仍未命名的会话
+        for tok, hname in hints.items():
+            tk = self.num_to_talker.get(tok, tok)
+            if hname and (tk not in self.conv_names or self.conv_names[tk] == tk):
+                self.conv_names[tk] = hname
+
+    def _resolve_talker_name(self, cid: str, raw_name: str, hints: Dict[str, str]) -> str:
+        if raw_name and raw_name.lower() != "null":
+            return raw_name
+        tokens = [t for t in re.split(r"[^0-9A-Za-z]+", cid) if t]
+        for t in tokens:
+            if t != self.account.vid and t in hints:
+                return hints[t]
+        for t in tokens:
+            if t != self.account.vid and t in self.users:
+                return self.users[t]
+        return self.conv_names.get(cid, cid)
+
+    def _display_sender(self, sender_id: str) -> str:
+        if not sender_id:
+            return "系统"
+        if self.account.is_me(sender_id):
+            return "我"
+        if sender_id in self.users:
+            return self.users[sender_id]
+        if sender_id.isdigit() and 0 < int(sender_id) < 1_000_000:
+            return "系统应用(%s)" % sender_id
+        return sender_id
+
+    # ---------------------------------------------------------------- 媒体保存
+    def _save_media_meta(self, uid_tag: str, meta: Dict[str, Any], ts: int) -> Tuple[str, str]:
+        src = self.media_index.resolve(
+            size=int(meta.get("size") or 0),
+            hashes=meta.get("hashes") or [],
+            name=meta.get("name") or "",
+            ts=ts,
+        )
+        if not src or not os.path.isfile(src):
+            return "", ""
+        try:
+            sz = os.path.getsize(src)
+        except OSError:
+            return "", ""
+        if sz > self.max_media_bytes:
+            self.stats["media_skipped"] += 1
+            return "", src
+        out_name = wecom_media.normalize_target_filename(src, meta.get("name") or "", uid_tag)
+        dst = wecom_media.copy_media_file(src, self.media_dir, out_name)
+        return os.path.relpath(dst, self.out_dir), src
+
+    def _resolve_record_tree_media(self, uid: str, ts: int, rec: Dict[str, Any], prefix: str = "") -> None:
+        for idx, it in enumerate(rec.get("items") or []):
+            idx_key = "%s%d" % (prefix, idx)
+            if it.get("kind") == "record" and it.get("record"):
+                self._resolve_record_tree_media(uid, ts, it["record"], prefix="%s_" % idx_key)
+            meta = it.pop("media_meta", None)
+            if meta:
+                rel_p, _src = self._save_media_meta("%s_r%s" % (_uid_tag(uid), idx_key), meta, ts)
+                if rel_p:
+                    it["media_path"] = rel_p
+                    self.stats["media_ok"] += 1
+                else:
+                    self.stats["media_miss"] += 1
+
+    # ---------------------------------------------------------------- 消息表扫描与入库
+    def _ingest_db(self, db_path: str, source_tag: str, hints: Dict[str, str]) -> int:
+        if not os.path.isfile(db_path):
+            return 0
+        shadow_suffixes = ("_content", "_segdir", "_segments", "_docsize", "_idx", "_data", "_config", "_stat")
+        added = 0
+        con = _open_ro(db_path)
+        try:
+            for tbl in _tables(con):
+                if tbl.startswith("sqlite_") or any(tbl.endswith(s) for s in shadow_suffixes):
+                    continue
+                sql_def = _table_sql(con, tbl)
+                if sql_def.upper().lstrip().startswith("CREATE VIRTUAL"):
+                    continue
+                tcols = _cols(con, tbl)
+                conv_c = _pick_col(tcols, ("conversation_id", "conv_id", "session_id", "talker_id", "chat_id"))
+                sender_c = _pick_col(tcols, ("sender_id", "from_user", "sender", "talker"))
+                time_c = _pick_col(tcols, ("send_time", "create_time", "msg_time", "timestamp"))
+                content_c = _pick_col(tcols, ("content", "msg_content", "message_content", "body"))
+                if not (conv_c and sender_c and time_c and content_c):
+                    continue
+                # 排除会话表（如 CONVERSATION 虽有 time 但无独立消息序列；确保表名含 message/msg）
+                if "message" not in tbl.lower() and tbl.upper() != "MESSAGE":
+                    continue
+
+                msgid_c = _pick_col(tcols, ("message_id", "msg_id", "msgid", "local_id", "id"))
+                svrid_c = _pick_col(tcols, ("server_id", "svrid", "remote_id"))
+                ctype_c = _pick_col(tcols, ("content_type", "msg_type", "message_type", "type"))
+                extra_c = _pick_col(tcols, ("extra_content", "local_extra_content", "extra"))
+
+                select_cols = [
+                    "rowid AS _rowid",
+                    '"%s" AS _conv' % conv_c,
+                    '"%s" AS _sender' % sender_c,
+                    '"%s" AS _ts' % time_c,
+                    '"%s" AS _content' % content_c,
+                    ('"%s" AS _msgid' % msgid_c) if msgid_c else "rowid AS _msgid",
+                    ('"%s" AS _svrid' % svrid_c) if svrid_c else "'' AS _svrid",
+                    ('"%s" AS _ctype' % ctype_c) if ctype_c else "0 AS _ctype",
+                    ('"%s" AS _extra' % extra_c) if extra_c else "NULL AS _extra",
+                ]
+                query = 'SELECT %s FROM "%s" ORDER BY "%s" ASC, rowid ASC' % (
+                    ", ".join(select_cols), tbl.replace('"', '""'), time_c
+                )
+                for row in con.execute(query):
+                    raw_conv = str(row["_conv"] or "").strip()
+                    if not raw_conv:
+                        continue
+                    talker = self.num_to_talker.get(raw_conv, raw_conv)
+                    self._register_talker_tokens(talker)
+                    talker_name = self.conv_names.get(talker) or self._resolve_talker_name(talker, "", hints)
+                    self.conv_names[talker] = talker_name
+
+                    sender_id = str(row["_sender"] or "").strip()
+                    try:
+                        ts = int(row["_ts"] or 0)
+                    except (TypeError, ValueError):
+                        ts = 0
+                    if ts > 10 ** 12:
+                        ts //= 1000
+                    if ts <= 0:
+                        continue
+
+                    try:
+                        ctype = int(row["_ctype"] or 0)
+                    except (TypeError, ValueError):
+                        ctype = 0
+
+                    svrid = str(row["_svrid"] or "").strip()
+                    if svrid in ("0", "None", "null"):
+                        svrid = ""
+                    msgid = str(row["_msgid"] or row["_rowid"])
+
+                    uid = (
+                        "wecom:%s:svr:%s" % (talker, svrid)
+                        if svrid
+                        else "wecom:%s:%s:%s" % (source_tag, talker, msgid)
+                    )
+
+                    fp_key = (talker, sender_id, ts)
+                    if (svrid and svrid in self._seen_server_ids) or (
+                        source_tag == "prof" and fp_key in self._seen_fingerprints
+                    ):
+                        self.stats["dup"] += 1
+                        continue
+
+                    if self.cur.execute("SELECT 1 FROM messages WHERE uid=?", (uid,)).fetchone():
+                        self._seen_fingerprints.add(fp_key)
+                        if svrid:
+                            self._seen_server_ids.add(svrid)
+                        self.stats["dup"] += 1
+                        continue
+
+                    info = wecom_parser.parse_message(ctype, row["_content"], row["_extra"])
+                    is_self = 1 if self.account.is_me(sender_id) else 0
+                    sname = self._display_sender(sender_id)
+
+                    media_path, media_src = "", ""
+                    extra_json = ""
+                    if info["kind"] == "record" and info.get("record"):
+                        self._resolve_record_tree_media(uid, ts, info["record"])
+                        extra_json = json.dumps(info["record"], ensure_ascii=False)
+                    elif info.get("media_items"):
+                        for m_item in info["media_items"]:
+                            media_path, media_src = self._save_media_meta(_uid_tag(uid), m_item, ts)
+                            if media_path:
+                                break
+                        if media_path:
+                            self.stats["media_ok"] += 1
+                        elif info["kind"] in ("image", "video", "file", "voice"):
+                            self.stats["media_miss"] += 1
+                    elif info["kind"] in ("image", "video", "file"):
+                        self.stats["media_miss"] += 1
+
+                    self.cur.execute(
+                        "INSERT OR REPLACE INTO messages("
+                        "uid, talker, talker_name, sender, sender_name, is_self, ts, local_type,"
+                        "kind, text, url, quoted, media_path, media_kind, src_table, extra"
+                        ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (
+                            uid, talker, talker_name, sender_id, sname, is_self, ts, ctype,
+                            info["kind"], info["text"], info["url"], info["quoted"],
+                            media_path, info["kind"] if media_path else "",
+                            "%s:%s" % (source_tag, tbl), extra_json,
+                        ),
+                    )
+                    fts_text = (info["text"] or "") + ("\n" + info["quoted"] if info.get("quoted") else "")
+                    self.cur.execute(
+                        "INSERT INTO msg_fts(text, talker_name, uid) VALUES(?,?,?)",
+                        (fts_text, talker_name, uid),
+                    )
+                    if media_path:
+                        abs_mp = os.path.join(self.out_dir, media_path)
+                        self.cur.execute(
+                            "INSERT OR REPLACE INTO media(id, uid, kind, name, src, out, size, status)"
+                            " VALUES(?,?,?,?,?,?,?,?)",
+                            (
+                                uid, uid, info["kind"], os.path.basename(media_path),
+                                media_src, media_path,
+                                os.path.getsize(abs_mp) if os.path.exists(abs_mp) else 0,
+                                "ok",
+                            ),
+                        )
+
+                    self._seen_fingerprints.add(fp_key)
+                    if svrid:
+                        self._seen_server_ids.add(svrid)
+                    self.stats["new"] += 1
+                    added += 1
+        finally:
+            con.close()
+        return added
+
+    def run(self) -> Dict[str, int]:
+        data_msg = os.path.join(self.dec, "data", "message.db")
+        prof_msg = os.path.join(self.dec, "profile", "Messages1", "Info.db")
+        if not os.path.isfile(data_msg) and not os.path.isfile(prof_msg):
+            raise SystemExit("找不到解密后的企业微信消息库（%s 或 %s）" % (data_msg, prof_msg))
+
+        self.load_contacts()
+        self.load_sessions()
+        hints = self.account.conv_name_hints()
+
+        # 先入主库 data/message.db，再用 profile/Messages1/Info.db 补齐最新未落主库的消息
+        self._ingest_db(data_msg, "data", hints)
+        self._ingest_db(prof_msg, "prof", hints)
+
+        # 刷新会话汇总表与名称
+        for tk, nm in self.conv_names.items():
+            if nm and nm != tk:
+                self.cur.execute(
+                    "UPDATE messages SET talker_name=? WHERE talker=? AND (talker_name='' OR talker_name=talker)",
+                    (nm, tk),
+                )
+        self.cur.execute("""
+            INSERT OR REPLACE INTO sessions(talker, name, msg_count, first_ts, last_ts)
+            SELECT talker, MAX(talker_name), COUNT(*), MIN(ts), MAX(ts)
+            FROM messages GROUP BY talker
+        """)
+        self.cur.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('platform', 'wecom')")
+        self.cur.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('wxid', ?)", (self.account.vid,))
+        self.cur.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('profile_id', ?)", (self.account.profile_id,))
+        self.cur.execute(
+            "INSERT OR REPLACE INTO meta(k, v) VALUES('built_at', ?)",
+            (datetime.datetime.now().isoformat(timespec="seconds"),),
+        )
+        self.con.commit()
+        return self.stats
+
+    def export_jsonl(self, path: str, limit: int = 0) -> int:
+        return archive_mod.Builder.export_jsonl(self, path, limit=limit)  # type: ignore[arg-type]
+
+    def export_markdown(self, path: str) -> int:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        sessions = list(self.con.execute(
+            "SELECT talker, name, msg_count, first_ts, last_ts FROM sessions ORDER BY last_ts DESC"
+        ))
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("# 企业微信聊天归档（账号 %s）\n\n" % self.account.vid)
+            f.write("导出时间：%s\n\n" % datetime.datetime.now().strftime("%Y-%m-%d %H:%M"))
+            for talker, name, cnt, first, last in sessions:
+                f.write("\n## %s（%d 条）\n\n" % (name or talker, cnt))
+                f.write("时间范围：%s ~ %s\n\n" % (
+                    datetime.datetime.fromtimestamp(first).strftime("%Y-%m-%d"),
+                    datetime.datetime.fromtimestamp(last).strftime("%Y-%m-%d"),
+                ))
+                prev_day = None
+                for ts, sender, is_self, _kind, text, url, mpath in self.con.execute(
+                        "SELECT ts, sender_name, is_self, kind, text, url, media_path"
+                        " FROM messages WHERE talker=? ORDER BY ts", (talker,)):
+                    day = datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
+                    if day != prev_day:
+                        f.write("\n### %s\n\n" % day)
+                        prev_day = day
+                    when = datetime.datetime.fromtimestamp(ts).strftime("%H:%M")
+                    who = "我" if is_self else (sender or "对方")
+                    line = "- `%s` **%s**：%s" % (when, who, (text or "").replace("\n", " "))
+                    if url and url not in (text or ""):
+                        line += " <%s>" % url
+                    if mpath:
+                        line += " → `%s`" % mpath
+                    f.write(line + "\n")
+        return len(sessions)
+
+    def close(self) -> None:
+        self.con.commit()
+        self.con.close()

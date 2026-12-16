@@ -6,30 +6,44 @@
 from __future__ import annotations
 
 import datetime
-import html
 import json
 import os
 import sqlite3
-from typing import Dict, List
+from typing import Dict
 
-MAX_MESSAGES = 4000      # 超过这个量建议用 `cli.py search` 或分批导出
+MAX_MESSAGES = 0      # 0 表示导出全部消息；前端按会话/时间过滤并分批渲染
 
 
 def _fmt_ts(ts: int) -> str:
     return datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M")
 
 
-def collect(archive_db: str, limit: int = MAX_MESSAGES) -> Dict:
+def collect(archive_db: str, limit: int = MAX_MESSAGES, base_dir: str = "") -> Dict:
     con = sqlite3.connect(archive_db)
     con.row_factory = sqlite3.Row
+    cols = {r[1] for r in con.execute("pragma table_info(messages)")}
+    has_extra = "extra" in cols
+    has_quoted = "quoted" in cols
     sessions = [dict(r) for r in con.execute(
         "select talker,name,msg_count,first_ts,last_ts from sessions order by last_ts desc")]
+    sel = ("select uid,talker,talker_name,sender_name,is_self,ts,kind,text,url,media_path"
+           + (",quoted" if has_quoted else ",'' as quoted")
+           + (",extra" if has_extra else ",'' as extra")
+           + " from messages order by ts desc")
+    params = ()
+    if limit and limit > 0:
+        sel += " limit ?"
+        params = (limit,)
     rows = []
-    for r in con.execute(
-            "select uid,talker,talker_name,sender_name,is_self,ts,kind,text,url,media_path"
-            " from messages order by ts desc limit ?", (limit,)):
+    for r in con.execute(sel, params):
         d = dict(r)
         d["time"] = _fmt_ts(d["ts"])
+        extra = d.pop("extra", "")
+        if extra and d["kind"] == "record":
+            try:
+                d["record"] = json.loads(extra)
+            except Exception:  # noqa: BLE001
+                pass
         rows.append(d)
     rows.reverse()
     media_kind = {}
@@ -37,8 +51,21 @@ def collect(archive_db: str, limit: int = MAX_MESSAGES) -> Dict:
         media_kind[r[0]] = r[1]
     for r in rows:
         r["media_kind"] = media_kind.get(r["uid"], "")
+    meta = {}
+    try:
+        for k, v in con.execute("select k, v from meta"):
+            meta[k] = v
+    except sqlite3.Error:
+        pass
     con.close()
-    return {"sessions": sessions, "messages": rows, "generated": _fmt_ts(int(datetime.datetime.now().timestamp()))}
+    return {
+        "platform": meta.get("platform", "wechat"),
+        "wxid": meta.get("wxid", ""),
+        "sessions": sessions,
+        "messages": rows,
+        "base_dir": base_dir,
+        "generated": _fmt_ts(int(datetime.datetime.now().timestamp())),
+    }
 
 
 HTML = r"""<!DOCTYPE html>
@@ -50,19 +77,36 @@ HTML = r"""<!DOCTYPE html>
 <style>
   :root{
     --bg:#f7f7f8; --panel:#fff; --line:#e6e6e9; --text:#1c1c1e; --sub:#6b6b70;
-    --accent:#1a7f5a; --bubble:#fff; --self:#d8f2e4; --hover:#f0f0f2;
+    --accent:#1a7f5a; --accent-hover:#15694a; --bubble:#fff; --self:#d8f2e4; --hover:#f0f0f2;
     font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Helvetica Neue",Arial,sans-serif;
   }
   *{box-sizing:border-box}
   body{margin:0;background:var(--bg);color:var(--text);font-size:14px;line-height:1.6}
-  header{padding:14px 20px;background:var(--panel);border-bottom:1px solid var(--line);
-         display:flex;align-items:baseline;gap:14px;position:sticky;top:0;z-index:5}
-  header h1{font-size:15px;margin:0;font-weight:600}
-  header .meta{color:var(--sub);font-size:12px}
-  header input{margin-left:auto;padding:6px 10px;border:1px solid var(--line);border-radius:6px;
-               width:260px;font-size:13px;outline:none;background:#fafafa}
+  header{background:var(--panel);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:10}
+  .bar{padding:10px 18px;display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+  .bar-sub{padding:7px 18px;border-top:1px solid #f0f0f3;background:#fbfbfc;
+           display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px}
+  header h1{font-size:15px;margin:0;font-weight:600;white-space:nowrap}
+  header .meta{color:var(--sub);font-size:12px;white-space:nowrap}
+  header input[type="search"],header input[type="text"],header input[type="date"]{
+    padding:5px 9px;border:1px solid var(--line);border-radius:6px;font-size:12px;
+    outline:none;background:#fafafa;color:var(--text)}
   header input:focus{border-color:var(--accent);background:#fff}
-  .wrap{display:flex;height:calc(100vh - 53px)}
+  #q{margin-left:auto;width:240px;font-size:13px;padding:6px 10px}
+  .btn{padding:6px 12px;border-radius:6px;border:1px solid var(--line);background:#fff;
+       color:var(--text);font-size:12px;cursor:pointer;white-space:nowrap;display:inline-flex;
+       align-items:center;gap:4px;transition:background .12s,border-color .12s}
+  .btn:hover{background:var(--hover)}
+  .btn-primary{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:500}
+  .btn-primary:hover{background:var(--accent-hover);border-color:var(--accent-hover)}
+  .btn-chip{padding:3px 9px;border-radius:99px;font-size:12px;border:1px solid var(--line);
+            background:#fff;color:var(--sub);cursor:pointer}
+  .btn-chip:hover{background:var(--hover);color:var(--text)}
+  .btn-chip.active{background:#e7f5ee;border-color:var(--accent);color:var(--accent);font-weight:500}
+  .btn-toggle.active{background:#eef7f2;border-color:var(--accent);color:var(--accent);font-weight:500}
+  .date-sep{color:var(--sub)}
+  .filter-stat{margin-left:auto;color:var(--sub);font-size:12px}
+  .wrap{display:flex;height:calc(100vh - 118px)}
   aside{width:260px;flex:0 0 260px;background:var(--panel);border-right:1px solid var(--line);
         overflow:auto;padding:8px 0}
   aside .item{padding:9px 16px;cursor:pointer;border-left:3px solid transparent}
@@ -71,44 +115,344 @@ HTML = r"""<!DOCTYPE html>
   aside .item .n{font-weight:500;font-size:13px;display:block;overflow:hidden;
                  text-overflow:ellipsis;white-space:nowrap}
   aside .item .c{color:var(--sub);font-size:11px}
-  main{flex:1;overflow:auto;padding:18px 22px}
+  main{flex:1;overflow:auto;padding:18px 22px 72px;position:relative}
   .msg{display:flex;gap:10px;margin-bottom:14px;align-items:flex-start}
-  .msg .who{width:70px;flex:0 0 70px;text-align:right;color:var(--sub);font-size:12px;
-            padding-top:6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .msg .chk-wrap{display:none;padding-top:8px;flex:0 0 22px}
+  body.select-mode .msg .chk-wrap{display:block}
+  .msg .chk{width:16px;height:16px;accent-color:var(--accent);cursor:pointer}
+  .msg.selected .body{box-shadow:0 0 0 2px var(--accent)}
+  .msg .sel-quick{display:none;flex-direction:column;gap:4px;padding-top:4px;flex:0 0 auto;opacity:.75}
+  body.select-mode .msg .sel-quick{display:flex}
+  .msg:hover .sel-quick{opacity:1}
+  .sel-qbtn{padding:2px 7px;font-size:11px;border-radius:4px;border:1px solid var(--line);
+            background:#fff;color:var(--sub);cursor:pointer;white-space:nowrap}
+  .sel-qbtn:hover{border-color:var(--accent);color:var(--accent);background:#eef7f2}
+  .msg .who{width:76px;flex:0 0 76px;text-align:right;color:var(--sub);font-size:12px;
+            padding-top:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .msg .who .tm{display:block;font-size:10px;color:#999}
   .msg.self{flex-direction:row-reverse}
   .msg.self .who{text-align:left}
-  .body{max-width:min(680px,72%);background:var(--bubble);border:1px solid var(--line);
+  .body{max-width:min(680px,74%);background:var(--bubble);border:1px solid var(--line);
         border-radius:10px;padding:8px 12px;white-space:pre-wrap;word-break:break-word}
   .msg.self .body{background:var(--self);border-color:#bfe6d3}
-  .body img,.body video{max-width:100%;border-radius:8px;display:block;margin-top:4px}
+  .body img,.body video{max-width:100%;max-height:420px;border-radius:8px;display:block;margin-top:6px}
+  .body img{cursor:zoom-in}
   .body .chip{display:inline-block;font-size:11px;color:var(--sub);background:#f3f3f5;
               border-radius:4px;padding:1px 6px;margin-right:6px;vertical-align:1px}
   .body a{color:#0b6bcb;word-break:break-all}
   .day{text-align:center;color:var(--sub);font-size:12px;margin:18px 0 12px}
   .empty{color:var(--sub);text-align:center;margin-top:60px}
-  .hit{background:#fff3c4}
+  .load-more{display:block;margin:0 auto 16px;padding:7px 16px;border:1px solid var(--line);
+             background:var(--panel);border-radius:8px;cursor:pointer;font-size:13px;color:var(--text)}
+  .load-more:hover{background:var(--hover)}
+  .rec-card{background:#fafafa;border:1px solid #e2e2e7;border-radius:8px;padding:10px 12px;
+            cursor:pointer;min-width:240px;max-width:460px;white-space:normal;transition:background .12s,border-color .12s}
+  .msg.self .rec-card{background:rgba(255,255,255,.78);border-color:#b2dfca}
+  .rec-card:hover{background:#f2f7f4;border-color:var(--accent)}
+  .rec-title{font-weight:600;font-size:14px;color:var(--text);margin-bottom:4px;
+             display:flex;align-items:center;justify-content:space-between;gap:8px}
+  .rec-badge{font-size:11px;font-weight:500;color:var(--accent);background:#e7f5ee;
+             border-radius:4px;padding:1px 6px;white-space:nowrap}
+  .rec-preview{font-size:12px;color:var(--sub);line-height:1.5;border-top:1px solid #ececf0;
+               padding-top:6px;margin-top:4px}
+  .rec-preview div{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .rec-foot{font-size:12px;color:var(--accent);margin-top:6px;display:flex;align-items:center;
+            justify-content:space-between}
+  .sel-bar{position:fixed;left:50%;bottom:36px;transform:translateX(-50%);background:#1c1c1e;
+           color:#fff;padding:8px 14px;border-radius:10px;display:none;align-items:center;gap:10px;
+           box-shadow:0 10px 30px rgba(0,0,0,.28);z-index:30;font-size:13px}
+  body.select-mode .sel-bar{display:flex}
+  .sel-bar .btn{background:rgba(255,255,255,.12);border-color:rgba(255,255,255,.18);color:#fff}
+  .sel-bar .btn:hover{background:rgba(255,255,255,.22)}
+  .sel-bar .btn-primary{background:var(--accent);border-color:var(--accent)}
+  .modal-mask{position:fixed;inset:0;background:rgba(0,0,0,.45);display:none;align-items:center;
+              justify-content:center;z-index:50;padding:20px}
+  .modal-mask.open{display:flex}
+  .modal{background:var(--panel);width:min(760px,96vw);max-height:86vh;border-radius:12px;
+         display:flex;flex-direction:column;overflow:hidden;box-shadow:0 18px 50px rgba(0,0,0,.22)}
+  .modal-sm{width:min(540px,94vw)}
+  .modal-hd{padding:12px 16px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:8px;
+            background:#fbfbfc}
+  .modal-back{border:1px solid var(--line);background:#fff;border-radius:6px;padding:4px 10px;
+              cursor:pointer;font-size:12px;color:var(--text)}
+  .modal-back:hover{background:var(--hover)}
+  .modal-title-wrap{flex:1;min-width:0}
+  .modal-title{font-weight:600;font-size:15px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .modal-crumb{font-size:11px;color:var(--sub);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .modal-close{border:none;background:transparent;font-size:20px;line-height:1;cursor:pointer;
+               color:var(--sub);padding:4px 8px;border-radius:6px}
+  .modal-close:hover{background:var(--hover);color:var(--text)}
+  .modal-bd{flex:1;overflow:auto;padding:14px 18px;background:#f8f8fa}
+  .exp-box{background:#fff;border:1px solid var(--line);border-radius:8px;padding:12px 14px;margin-bottom:12px}
+  .exp-box label{display:flex;align-items:flex-start;gap:8px;margin:8px 0;cursor:pointer;font-size:13px}
+  .exp-box .hint{font-size:11px;color:var(--sub);display:block;margin-top:2px}
+  .exp-actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:12px}
+  .cmd-box{background:#f3f4f6;border:1px solid var(--line);border-radius:6px;padding:8px 10px;
+           font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;word-break:break-all;
+           color:#222;margin-top:6px}
+  .rec-item{background:#fff;border:1px solid var(--line);border-radius:9px;padding:10px 12px;margin-bottom:10px}
+  .rec-item-hd{display:flex;justify-content:space-between;align-items:baseline;gap:10px;
+               font-size:12px;color:var(--sub);margin-bottom:4px}
+  .rec-item-who{font-weight:600;color:#2c2c30}
+  .rec-item-body{white-space:pre-wrap;word-break:break-word;font-size:14px}
+  .rec-item-body img,.rec-item-body video{max-width:100%;max-height:420px;border-radius:8px;
+                                          display:block;margin-top:6px}
+  .rec-item-body img{cursor:zoom-in}
+  .rec-item-body a{color:#0b6bcb;word-break:break-all}
+  .rec-quote{font-size:12px;color:var(--sub);background:#f3f3f6;border-left:3px solid #c8c8d0;
+             padding:4px 8px;border-radius:4px;margin-bottom:6px;white-space:pre-wrap}
+  .lightbox{position:fixed;inset:0;background:rgba(0,0,0,.82);display:none;align-items:center;
+            justify-content:center;z-index:80;cursor:zoom-out;padding:24px}
+  .lightbox.open{display:flex}
+  .lightbox img{max-width:95vw;max-height:92vh;border-radius:8px;box-shadow:0 8px 32px rgba(0,0,0,.4)}
+  .toast{position:fixed;top:18px;left:50%;transform:translateX(-50%);background:#1c1c1e;color:#fff;
+         padding:8px 16px;border-radius:8px;font-size:13px;z-index:100;display:none;
+         box-shadow:0 8px 24px rgba(0,0,0,.22)}
+  .toast.show{display:block}
   footer{padding:6px 20px;border-top:1px solid var(--line);background:var(--panel);
          color:var(--sub);font-size:11px}
-  @media (max-width:820px){aside{display:none}.body{max-width:88%}}
+  @media (max-width:820px){aside{display:none}.body{max-width:88%}#q{width:100%;margin-left:0}}
 </style>
 </head>
 <body>
 <header>
-  <h1>微信聊天归档</h1>
-  <span class="meta" id="stat"></span>
-  <input id="q" placeholder="搜索文字 / 链接（本地过滤）">
+  <div class="bar">
+    <h1>微信聊天归档</h1>
+    <span class="meta" id="stat"></span>
+    <input id="q" type="search" placeholder="搜索文字 / 链接 / 合并转发内容">
+    <button class="btn btn-toggle" id="toggleSelectBtn" title="勾选任意多条消息（支持 Shift 连选）">☑ 勾选模式</button>
+    <button class="btn btn-primary" id="openExportBtn">⬇ 导出 Markdown</button>
+  </div>
+  <div class="bar-sub">
+    <span style="color:var(--sub)">时间筛选：</span>
+    <input type="date" id="dateFrom" title="起始日期">
+    <span class="date-sep">至</span>
+    <input type="date" id="dateTo" title="结束日期">
+    <button class="btn-chip active" data-range="all">全部</button>
+    <button class="btn-chip" data-range="7">近7天</button>
+    <button class="btn-chip" data-range="30">近30天</button>
+    <button class="btn-chip" data-range="90">近90天</button>
+    <button class="btn-chip" data-range="year">今年</button>
+    <span class="filter-stat" id="filterStat"></span>
+  </div>
 </header>
 <div class="wrap">
   <aside id="sessions"></aside>
   <main id="stream"></main>
 </div>
 <footer id="foot"></footer>
+
+<div class="sel-bar" id="selBar">
+  <span id="selCount">已选 0 条（提示：Shift+点击可连选一段）</span>
+  <button class="btn" id="selAllBtn">全选当前筛选</button>
+  <button class="btn" id="selClearBtn">清空</button>
+  <button class="btn btn-primary" id="selExportBtn">⬇ 导出所选 MD</button>
+</div>
+
+<div class="modal-mask" id="recModal">
+  <div class="modal" role="dialog" aria-modal="true">
+    <div class="modal-hd">
+      <button class="modal-back" id="recBack" style="display:none">‹ 返回上一层</button>
+      <div class="modal-title-wrap">
+        <div class="modal-title" id="recTitle"></div>
+        <div class="modal-crumb" id="recCrumb"></div>
+      </div>
+      <button class="btn" id="recCopyMdBtn" title="复制本组（含嵌套）为 Markdown">📋 复制 MD</button>
+      <button class="btn btn-primary" id="recDownMdBtn" title="下载本组（含嵌套）为 Markdown">⬇ 导出 MD</button>
+      <button class="modal-close" id="recClose" title="关闭 (Esc)">×</button>
+    </div>
+    <div class="modal-bd" id="recBody"></div>
+  </div>
+</div>
+
+<div class="modal-mask" id="expModal">
+  <div class="modal modal-sm" role="dialog" aria-modal="true">
+    <div class="modal-hd">
+      <div class="modal-title-wrap">
+        <div class="modal-title">导出会话为 Markdown（含图片与媒体）</div>
+        <div class="modal-crumb" id="expSummary"></div>
+      </div>
+      <button class="modal-close" id="expClose" title="关闭 (Esc)">×</button>
+    </div>
+    <div class="modal-bd">
+      <div class="exp-box">
+        <div style="font-weight:600;margin-bottom:4px">图片与媒体路径格式</div>
+        <label>
+          <input type="radio" name="pathMode" value="abs" checked>
+          <span><strong>本机绝对路径（推荐）</strong>
+            <span class="hint">下载的 .md 放在桌面、Downloads、Obsidian、Typora 等任意位置打开都能直接显示图片</span>
+          </span>
+        </label>
+        <label>
+          <input type="radio" name="pathMode" value="rel">
+          <span><strong>相对路径（<code>media/...</code>）</strong>
+            <span class="hint">适合把 .md 放回当前归档目录（与 <code>media/</code> 同级）一起保存</span>
+          </span>
+        </label>
+        <div class="exp-actions">
+          <button class="btn btn-primary" id="expDownloadBtn">⬇ 下载 .md 文件</button>
+          <button class="btn" id="expCopyBtn">📋 复制全部 Markdown</button>
+        </div>
+      </div>
+      <div class="exp-box" id="cliBundleBox">
+        <div style="display:flex;justify-content:space-between;align-items:center">
+          <strong style="font-size:12px">想打包成独立文件夹（含本段精简 media/ 发给别人）？</strong>
+          <button class="btn" id="expCopyCmdBtn" style="padding:3px 8px">复制命令</button>
+        </div>
+        <div class="cmd-box" id="expCliCmd"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="lightbox" id="lightbox"><img id="lightboxImg" alt="预览"></div>
+<div class="toast" id="toast"></div>
+
 <script id="payload" type="application/json">__DATA__</script>
 <script>
 const DATA = JSON.parse(document.getElementById('payload').textContent);
-let cur = null, kw = '';
+const PAGE_SIZE = 400;
+let cur = null, kw = '', dateFrom = '', dateTo = '', activeRange = 'all';
+let visibleCount = PAGE_SIZE;
+let selectMode = false;
+let selectedUids = new Set();
+let lastClickedUid = null;
+let lastFilteredRows = [];
+let recordRegistry = new Map();
+let recordSeq = 0;
+let recordStack = [];
+let exportTargetRows = [];
 
-function fmtCount(n){ return n>=10000 ? (n/10000).toFixed(1)+'万' : n; }
+function esc(s){ return (s||'').replace(/[&<>"]/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+
+function toast(msg){
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(toast._t);
+  toast._t = setTimeout(()=>el.classList.remove('show'), 2200);
+}
+
+function linkify(text){
+  const safe = esc(text);
+  return safe.replace(/(https?:\/\/[^\s<>"']+)/g, '<a href="$1" target="_blank" rel="noreferrer">$1</a>');
+}
+
+function registerRecord(rec){
+  const id = 'rec_' + (++recordSeq);
+  recordRegistry.set(id, rec);
+  return id;
+}
+
+function countNested(rec){
+  let n = 0;
+  for (const it of (rec.items || [])){
+    if (it.kind === 'record' && it.record) n += 1 + countNested(it.record);
+  }
+  return n;
+}
+
+function countRecordMedia(rec){
+  let n = 0;
+  for (const it of (rec.items || [])){
+    if (it.media_path) n++;
+    if (it.kind === 'record' && it.record) n += countRecordMedia(it.record);
+  }
+  return n;
+}
+
+function renderMedia(p){
+  if (!p) return '';
+  if (/\.(mp4|mov)$/i.test(p)) return '<video src="'+esc(p)+'" controls preload="metadata"></video>';
+  if (/\.(png|jpe?g|gif|webp)$/i.test(p)) return '<img src="'+esc(p)+'" loading="lazy" alt="图片" data-zoom="'+esc(p)+'">';
+  return '<div><a href="'+esc(p)+'" target="_blank">📎 '+esc(p.split('/').pop())+'</a></div>';
+}
+
+function renderRecordCard(rec){
+  const id = registerRecord(rec);
+  const items = rec.items || [];
+  const nested = countNested(rec);
+  const preview = items.slice(0, 4).map(it => {
+    const who = it.sender ? it.sender + '：' : '';
+    const line = (it.kind === 'record' && it.record)
+      ? '[聊天记录] ' + (it.record.title || it.title || '聊天记录') + '（' + (it.record.items||[]).length + ' 条）'
+      : (it.text || '').replace(/\s+/g, ' ');
+    return '<div>' + esc(who + line) + '</div>';
+  }).join('');
+  const badge = '共 ' + items.length + ' 条' + (nested ? ' · 含 ' + nested + ' 组嵌套' : '');
+  return '<div class="rec-card" data-rec-id="'+id+'">'
+       + '<div class="rec-title"><span>'+esc(rec.title || '聊天记录')+'</span><span class="rec-badge">'+badge+'</span></div>'
+       + (preview ? '<div class="rec-preview">'+preview+'</div>' : '')
+       + '<div class="rec-foot"><span>点击查看完整聊天记录</span><span>›</span></div>'
+       + '</div>';
+}
+
+function renderBody(m){
+  if (m.kind === 'record' && m.record && (m.record.items||[]).length){
+    return renderRecordCard(m.record);
+  }
+  const chips = {image:'图片', video:'视频', file:'文件', voice:'语音', link:'链接',
+                 app:'卡片', quote:'引用', system:'系统', emoji:'表情', location:'位置',
+                 record:'聊天记录'};
+  let out = '';
+  if (m.quoted){
+    out += '<div class="rec-quote">引用：'+esc(m.quoted)+'</div>';
+  }
+  if (chips[m.kind]) out += '<span class="chip">'+chips[m.kind]+'</span>';
+  out += linkify(m.text);
+  if (m.media_path){
+    out += renderMedia(m.media_path);
+  } else if (m.media_kind){
+    out += '<div style="color:#9a6b00;font-size:12px">（本地未找到原始文件）</div>';
+  }
+  return out;
+}
+
+function getFilteredRows(){
+  let rows = DATA.messages;
+  if (cur) rows = rows.filter(m => m.talker === cur);
+  if (dateFrom){
+    rows = rows.filter(m => m.time.slice(0, 10) >= dateFrom);
+  }
+  if (dateTo){
+    rows = rows.filter(m => m.time.slice(0, 10) <= dateTo);
+  }
+  if (kw){
+    const k = kw.toLowerCase();
+    rows = rows.filter(m => (m.text||'').toLowerCase().includes(k) || (m.quoted||'').toLowerCase().includes(k) || (m.url||'').toLowerCase().includes(k));
+  }
+  return rows;
+}
+
+function updateRangeButtons(){
+  document.querySelectorAll('.btn-chip[data-range]').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.range === activeRange);
+  });
+}
+
+function applyQuickRange(kind){
+  activeRange = kind;
+  if (kind === 'all'){
+    dateFrom = ''; dateTo = '';
+  } else {
+    const scope = cur ? DATA.messages.filter(m => m.talker === cur) : DATA.messages;
+    const latestDay = scope.length ? scope[scope.length - 1].time.slice(0, 10) : new Date().toISOString().slice(0, 10);
+    const endDate = new Date(latestDay + 'T00:00:00');
+    dateTo = latestDay;
+    if (kind === 'year'){
+      dateFrom = latestDay.slice(0, 4) + '-01-01';
+    } else {
+      const days = parseInt(kind, 10);
+      const startDate = new Date(endDate.getTime() - (days - 1) * 86400000);
+      dateFrom = startDate.getFullYear() + '-' + String(startDate.getMonth()+1).padStart(2,'0') + '-' + String(startDate.getDate()).padStart(2,'0');
+    }
+  }
+  document.getElementById('dateFrom').value = dateFrom;
+  document.getElementById('dateTo').value = dateTo;
+  visibleCount = PAGE_SIZE;
+  updateRangeButtons();
+  renderStream();
+}
 
 function renderSessions(){
   const el = document.getElementById('sessions');
@@ -116,60 +460,446 @@ function renderSessions(){
   const all = document.createElement('div');
   all.className = 'item' + (cur===null?' active':'');
   all.innerHTML = '<span class="n">全部会话</span><span class="c">'+DATA.messages.length+' 条</span>';
-  all.onclick = ()=>{cur=null;renderSessions();renderStream();};
+  all.onclick = ()=>{cur=null;visibleCount=PAGE_SIZE;selectedUids.clear();updateSelBar();renderSessions();renderStream();};
   el.appendChild(all);
   DATA.sessions.forEach(s=>{
     const d = document.createElement('div');
     d.className = 'item' + (cur===s.talker?' active':'');
     d.innerHTML = '<span class="n">'+esc(s.name||s.talker)+'</span><span class="c">'+s.msg_count+' 条</span>';
-    d.onclick = ()=>{cur=s.talker;renderSessions();renderStream();};
+    d.onclick = ()=>{cur=s.talker;visibleCount=PAGE_SIZE;selectedUids.clear();updateSelBar();renderSessions();renderStream();};
     el.appendChild(d);
   });
 }
 
-function esc(s){ return (s||'').replace(/[&<>"]/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
-
-function linkify(text){
-  const safe = esc(text);
-  return safe.replace(/(https?:\/\/[^\s<>"']+)/g, '<a href="$1" target="_blank" rel="noreferrer">$1</a>');
-}
-
-function renderBody(m){
-  const chips = {image:'图片', video:'视频', file:'文件', voice:'语音', link:'链接',
-                 app:'卡片', quote:'引用', system:'系统', emoji:'表情', location:'位置'};
-  let out = '';
-  if (chips[m.kind]) out += '<span class="chip">'+chips[m.kind]+'</span>';
-  out += linkify(m.text);
-  if (m.media_path){
-    const p = m.media_path;
-    if (/\.(mp4|mov)$/i.test(p)) out += '<video src="'+p+'" controls preload="metadata"></video>';
-    else if (/\\.(png|jpe?g|gif|webp)$/i.test(p)) out += '<img src="'+p+'" loading="lazy" alt="图片">';
-    else out += '<div><a href="'+p+'" target="_blank">📎 '+esc(p.split('/').pop())+'</a></div>';
-  } else if (m.media_kind){
-    out += '<div style="color:#9a6b00;font-size:12px">（本地未找到原始文件）</div>';
-  }
-  return out;
+function updateSelBar(){
+  document.getElementById('selCount').textContent = selectedUids.size
+    ? ('已选 ' + selectedUids.size + ' 条（Shift+点击可连选一段）')
+    : '已选 0 条（点击复选框，Shift+点击可连选一段）';
 }
 
 function renderStream(){
   const el = document.getElementById('stream');
-  let rows = DATA.messages.filter(m=>!cur || m.talker===cur);
-  if (kw){ const k = kw.toLowerCase();
-    rows = rows.filter(m => (m.text||'').toLowerCase().includes(k) || (m.url||'').toLowerCase().includes(k)); }
-  if (!rows.length){ el.innerHTML = '<div class="empty">没有匹配的消息</div>'; return; }
-  let html = '', day = '';
-  rows.forEach(m=>{
+  recordRegistry.clear();
+  recordSeq = 0;
+  const rows = getFilteredRows();
+  lastFilteredRows = rows;
+  const mediaCnt = rows.reduce((acc, m) => acc + (m.media_path ? 1 : 0) + (m.record ? countRecordMedia(m.record) : 0), 0);
+  document.getElementById('filterStat').textContent = '当前命中 ' + rows.length + ' 条消息 · ' + mediaCnt + ' 个媒体';
+  if (!rows.length){ el.innerHTML = '<div class="empty">当前筛选条件下没有消息</div>'; return; }
+
+  const total = rows.length;
+  const start = Math.max(0, total - visibleCount);
+  const slice = rows.slice(start);
+  let html = '';
+  if (start > 0){
+    html += '<button class="load-more" id="loadMoreBtn">加载更早的消息（还有 '+start+' 条未显示）</button>';
+  }
+  let day = '';
+  slice.forEach(m=>{
     const d = m.time.slice(0,10);
     if (d!==day){ html += '<div class="day">'+d+'</div>'; day = d; }
-    html += '<div class="msg'+(m.is_self?' self':'')+'">'
-         +  '<div class="who">'+esc(m.is_self?'我':(m.sender_name||''))+'</div>'
-         +  '<div class="body">'+renderBody(m)+'</div></div>';
+    const checked = selectedUids.has(m.uid);
+    const who = m.is_self ? '我' : (m.sender_name || '');
+    html += '<div class="msg'+(m.is_self?' self':'')+(checked?' selected':'')+'" data-uid="'+esc(m.uid)+'">'
+         +  '<div class="chk-wrap"><input type="checkbox" class="chk" data-uid="'+esc(m.uid)+'"'+(checked?' checked':'')+'></div>'
+         +  '<div class="who" title="'+esc(who)+' '+esc(m.time)+'">'+esc(who)+'<span class="tm">'+esc(m.time.slice(11))+'</span></div>'
+         +  '<div class="body">'+renderBody(m)+'</div>'
+         +  '<div class="sel-quick">'
+         +    '<button class="sel-qbtn" data-sel-below="'+esc(m.uid)+'" title="勾选此条及以下全部消息">↓ 选以下</button>'
+         +    '<button class="sel-qbtn" data-sel-above="'+esc(m.uid)+'" title="勾选此条及以上全部消息">↑ 选以上</button>'
+         +  '</div></div>';
   });
   el.innerHTML = html;
+  const btn = document.getElementById('loadMoreBtn');
+  if (btn){
+    btn.onclick = ()=>{
+      const prevH = el.scrollHeight;
+      visibleCount += PAGE_SIZE;
+      renderStream();
+      el.scrollTop = el.scrollHeight - prevH;
+    };
+  }
 }
 
-document.getElementById('q').addEventListener('input', e=>{ kw = e.target.value.trim(); renderStream(); });
-document.getElementById('stat').textContent = DATA.messages.length + ' 条 · ' + DATA.sessions.length + ' 个会话';
+// ---------------- Markdown 生成器 ----------------
+function resolveMdPath(relPath, mode){
+  if (!relPath) return '';
+  if (mode === 'abs' && DATA.base_dir){
+    return DATA.base_dir.replace(/\/+$/, '') + '/' + relPath.replace(/^\/+/, '');
+  }
+  return relPath;
+}
+
+function mdMediaLine(relPath, mode, label){
+  const p = resolveMdPath(relPath, mode);
+  if (!p) return '';
+  const name = label || relPath.split('/').pop();
+  if (/\.(png|jpe?g|gif|webp)$/i.test(relPath)) return '![' + name + '](<' + p + '>)';
+  if (/\.(mp4|mov)$/i.test(relPath)) return '[🎬 视频：' + name + '](<' + p + '>)';
+  return '[📎 ' + name + '](<' + p + '>)';
+}
+
+function renderRecordMdLines(rec, mode, depth){
+  const prefix = '> '.repeat(depth);
+  const items = rec.items || [];
+  const lines = [prefix + '**📦 ' + (rec.title || '聊天记录') + '**（共 ' + items.length + ' 条）', prefix.trimEnd()];
+  for (const it of items){
+    const who = it.sender || '未知';
+    const tm = it.time ? (' `' + it.time + '`') : '';
+    if (it.kind === 'record' && it.record){
+      lines.push(prefix + '- **' + who + '**' + tm + ' 转发了聊天记录：');
+      lines.push(...renderRecordMdLines(it.record, mode, depth + 1));
+      continue;
+    }
+    lines.push(prefix + '- **' + who + '**' + tm);
+    if (it.quoted){
+      lines.push(prefix + '  > 引用：' + it.quoted.replace(/\n/g, ' '));
+    }
+    const txt = (it.text || '').trim();
+    if (txt && !(it.kind === 'image' && txt === '[图片]' && it.media_path)){
+      for (const ln of txt.split('\n')) lines.push(prefix + '  ' + ln);
+    }
+    if (it.url && !txt.includes(it.url)){
+      lines.push(prefix + '  <' + it.url + '>');
+    }
+    if (it.media_path){
+      lines.push(prefix + '  ' + mdMediaLine(it.media_path, mode, it.title || ''));
+    }
+  }
+  return lines;
+}
+
+function buildRowsMarkdown(rows, mode, titleHint){
+  if (!rows.length) return '';
+  const talkers = [...new Set(rows.map(r => r.talker))];
+  const multi = talkers.length > 1;
+  const title = titleHint || (!multi ? (rows[0].talker_name || rows[0].talker) : '微信聊天记录');
+  const lines = [
+    '# ' + title,
+    '',
+    '- **时间范围**：' + rows[0].time + ' ~ ' + rows[rows.length - 1].time,
+    '- **消息条数**：' + rows.length + ' 条',
+  ];
+  if (kw) lines.push('- **关键词筛选**：`' + kw + '`');
+  lines.push('- **导出时间**：' + new Date().toISOString().slice(0, 16).replace('T', ' '), '');
+
+  let prevDay = '';
+  for (const m of rows){
+    const day = m.time.slice(0, 10);
+    if (day !== prevDay){
+      lines.push('', '## ' + day, '');
+      prevDay = day;
+    }
+    const when = m.time.slice(11);
+    const who = m.is_self ? '我' : (m.sender_name || '对方');
+    const tlabel = multi ? (' · `' + (m.talker_name || m.talker) + '`') : '';
+    lines.push('### `' + when + '` ' + who + tlabel, '');
+    if (m.quoted){
+      lines.push('> 引用：' + m.quoted.replace(/\n/g, ' '), '');
+    }
+    if (m.kind === 'record' && m.record && (m.record.items || []).length){
+      lines.push(...renderRecordMdLines(m.record, mode, 1), '');
+    } else {
+      const txt = (m.text || '').trim();
+      if (txt && !(m.kind === 'image' && txt === '[图片]' && m.media_path)){
+        lines.push(txt, '');
+      }
+      if (m.url && !txt.includes(m.url)){
+        lines.push('<' + m.url + '>', '');
+      }
+      if (m.media_path){
+        lines.push(mdMediaLine(m.media_path, mode), '');
+      }
+    }
+  }
+  return lines.join('\n').trimEnd() + '\n';
+}
+
+function buildRecordMarkdown(rec, mode){
+  const lines = ['# ' + (rec.title || '聊天记录'), ''];
+  lines.push(...renderRecordMdLines(rec, mode, 1));
+  return lines.join('\n').trimEnd() + '\n';
+}
+
+function downloadText(filename, content){
+  const blob = new Blob([content], {type: 'text/markdown;charset=utf-8'});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(()=>URL.revokeObjectURL(url), 1000);
+}
+
+async function copyText(text){
+  try {
+    await navigator.clipboard.writeText(text);
+    toast('已复制到剪贴板 ✓');
+  } catch (e) {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand('copy');
+    ta.remove();
+    toast('已复制到剪贴板 ✓');
+  }
+}
+
+function safeFilePart(s){ return (s||'chat').replace(/[\\/:*?"<>|\s]+/g, '_').slice(0, 36) || 'chat'; }
+
+function currentPathMode(){
+  const checked = document.querySelector('input[name="pathMode"]:checked');
+  return checked ? checked.value : 'abs';
+}
+
+function openExportModal(rows){
+  if (!rows.length){
+    toast('当前没有可导出的消息');
+    return;
+  }
+  exportTargetRows = rows;
+  const mediaCnt = rows.reduce((acc, m) => acc + (m.media_path ? 1 : 0) + (m.record ? countRecordMedia(m.record) : 0), 0);
+  const sObj = cur ? DATA.sessions.find(s => s.talker === cur) : null;
+  const sName = sObj ? (sObj.name || sObj.talker) : '全部会话';
+  const rangeStr = (dateFrom || dateTo) ? ((dateFrom || '最早') + ' ~ ' + (dateTo || '最新')) : '全部时间';
+  document.getElementById('expSummary').textContent = sName + ' · ' + rangeStr + ' · ' + rows.length + ' 条消息 · ' + mediaCnt + ' 个媒体';
+
+  const cliParts = ['.venv/bin/python -m wxarchive'];
+  if (DATA.platform === 'wecom'){
+    cliParts.push('-p wecom');
+    if (DATA.wxid) cliParts.push('--vid ' + DATA.wxid);
+  }
+  cliParts.push('md');
+  if (cur) cliParts.push('--talker ' + JSON.stringify(sObj ? (sObj.name || sObj.talker) : cur));
+  if (dateFrom) cliParts.push('--from ' + dateFrom);
+  if (dateTo) cliParts.push('--to ' + dateTo);
+  if (kw) cliParts.push('--keyword ' + JSON.stringify(kw));
+  document.getElementById('expCliCmd').textContent = cliParts.join(' ');
+  document.getElementById('cliBundleBox').style.display = (rows === lastFilteredRows) ? '' : 'none';
+  document.getElementById('expModal').classList.add('open');
+}
+
+// ---------------- 合并转发弹窗 ----------------
+function renderModal(){
+  const mask = document.getElementById('recModal');
+  if (!recordStack.length){
+    mask.classList.remove('open');
+    return;
+  }
+  const top = recordStack[recordStack.length - 1];
+  const items = top.items || [];
+  document.getElementById('recTitle').textContent = (top.title || '聊天记录') + '（' + items.length + ' 条）';
+  document.getElementById('recCrumb').textContent = recordStack.length > 1
+    ? recordStack.map(r => r.title || '聊天记录').join(' › ')
+    : '';
+  document.getElementById('recBack').style.display = recordStack.length > 1 ? '' : 'none';
+  const body = document.getElementById('recBody');
+  let html = '';
+  items.forEach(it => {
+    html += '<div class="rec-item">';
+    html += '<div class="rec-item-hd"><span class="rec-item-who">'+esc(it.sender || '未知发送者')+'</span>'
+          + '<span>'+esc(it.time || '')+'</span></div>';
+    html += '<div class="rec-item-body">';
+    if (it.quoted){
+      html += '<div class="rec-quote">引用：'+esc(it.quoted)+'</div>';
+    }
+    if (it.kind === 'record' && it.record && (it.record.items||[]).length){
+      html += renderRecordCard(it.record);
+    } else {
+      html += linkify(it.text || '');
+      if (it.url && !(it.text||'').includes(it.url)){
+        html += '<div><a href="'+esc(it.url)+'" target="_blank" rel="noreferrer">'+esc(it.url)+'</a></div>';
+      }
+      if (it.media_path){
+        html += renderMedia(it.media_path);
+      } else if (it.kind === 'image' || it.kind === 'video' || it.kind === 'file'){
+        const appLabel = DATA.platform === 'wecom' ? '企业微信' : '微信';
+        html += '<div style="color:#9a6b00;font-size:12px;margin-top:4px">（本地未缓存该媒体文件，需在' + appLabel + '里点开过才会有本地缓存）</div>';
+      }
+    }
+    html += '</div></div>';
+  });
+  body.innerHTML = html || '<div class="empty">该组记录为空</div>';
+  body.scrollTop = 0;
+  mask.classList.add('open');
+}
+
+// ---------------- 事件绑定 ----------------
+document.addEventListener('click', e => {
+  const belowBtn = e.target.closest('[data-sel-below]');
+  if (belowBtn){
+    const uid = belowBtn.dataset.selBelow;
+    const idx = lastFilteredRows.findIndex(r => r.uid === uid);
+    if (idx >= 0){
+      for (let i = idx; i < lastFilteredRows.length; i++){
+        selectedUids.add(lastFilteredRows[i].uid);
+      }
+      lastClickedUid = uid;
+      renderStream();
+      updateSelBar();
+      toast('已勾选此条及以下共 ' + (lastFilteredRows.length - idx) + ' 条 ✓');
+    }
+    return;
+  }
+  const aboveBtn = e.target.closest('[data-sel-above]');
+  if (aboveBtn){
+    const uid = aboveBtn.dataset.selAbove;
+    const idx = lastFilteredRows.findIndex(r => r.uid === uid);
+    if (idx >= 0){
+      for (let i = 0; i <= idx; i++){
+        selectedUids.add(lastFilteredRows[i].uid);
+      }
+      lastClickedUid = uid;
+      renderStream();
+      updateSelBar();
+      toast('已勾选此条及以上共 ' + (idx + 1) + ' 条 ✓');
+    }
+    return;
+  }
+
+  const chk = e.target.closest('input.chk');
+  if (chk){
+    const uid = chk.dataset.uid;
+    if (e.shiftKey && lastClickedUid){
+      const idxA = lastFilteredRows.findIndex(r => r.uid === lastClickedUid);
+      const idxB = lastFilteredRows.findIndex(r => r.uid === uid);
+      if (idxA >= 0 && idxB >= 0){
+        const lo = Math.min(idxA, idxB), hi = Math.max(idxA, idxB);
+        for (let i = lo; i <= hi; i++){
+          if (chk.checked) selectedUids.add(lastFilteredRows[i].uid);
+          else selectedUids.delete(lastFilteredRows[i].uid);
+        }
+        renderStream();
+        updateSelBar();
+        return;
+      }
+    }
+    if (chk.checked) selectedUids.add(uid); else selectedUids.delete(uid);
+    lastClickedUid = uid;
+    const msgEl = chk.closest('.msg');
+    if (msgEl) msgEl.classList.toggle('selected', chk.checked);
+    updateSelBar();
+    return;
+  }
+
+  const card = e.target.closest('.rec-card');
+  if (card){
+    const rec = recordRegistry.get(card.dataset.recId);
+    if (rec){
+      recordStack.push(rec);
+      renderModal();
+    }
+    return;
+  }
+  const zoomImg = e.target.closest('img[data-zoom]');
+  if (zoomImg){
+    document.getElementById('lightboxImg').src = zoomImg.dataset.zoom;
+    document.getElementById('lightbox').classList.add('open');
+  }
+});
+
+document.querySelectorAll('.btn-chip[data-range]').forEach(btn => {
+  btn.onclick = () => applyQuickRange(btn.dataset.range);
+});
+document.getElementById('dateFrom').addEventListener('change', e => {
+  dateFrom = e.target.value; activeRange = 'custom'; visibleCount = PAGE_SIZE; updateRangeButtons(); renderStream();
+});
+document.getElementById('dateTo').addEventListener('change', e => {
+  dateTo = e.target.value; activeRange = 'custom'; visibleCount = PAGE_SIZE; updateRangeButtons(); renderStream();
+});
+
+document.getElementById('toggleSelectBtn').onclick = () => {
+  selectMode = !selectMode;
+  document.body.classList.toggle('select-mode', selectMode);
+  document.getElementById('toggleSelectBtn').classList.toggle('active', selectMode);
+  if (!selectMode){ selectedUids.clear(); lastClickedUid = null; renderStream(); }
+  updateSelBar();
+};
+document.getElementById('selAllBtn').onclick = () => {
+  lastFilteredRows.forEach(r => selectedUids.add(r.uid));
+  renderStream(); updateSelBar();
+};
+document.getElementById('selClearBtn').onclick = () => {
+  selectedUids.clear(); lastClickedUid = null; renderStream(); updateSelBar();
+};
+document.getElementById('selExportBtn').onclick = () => {
+  const picked = lastFilteredRows.filter(r => selectedUids.has(r.uid));
+  openExportModal(picked);
+};
+document.getElementById('openExportBtn').onclick = () => {
+  if (selectMode && selectedUids.size){
+    openExportModal(lastFilteredRows.filter(r => selectedUids.has(r.uid)));
+  } else {
+    openExportModal(lastFilteredRows);
+  }
+};
+
+document.getElementById('expDownloadBtn').onclick = () => {
+  const mode = currentPathMode();
+  const md = buildRowsMarkdown(exportTargetRows, mode);
+  const sObj = cur ? DATA.sessions.find(s => s.talker === cur) : null;
+  const sName = safeFilePart(sObj ? (sObj.name || sObj.talker) : '全部会话');
+  const rangePart = (dateFrom || dateTo) ? ('_' + (dateFrom || 'start') + '_to_' + (dateTo || 'end')) : '';
+  downloadText(sName + rangePart + '.md', md);
+  toast('Markdown 已下载 ✓');
+};
+document.getElementById('expCopyBtn').onclick = () => {
+  copyText(buildRowsMarkdown(exportTargetRows, currentPathMode()));
+};
+document.getElementById('expCopyCmdBtn').onclick = () => {
+  copyText(document.getElementById('expCliCmd').textContent);
+};
+document.getElementById('expClose').onclick = () => document.getElementById('expModal').classList.remove('open');
+document.getElementById('expModal').addEventListener('click', e => {
+  if (e.target.id === 'expModal') document.getElementById('expModal').classList.remove('open');
+});
+
+document.getElementById('recCopyMdBtn').onclick = () => {
+  if (!recordStack.length) return;
+  copyText(buildRecordMarkdown(recordStack[recordStack.length - 1], currentPathMode()));
+};
+document.getElementById('recDownMdBtn').onclick = () => {
+  if (!recordStack.length) return;
+  const top = recordStack[recordStack.length - 1];
+  downloadText(safeFilePart(top.title || '聊天记录') + '.md', buildRecordMarkdown(top, currentPathMode()));
+  toast('合并转发 Markdown 已下载 ✓');
+};
+
+document.getElementById('recBack').onclick = () => {
+  if (recordStack.length > 1){ recordStack.pop(); renderModal(); }
+};
+document.getElementById('recClose').onclick = () => { recordStack = []; renderModal(); };
+document.getElementById('recModal').addEventListener('click', e => {
+  if (e.target.id === 'recModal'){ recordStack = []; renderModal(); }
+});
+document.getElementById('lightbox').onclick = () => {
+  document.getElementById('lightbox').classList.remove('open');
+};
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape'){
+    if (document.getElementById('lightbox').classList.contains('open')){
+      document.getElementById('lightbox').classList.remove('open');
+    } else if (document.getElementById('expModal').classList.contains('open')){
+      document.getElementById('expModal').classList.remove('open');
+    } else if (recordStack.length > 1){
+      recordStack.pop(); renderModal();
+    } else if (recordStack.length === 1){
+      recordStack = []; renderModal();
+    }
+  }
+});
+
+document.getElementById('q').addEventListener('input', e=>{ kw = e.target.value.trim(); visibleCount = PAGE_SIZE; renderStream(); });
+if (DATA.platform === 'wecom'){
+  const titleText = '企业微信聊天归档' + (DATA.wxid ? (' · ' + DATA.wxid) : '');
+  document.title = titleText;
+  const h1 = document.querySelector('header h1');
+  if (h1) h1.textContent = '企业微信聊天归档';
+}
+document.getElementById('stat').textContent = (DATA.wxid && DATA.platform === 'wecom' ? ('账号 ' + DATA.wxid + ' · ') : '') + DATA.messages.length + ' 条 · ' + DATA.sessions.length + ' 个会话';
 document.getElementById('foot').textContent = '生成于 ' + DATA.generated + ' · 数据仅存在于本机，请勿上传到公开渠道';
 renderSessions(); renderStream();
 </script>
@@ -179,7 +909,8 @@ renderSessions(); renderStream();
 
 
 def build(archive_db: str, out_html: str, limit: int = MAX_MESSAGES) -> str:
-    data = collect(archive_db, limit)
+    base_dir = os.path.dirname(os.path.abspath(out_html))
+    data = collect(archive_db, limit, base_dir=base_dir)
     payload = json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
     page = HTML.replace("__DATA__", payload)
     os.makedirs(os.path.dirname(out_html) or ".", exist_ok=True)
