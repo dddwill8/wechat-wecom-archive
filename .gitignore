@@ -8,6 +8,8 @@ __pycache__/
 wxarchive_data/
 wecom_data/
 out_*/
+export_*/
+md_exports/
 *keys*.json
 *.db
 *.db-wal
