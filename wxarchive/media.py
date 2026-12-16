@@ -152,14 +152,20 @@ def detect_ext(data: bytes) -> str:
     return "bin"
 
 
-def decrypt_dat(path: str, key: MediaKey) -> Tuple[bytes, str]:
+def decrypt_dat(path: str, key: Optional[MediaKey] = None) -> Tuple[bytes, str]:
     """返回 (明文, 扩展名)。不支持的文件原样返回。"""
     with open(path, "rb") as f:
         data = f.read()
 
     if data[:6] == V2_SIG:
+        if key is None:
+            raise ValueError("V2 .dat 需要 MediaKey")
+        if len(data) < 31:
+            raise ValueError("V2 .dat 长度不足: %d" % len(data))
         aes_size, xor_size = struct.unpack("<II", data[6:14])
-        aes_part = AES.new(key.aes, AES.MODE_ECB).decrypt(data[15:15 + aes_size])
+        if aes_size % 16 != 0 or 15 + aes_size + 16 > len(data):
+            raise ValueError("V2 .dat 段长度异常: aes_size=%d len=%d" % (aes_size, len(data)))
+        aes_part = AES.new(key.aes, AES.MODE_ECB).decrypt(data[15:15 + aes_size]) if aes_size else b""
         tail_start = 15 + aes_size + 16
         xor_part = bytes(b ^ key.xor for b in data[tail_start:tail_start + xor_size])
         pt = aes_part + xor_part
@@ -168,11 +174,19 @@ def decrypt_dat(path: str, key: MediaKey) -> Tuple[bytes, str]:
     if data[:6] == V1_SIG:  # 老版本：V1 用固定 key，这里保留识别能力
         return data, "bin"
 
-    # V0：整文件单字节 XOR，用已知图像头反推 key
-    for magic in (b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n", b"GIF8"):
-        k = data[0] ^ magic[0]
-        if bytes(b ^ k for b in data[:3]) == magic[:3]:
-            pt = bytes(b ^ k for b in data)
+    # V0：整文件单字节 XOR，用完整图像头反推 key 并防止误判
+    if len(data) >= 8:
+        k_png = data[0] ^ 0x89
+        if bytes(b ^ k_png for b in data[:8]) == b"\x89PNG\r\n\x1a\n":
+            pt = bytes(b ^ k_png for b in data)
+            return pt, detect_ext(pt)
+        k_gif = data[0] ^ ord("G")
+        if bytes(b ^ k_gif for b in data[:6]) in (b"GIF87a", b"GIF89a"):
+            pt = bytes(b ^ k_gif for b in data)
+            return pt, detect_ext(pt)
+        k_jpg = data[0] ^ 0xFF
+        if bytes(b ^ k_jpg for b in data[:3]) == b"\xff\xd8\xff" and 0xC0 <= (data[3] ^ k_jpg) <= 0xFE:
+            pt = bytes(b ^ k_jpg for b in data)
             return pt, detect_ext(pt)
     return data, detect_ext(data)
 
@@ -198,15 +212,13 @@ def wxgf_to_image(data: bytes, out_path_noext: str) -> Optional[str]:
 
 def save_image(src: str, out_dir: str, key: Optional[MediaKey],
                name: Optional[str] = None) -> Optional[str]:
-    """解密一张图并落到 out_dir，返回相对路径。"""
+    """解密一张图并落到 out_dir，返回路径；损坏或不可解密文件安全返回 None。"""
+    try:
+        data, ext = decrypt_dat(src, key)
+    except (OSError, ValueError, struct.error):
+        return None
     os.makedirs(out_dir, exist_ok=True)
     stem = name or os.path.basename(src).split(".")[0]
-    if key and is_v2(src):
-        data, ext = decrypt_dat(src, key)
-    else:
-        with open(src, "rb") as f:
-            data = f.read()
-        ext = detect_ext(data)
     if ext == "wxgf":
         tmp = os.path.join(out_dir, stem)
         conv = wxgf_to_image(data, tmp)
@@ -233,37 +245,29 @@ def _month_dir(ts: int) -> str:
 def find_image_variants(account, talker: str, ts: int,
                         packed_hex: List[str]) -> List[str]:
     """返回同一张图的候选文件（按质量从高到低：_h > 原图 > _t）。"""
+    if not packed_hex:
+        return []
     base = os.path.join(account.chat_attach_dir(talker), _month_dir(ts), "Img")
     cands: List[str] = []
     if not os.path.isdir(base):
-        # 月份目录可能对不上，退到会话目录下全部搜索
+        # 月份目录可能对不上，退到会话目录下搜索明确 Hash 文件名，但显式跳过 Rec 子目录
         base = account.chat_attach_dir(talker)
         if not os.path.isdir(base):
             return cands
     names = set()
     for h in packed_hex:
+        if not h:
+            continue
         for suffix in ("_h", "", "_t"):
             names.add(h + suffix + ".dat")
-    for name in names:
-        for base2, _, files in os.walk(base):
+    if not names:
+        return []
+    for base2, dirs, files in os.walk(base):
+        if "Rec" in dirs:
+            dirs.remove("Rec")
+        for name in names:
             if name in files:
                 cands.append(os.path.join(base2, name))
-    # 打包信息里没有对应文件时，按修改时间找最近的（±180s）
-    if not cands:
-        best = []
-        for base2, _, files in os.walk(base):
-            for f in files:
-                if not f.endswith(".dat"):
-                    continue
-                p = os.path.join(base2, f)
-                try:
-                    d = abs(os.path.getmtime(p) - ts)
-                except OSError:
-                    continue
-                if d <= 180:
-                    best.append((d, p))
-        best.sort()
-        cands = [p for _, p in best[:3]]
     order = {"_h.dat": 0, ".dat": 1, "_t.dat": 2}
     return sorted(set(cands), key=lambda p: next(
         (v for k, v in order.items() if os.path.basename(p).endswith(k)), 9))
