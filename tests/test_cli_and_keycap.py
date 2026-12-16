@@ -1,11 +1,13 @@
 """CLI、密钥捕获安全与短词检索离线回归测试。"""
 from __future__ import annotations
 
+import ast
 import contextlib
 import inspect
 import io
 import json
 import os
+import shutil
 import sqlite3
 import stat
 import subprocess
@@ -17,7 +19,9 @@ from unittest import mock
 
 from wxarchive import cli, keycap
 from wxarchive.archive import SCHEMA
+from wxarchive.wecom import crypto as wecom_crypto
 from wxarchive.wecom import keycap as wecom_keycap
+from wxarchive.wecom.paths import WeComAccount
 
 
 class SaveKeysSecurityTest(unittest.TestCase):
@@ -144,6 +148,83 @@ class KeycapSecurityTest(unittest.TestCase):
         rendered = wecom_keycap._LLDB_DUMP_SCRIPT.format(outdir="/tmp/x", max_mb=0)
         self.assertIn("MAX_BYTES = 0 * 1024 * 1024", rendered)
         self.assertIn("while MAX_BYTES <= 0 or total < MAX_BYTES:", rendered)
+
+    def test_lldb_scripts_handle_special_tempdir_paths(self) -> None:
+        special_dir = '/tmp/wx "cap" \\path\\ {with braces} \'test\''
+        out_path = os.path.join(special_dir, "keys.txt")
+
+        rendered_wx = keycap._LLDB_SCRIPT.replace("{out}", repr(out_path))
+        compile(rendered_wx, "<lldb>", "exec")
+        wx_tree = ast.parse(rendered_wx)
+        wx_out = None
+        for node in wx_tree.body:
+            if isinstance(node, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id == "OUT" for t in node.targets
+            ):
+                wx_out = ast.literal_eval(node.value)
+        self.assertEqual(wx_out, out_path)
+
+        rendered_wecom = wecom_keycap._LLDB_DUMP_SCRIPT.format(outdir=special_dir, max_mb=int(128))
+        compile(rendered_wecom, "<lldb>", "exec")
+        wecom_tree = ast.parse(rendered_wecom)
+        wecom_outdir = None
+        for node in wecom_tree.body:
+            if isinstance(node, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id == "OUTDIR" for t in node.targets
+            ):
+                wecom_outdir = ast.literal_eval(node.value)
+        self.assertEqual(wecom_outdir, special_dir)
+
+    def test_wecom_c_scanner_offline_compile_and_scan(self) -> None:
+        if shutil.which("clang") is None:
+            self.skipTest("clang 不可用，跳过离线 C 扫描器测试")
+
+        db_key = bytes.fromhex("0123456789abcdef1122334455667788")
+        prof_key = bytes.fromhex("fedcba9876543210aabbccddeeff0011")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 构造合法 4096B SQLite 首页明文
+            plain_db = os.path.join(tmp, "plain.db")
+            con = sqlite3.connect(plain_db)
+            con.execute("PRAGMA page_size=4096")
+            con.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
+            con.commit()
+            con.close()
+            plain_p1 = Path(plain_db).read_bytes()[: wecom_crypto.PAGE_SIZE]
+
+            data_root = os.path.join(tmp, "WXWork", "Data", "1688850000000099")
+            profile_dir = os.path.join(tmp, "Profiles", "B" * 32)
+            os.makedirs(os.path.join(data_root, "Data"), exist_ok=True)
+            os.makedirs(os.path.join(profile_dir, "Messages1"), exist_ok=True)
+
+            acc = WeComAccount(
+                vid="1688850000000099",
+                container=tmp,
+                data_root=data_root,
+                profile_id="B" * 32,
+                profile_dir=profile_dir,
+            )
+            Path(acc.message_db).write_bytes(wecom_crypto.encrypt_page(db_key, plain_p1, 1))
+            Path(acc.profile_info_db).write_bytes(wecom_crypto.encrypt_page(prof_key, plain_p1, 1))
+
+            # 合成内存切片：一个嵌入原始 16B 二进制 db_key，另一个嵌入 32B ASCII hex profile_key
+            blob1 = os.path.join(tmp, "rw_0000.bin")
+            blob2 = os.path.join(tmp, "rw_0001.bin")
+            Path(blob1).write_bytes((b"\x00" * 512) + db_key + (b"\x5a" * 512))
+            Path(blob2).write_bytes((b"\xaa" * 256) + prof_key.hex().encode("ascii") + (b"\xbb" * 256))
+
+            work_tmp = os.path.join(tmp, "work")
+            os.makedirs(work_tmp, exist_ok=True)
+            found = wecom_keycap.scan_blobs_for_keys([acc], [blob1, blob2], work_tmp)
+            self.assertEqual(
+                found,
+                {
+                    acc.vid: {
+                        "db_key": db_key.hex(),
+                        "profile_key": prof_key.hex(),
+                    }
+                },
+            )
 
 
 class SearchCommandTest(unittest.TestCase):
