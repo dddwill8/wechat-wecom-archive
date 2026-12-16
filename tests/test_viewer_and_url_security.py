@@ -32,25 +32,77 @@ class ParserUrlSecurityTest(unittest.TestCase):
     """H-01: 双端 parser URL 协议白名单校验。"""
 
     def test_sanitize_http_url(self) -> None:
-        self.assertEqual(
-            wx_parser.sanitize_http_url("  HTTPS://Example.com/a?b=1 "),
-            "HTTPS://Example.com/a?b=1",
-        )
-        self.assertEqual(
-            wx_parser.sanitize_http_url("http://localhost:8080/x"),
-            "http://localhost:8080/x",
-        )
+        for raw, expected in (
+            ("  HTTPS://Example.com/a?b=1 ", "HTTPS://Example.com/a?b=1"),
+            ("http://localhost:8080/x", "http://localhost:8080/x"),
+            ("https://example.com/中文路径/文档?q=测试&k=1#章节一", "https://example.com/中文路径/文档?q=测试&k=1#章节一"),
+            ("http://[::1]:8080/a", "http://[::1]:8080/a"),
+            ("https://[2001:db8::1]/path", "https://[2001:db8::1]/path"),
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual(wx_parser.sanitize_http_url(raw), expected)
+
         for bad in (
+            None,
+            12345,
+            "",
+            "   ",
             "javascript:alert(1)",
             "  JaVaScRiPt:alert(document.cookie)",
             "data:text/html,<script>alert(1)</script>",
             "vbscript:msgbox(1)",
             "file:///etc/passwd",
             "//evil.example.com/x.js",
-            "",
+            "https://example.com/<script>",
+            "https://example.com/a>b",
+            "https://example.com/a\nb",
+            "https://example.com/a\rb",
+            "https://example.com/a\tb",
+            "https://example.com/a b",
+            "https://example.com/a\x00b",
+            "https://example.com/a\x7fb",
+            'https://example.com/a"b',
+            "https://example.com/a'b",
+            "https://example.com/a`b",
+            "https://example.com/a\\b",
+            "http:///no-host",
+            "http://:80/no-host",
+            "http://example.com:0/bad-port",
+            "http://example.com:65536/bad-port",
+            "http://example.com:99999/bad-port",
+            "http://example.com:abc/bad-port",
+            "http:example.com/no-slashes",
         ):
             with self.subTest(bad=bad):
                 self.assertEqual(wx_parser.sanitize_http_url(bad), "")
+
+    def test_extract_urls_sanitizes_all_three_parser_sites(self) -> None:
+        # 1) MAIN_TEXT
+        txt_bad = wx_parser.parse(1, "看 https://example.com:99999/bad 和 https://example.com\\evil")
+        self.assertEqual(txt_bad["url"], "")
+        txt_mix = wx_parser.parse(1, "坏 https://example.com:0/bad 好 https://example.com/ok")
+        self.assertEqual(txt_mix["url"], "https://example.com/ok")
+
+        # 2) APP_QUOTE
+        quote_bad = (
+            "<msg><appmsg><type>57</type>"
+            "<title>看 https://:80/bad 和 https://example.com\\x</title>"
+            "<refermsg><displayname>A</displayname><type>1</type><content>hi</content></refermsg>"
+            "</appmsg></msg>"
+        )
+        self.assertEqual(wx_parser.parse(49, quote_bad)["url"], "")
+
+        # 3) 转发 recordinfo dt="1"
+        rec_bad = (
+            "<msg><appmsg><type>19</type><title>转发</title>"
+            "<recorditem><![CDATA[<recordinfo><title>转发</title><datalist>"
+            '<dataitem datatype="1"><sourcename>A</sourcename>'
+            "<datadesc>坏链接 https://example.com:70000/x 和 https://example.com\\y</datadesc>"
+            "</dataitem>"
+            "</datalist></recordinfo>]]></recorditem></appmsg></msg>"
+        )
+        rec_res = wx_parser.parse(49, rec_bad)
+        self.assertEqual(rec_res["record"]["items"][0]["url"], "")
 
     def test_wechat_appmsg_and_recordinfo_url_filtering(self) -> None:
         # 1) appmsg type=5 恶意协议过滤
