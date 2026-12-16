@@ -486,10 +486,7 @@ console.log('JS_OK');
             self.assertIsNotNone(m)
             js_src = m.group(1)
             init_idx = js_src.index("\nrenderSessions();")
-            defs_js = js_src[:init_idx].replace(
-                "const DATA = JSON.parse(document.getElementById('payload').textContent);",
-                "const DATA = JSON.parse(document.getElementById('payload').textContent);",
-            )
+            defs_js = js_src[:init_idx]
             js_test = r"""
 const assert = require('assert');
 const elements = {};
