@@ -21,6 +21,13 @@ from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
 
 _WXID_SUFFIX_RE = re.compile(r"_[0-9a-fA-F]{4}$")
+_FTS_INDEX_DB_RE = re.compile(r"(?:^|_)fts(?:_\d+)?\.db\Z", re.IGNORECASE)
+
+
+def is_fts_index_db(name: str) -> bool:
+    """判断文件名是否为微信客户端本地 FTS 分词索引缓存库（如 *_fts.db、*_fts_0.db、fts.db）。"""
+    base = os.path.basename(name or "")
+    return _FTS_INDEX_DB_RE.search(base) is not None
 
 
 def clean_wxid(wxid: str) -> str:
@@ -174,7 +181,7 @@ class Account:
                 if not os.path.islink(os.path.join(base, d))
             ]
             for f in files:
-                if f.endswith(".db"):
+                if f.lower().endswith(".db") and not is_fts_index_db(f):
                     p = os.path.join(base, f)
                     try:
                         st = os.lstat(p)

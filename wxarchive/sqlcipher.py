@@ -36,6 +36,8 @@ from Crypto.Cipher import AES
 from Crypto.Hash import SHA512
 from Crypto.Protocol.KDF import PBKDF2
 
+from . import paths
+
 PAGE, SALT, IV, HMAC, RES = 4096, 16, 16, 64, 80
 SQLITE_HDR = b"SQLite format 3\x00"
 KDF_ROUNDS = 256000
@@ -481,10 +483,21 @@ def decrypt_file(src: str, dst: str, raw_key: bytes,
 def decrypt_storage(db_storage: str, out_dir: str, raw_key: bytes,
                     rounds: int = KDF_ROUNDS, verbose: bool = True):
     """解密整个 db_storage 目录，返回 (成功数, 失败列表)。"""
+    try:
+        if os.path.islink(db_storage) or not os.path.isdir(db_storage):
+            return 0, []
+    except OSError:
+        return 0, []
     ok, failed = 0, []
-    for base, _, files in os.walk(db_storage):
+    for base, dirs, files in os.walk(db_storage, followlinks=False, onerror=lambda _e: None):
+        dirs[:] = sorted(
+            d for d in dirs
+            if not os.path.islink(os.path.join(base, d))
+        )
         for name in sorted(files):
-            if not name.endswith(".db"):
+            if not name.lower().endswith(".db"):
+                continue
+            if paths.is_fts_index_db(name):
                 continue
             src = os.path.join(base, name)
             if os.path.islink(src):
