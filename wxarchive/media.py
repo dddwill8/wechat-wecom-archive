@@ -1,22 +1,23 @@
 """微信 4.x 媒体文件解密（.dat 图片、视频、文件、语音）。
 
-图片（V2 格式，4.1.x 主流）
---------------------------
-    offset 0   6   魔数  07 08 56 32 08 07      (\x07\x08V2\x08\x07)
-    offset 6   4   AES 段长度（LE u32，实测 1024）
-    offset 10  4   XOR 段长度（LE u32）
-    offset 14  1   标志位（实测 0x01）
-    offset 15  N   AES-128-ECB 加密的图片头部
-    offset 15+N 16 分隔尾（版本相关常量，跳过即可，不要硬编码）
-    之后       M   单字节 XOR 混淆的剩余部分
+图片（V2 格式，4.1.x 主流，三段式布局）
+----------------------------------------
+    offset 0              6   魔数  07 08 56 32 08 07      (\x07\x08V2\x08\x07)
+    offset 6              4   AES 段明文长度 aes_size（LE u32，> 0；常规为 1024，极小图可 < 1024 且未必 16 对齐）
+    offset 10             4   XOR 段长度 xor_size（LE u32，大图封顶 1 MiB，极小图可为 0）
+    offset 14             1   控制字节（实测 0x01）
+    offset 15             C   第 1 段：AES-128-ECB + PKCS#7 填充密文，C = (aes_size // 16 + 1) * 16
+    offset 15+C           R   第 2 段：中间未加密明文段 raw_mid（原图 > 1024 B + 1 MiB 时 R > 0）
+    offset len-xor_size   M   第 3 段：末尾单字节 XOR 混淆段（M = xor_size）
 
-    校验式：file_size == 15 + aes_size + 16 + xor_size
+    校验式：file_size >= 15 + C + xor_size（且 xor_size == 0 时 file_size == 15 + C）
+            第 1 段解密后末尾 pad_len = C - aes_size 字节必为 PKCS#7 填充 bytes([pad_len]) * pad_len
 
 密钥是**账号级**的、可以离线派生，不需要微信进程在线：
 
     code    = kvcomm 文件名里 key_<code>_… 的第一个数字
     aes_key = MD5(f"{code}{wxid}").hexdigest()[:16]   # 16 个 ASCII 字符
-    xor_key = code & 0xFF
+    xor_key = (code >> shift) & 0xFF 首个非零值（shift = 0..3，全零时为 0）
 
 注意 aes_key 取的是 **hex 字符串的前 16 个字符**，不是解码后的 8 字节——
 这一点搞错会得到「第一块看着像图片头、整张图打不开」的假成功。
@@ -78,7 +79,13 @@ class MediaKey:
 
 def _derive(code: int, wxid: str) -> MediaKey:
     aes = hashlib.md5(("%d%s" % (code, wxid)).encode()).hexdigest()[:16].encode()
-    return MediaKey(aes=aes, xor=code & 0xFF, code=code, wxid=wxid)
+    xor = 0
+    for shift in range(4):
+        b = (code >> shift) & 0xFF
+        if b:
+            xor = b
+            break
+    return MediaKey(aes=aes, xor=xor, code=code, wxid=wxid)
 
 
 def _is_safe_single_segment(name) -> bool:
@@ -178,17 +185,16 @@ def _v2_files(account, limit: int = 12) -> List[str]:
 
 def _test_key(sample: str, key: MediaKey) -> bool:
     try:
-        head = _read_regular_bytes(sample, 15 + 1024)
+        head = _read_regular_bytes(sample, 15 + 16)
     except OSError:
         return False
     if len(head) < 31 or head[:6] != V2_SIG:
         return False
     aes_size = struct.unpack("<I", head[6:10])[0]
-    seg = head[15:15 + min(aes_size, 1024)]
-    if len(seg) < 16:
+    if aes_size == 0:
         return False
-    pt = AES.new(key.aes, AES.MODE_ECB).decrypt(seg[:16])
-    return detect_ext(pt) != "bin"
+    pt = AES.new(key.aes, AES.MODE_ECB).decrypt(head[15:31])
+    return detect_ext(pt[:min(aes_size, 16)]) != "bin"
 
 
 def derive_media_key(account) -> Optional[MediaKey]:
@@ -246,15 +252,32 @@ def decrypt_dat(path: str, key: Optional[MediaKey] = None) -> Tuple[bytes, str]:
         if len(data) < 31:
             raise ValueError("V2 .dat 长度不足: %d" % len(data))
         aes_size, xor_size = struct.unpack("<II", data[6:14])
-        tail_start = 15 + aes_size + 16
-        if aes_size % 16 != 0 or tail_start + xor_size != len(data):
+        if aes_size == 0:
+            raise ValueError("V2 .dat aes_size 不能为 0")
+        aes_ct_len = (aes_size // 16 + 1) * 16
+        aes_end = 15 + aes_ct_len
+        if aes_end + xor_size > len(data):
             raise ValueError(
                 "V2 .dat 段长度异常: aes_size=%d xor_size=%d len=%d"
                 % (aes_size, xor_size, len(data))
             )
-        aes_part = AES.new(key.aes, AES.MODE_ECB).decrypt(data[15:15 + aes_size]) if aes_size else b""
-        xor_part = bytes(b ^ key.xor for b in data[tail_start:tail_start + xor_size])
-        pt = aes_part + xor_part
+        if xor_size == 0 and aes_end != len(data):
+            raise ValueError(
+                "V2 .dat 含未声明尾字节: aes_size=%d xor_size=%d len=%d"
+                % (aes_size, xor_size, len(data))
+            )
+        dec_aes = AES.new(key.aes, AES.MODE_ECB).decrypt(data[15:aes_end])
+        pad_len = aes_ct_len - aes_size
+        if dec_aes[aes_size:] != bytes([pad_len]) * pad_len:
+            raise ValueError("V2 .dat PKCS#7 填充校验失败")
+        aes_part = dec_aes[:aes_size]
+        raw_mid = data[aes_end : len(data) - xor_size]
+        if xor_size:
+            xor_table = bytes(i ^ (key.xor & 0xFF) for i in range(256))
+            xor_part = data[len(data) - xor_size :].translate(xor_table)
+        else:
+            xor_part = b""
+        pt = aes_part + raw_mid + xor_part
         return pt, detect_ext(pt)
 
     if data[:6] == V1_SIG:  # 老版本：V1 用固定 key，这里保留识别能力
@@ -287,6 +310,91 @@ def decrypt_dat(path: str, key: Optional[MediaKey] = None) -> Tuple[bytes, str]:
             pt = bytes(b ^ k_webp for b in data)
             return pt, detect_ext(pt)
     return data, detect_ext(data)
+
+
+def inspect_v2_expected_image(
+    src_path: str, key: Optional[MediaKey]
+) -> Optional[Tuple[str, int]]:
+    """轻量读取 V2 .dat 前 31 字节与文件总长，返回 (预期扩展名, 预期完整明文字节数) 或 None。"""
+    if key is None or not src_path:
+        return None
+    try:
+        fd = _open_regular_ro(src_path)
+        with os.fdopen(fd, "rb") as fh:
+            src_size = os.fstat(fh.fileno()).st_size
+            head = fh.read(31)
+    except OSError:
+        return None
+    if len(head) < 31 or head[:6] != V2_SIG:
+        return None
+    aes_size, xor_size = struct.unpack("<II", head[6:14])
+    if aes_size == 0:
+        return None
+    aes_ct_len = (aes_size // 16 + 1) * 16
+    aes_end = 15 + aes_ct_len
+    if aes_end + xor_size > src_size:
+        return None
+    if xor_size == 0 and aes_end != src_size:
+        return None
+    try:
+        pt0 = AES.new(key.aes, AES.MODE_ECB).decrypt(head[15:31])
+    except ValueError:
+        return None
+    ext = detect_ext(pt0[:min(aes_size, 16)])
+    if ext == "bin":
+        return None
+    expected_size = src_size - 15 - (aes_ct_len - aes_size)
+    return ext, expected_size
+
+
+def has_valid_image_structure(path: str) -> bool:
+    """快速核验已落盘直显图片的文件头与尾部结束标记/容器长度，识别截断损坏产物。"""
+    if not path:
+        return False
+    ext = os.path.splitext(path)[1].lower()
+    if ext not in (".png", ".jpg", ".jpeg", ".gif", ".webp"):
+        return False
+    try:
+        fd = _open_regular_ro(path)
+        with os.fdopen(fd, "rb") as fh:
+            file_size = os.fstat(fh.fileno()).st_size
+            head = fh.read(16)
+            if ext == ".png":
+                if file_size < 20 or not head.startswith(b"\x89PNG\r\n\x1a\n"):
+                    return False
+                fh.seek(file_size - 12)
+                return fh.read(12) == b"\x00\x00\x00\x00IEND\xae\x42\x60\x82"
+            if ext in (".jpg", ".jpeg"):
+                if file_size < 4 or not head.startswith(b"\xff\xd8\xff"):
+                    return False
+                pos = file_size
+                tail = b""
+                while pos > 0:
+                    chunk_size = min(4096, pos)
+                    pos -= chunk_size
+                    fh.seek(pos)
+                    chunk = fh.read(chunk_size)
+                    stripped = chunk.rstrip(b"\x00")
+                    if stripped:
+                        tail = stripped[-2:]
+                        if len(tail) == 1 and pos > 0:
+                            fh.seek(pos - 1)
+                            tail = fh.read(1) + tail
+                        break
+                return tail == b"\xff\xd9"
+            if ext == ".gif":
+                if file_size < 7 or not (head.startswith(b"GIF87a") or head.startswith(b"GIF89a")):
+                    return False
+                fh.seek(file_size - 1)
+                return fh.read(1) == b"\x3b"
+            if ext == ".webp":
+                if file_size < 16 or head[:4] != b"RIFF" or head[8:12] != b"WEBP":
+                    return False
+                riff_size = struct.unpack("<I", head[4:8])[0]
+                return 8 + riff_size <= file_size
+    except OSError:
+        return False
+    return False
 
 
 def _split_abs_parts(p: str) -> List[str]:
