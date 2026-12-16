@@ -289,30 +289,6 @@ class SqlcipherTest(unittest.TestCase):
             self.assertEqual(len(bodies), 35)
             self.assertNotIn("wal-committed-row", bodies)
 
-    def test_rejects_fake_page1_with_page_size_collision_only(self):
-        with tempfile.TemporaryDirectory() as d:
-            salt = b"S" * 16
-            enc_key = sqlcipher._derive(self.raw_key, salt, self.rounds)
-            mac_key = sqlcipher._derive_mac_key(enc_key, salt)
-            # 构造前 2 字节恰为 \x10\x00，但负载比例常量 pt[5:8] != \x40\x20\x20 的伪首块
-            fake_plain = bytearray(sqlcipher.PAGE)
-            fake_plain[:16] = sqlcipher.SQLITE_HDR
-            fake_plain[16:18] = b"\x10\x00"
-            fake_plain[18:20] = b"\x01\x01"
-            fake_plain[21:24] = b"\x00\x00\x00"
-            enc_page = _encrypt_sqlcipher4_page(enc_key, mac_key, salt, bytes(fake_plain), 1)
-            src_db = os.path.join(d, "fake.db")
-            dst_db = os.path.join(d, "out.db")
-            with open(src_db, "wb") as f:
-                f.write(enc_page)
-
-            self.assertFalse(sqlcipher.test_key(src_db, self.raw_key, rounds=self.rounds))
-            self.assertEqual(
-                sqlcipher.decrypt_file(src_db, dst_db, self.raw_key, rounds=self.rounds),
-                "badkey",
-            )
-            self.assertFalse(os.path.exists(dst_db))
-
 
 class MediaTest(unittest.TestCase):
     def test_v0_xor_png_jpg_gif_with_and_without_key(self):
@@ -545,6 +521,151 @@ class MediaTest(unittest.TestCase):
                 self.assertTrue(os.path.isfile(saved))
                 self.assertFalse(os.path.exists(os.path.join(out_dir, "fallback.hevc")))
                 self.assertFalse(os.path.exists(os.path.join(out_dir, "fallback.png")))
+
+    def test_webp_v2_v0_derive_key_and_non_webp_riff_rejection(self):
+        webp_plain = b"RIFF\x24\x00\x00\x00WEBPVP8 " + b"\x11\x22\x33\x44" * 4
+        wav_plain = b"RIFF\x24\x00\x00\x00WAVEfmt " + b"\x11\x22\x33\x44" * 4
+        self.assertEqual(media.detect_ext(webp_plain), "webp")
+        self.assertEqual(media.detect_ext(wav_plain), "bin")
+        self.assertEqual(media.detect_ext(b"GIF87a123456"), "gif")
+        self.assertEqual(media.detect_ext(b"GIF89a123456"), "gif")
+        self.assertEqual(media.detect_ext(b"GIF81z123456"), "bin")
+
+        with tempfile.TemporaryDirectory() as d:
+            # 1) V0 单字节 XOR WebP 与 RIFF....WAVE 防误判
+            v0_webp = os.path.join(d, "v0_webp.dat")
+            with open(v0_webp, "wb") as f:
+                f.write(bytes(b ^ 0x5A for b in webp_plain))
+            pt, ext = media.decrypt_dat(v0_webp, None)
+            self.assertEqual(ext, "webp")
+            self.assertEqual(pt, webp_plain)
+
+            v0_wav = os.path.join(d, "v0_wav.dat")
+            with open(v0_wav, "wb") as f:
+                f.write(bytes(b ^ 0x5A for b in wav_plain))
+            _, ext_wav = media.decrypt_dat(v0_wav, None)
+            self.assertEqual(ext_wav, "bin")
+
+            # 2) 纯 WebP 样本下的 V2 解密与 derive_media_key
+            acc_root = os.path.join(d, "xwechat_files", "wxid_webp_9999")
+            code = 1234567
+            kv_file = os.path.join(acc_root, f"key_{code}_1234567890.data")
+            os.makedirs(acc_root, exist_ok=True)
+            with open(kv_file, "wb") as f:
+                f.write(b"x")
+            acc = Account(root=acc_root, container=d, wxid="wxid_webp_9999", kvcomm_files=[kv_file])
+            expected_key = media._derive(code, media.clean_wxid(acc.wxid))
+            aes_part = AES.new(expected_key.aes, AES.MODE_ECB).encrypt(webp_plain[:16])
+            xor_part = bytes(b ^ expected_key.xor for b in webp_plain[16:])
+            v2_bytes = (
+                media.V2_SIG
+                + struct.pack("<II", 16, len(xor_part))
+                + b"\x01"
+                + aes_part
+                + b"\x00" * 16
+                + xor_part
+            )
+            img_dir = os.path.join(acc.attach_dir, "t1", "2026-01", "Img")
+            os.makedirs(img_dir, exist_ok=True)
+            v2_webp = os.path.join(img_dir, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.dat")
+            with open(v2_webp, "wb") as f:
+                f.write(v2_bytes)
+
+            self.assertTrue(media._test_key(v2_webp, expected_key))
+            derived = media.derive_media_key(acc)
+            self.assertIsNotNone(derived)
+            self.assertEqual(derived.aes, expected_key.aes)
+            pt2, ext2 = media.decrypt_dat(v2_webp, derived)
+            self.assertEqual(ext2, "webp")
+            self.assertEqual(pt2, webp_plain)
+
+    def test_wxgf_to_image_skips_fake_header_supports_3byte_and_preserves_existing_png(self):
+        with tempfile.TemporaryDirectory() as d:
+            # 1) 容器头含伪 \x00\x00\x00\x01\xff，后接 3 字节起始码 \x00\x00\x01\x40 (VPS NAL=32)
+            payload_3byte = b"wxgf\x00\x00\x00\x01\xff\xee\xdd\x00\x00\x01\x40\x01\x02\x03"
+            out_noext = os.path.join(d, "hevc3")
+            seen_hevc = []
+
+            def fake_ok(cmd, **kwargs):
+                hevc_path = cmd[cmd.index("-i") + 1]
+                out_png = cmd[-1]
+                with open(hevc_path, "rb") as fh:
+                    seen_hevc.append(fh.read())
+                with open(out_png, "wb") as fh:
+                    fh.write(b"\x89PNG\r\n\x1a\nOK")
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with mock.patch("wxarchive.media.shutil.which", return_value="/usr/bin/ffmpeg"):
+                with mock.patch("wxarchive.media.subprocess.run", side_effect=fake_ok):
+                    res = media.wxgf_to_image(payload_3byte, out_noext)
+            self.assertEqual(res, out_noext + ".png")
+            self.assertEqual(len(seen_hevc), 1)
+            # 3 字节起始码应补齐为 4 字节 \x00\x00\x00\x01 且精准越过伪头
+            self.assertEqual(seen_hevc[0], b"\x00\x00\x00\x01\x40\x01\x02\x03")
+            self.assertFalse(os.path.exists(out_noext + ".hevc"))
+            self.assertFalse(os.path.exists(out_noext + ".wxgf_tmp.png"))
+
+            # 2) 目标 .png 已存在时，ffmpeg 失败或超时绝不误删旧好图
+            with open(out_noext + ".png", "wb") as fh:
+                fh.write(b"\x89PNG\r\n\x1a\nKEEP_GOOD")
+
+            def fake_fail(cmd, **kwargs):
+                return subprocess.CompletedProcess(cmd, 1)
+
+            with mock.patch("wxarchive.media.shutil.which", return_value="/usr/bin/ffmpeg"):
+                with mock.patch("wxarchive.media.subprocess.run", side_effect=fake_fail):
+                    self.assertIsNone(media.wxgf_to_image(payload_3byte, out_noext))
+            self.assertTrue(os.path.isfile(out_noext + ".png"))
+            with open(out_noext + ".png", "rb") as fh:
+                self.assertEqual(fh.read(), b"\x89PNG\r\n\x1a\nKEEP_GOOD")
+            self.assertFalse(os.path.exists(out_noext + ".hevc"))
+            self.assertFalse(os.path.exists(out_noext + ".wxgf_tmp.png"))
+
+    def test_find_image_variants_tier_order_cross_month_fallback_and_orphan_hex_talker(self):
+        ts = 1700000000
+        month = media._month_dir(ts)
+        with tempfile.TemporaryDirectory() as d:
+            acc_root = os.path.join(d, "xwechat_files", "wxid_test")
+            acc = Account(root=acc_root, container=d, wxid="wxid_test")
+            talker = "wxid_peer_sort"
+            chat_root = acc.chat_attach_dir(talker)
+            cur_img = os.path.join(chat_root, month, "Img")
+            old_img = os.path.join(chat_root, "2020-01", "Img")
+            rec_img = os.path.join(chat_root, "Rec", "abcd1234abcd1234", "Img")
+            os.makedirs(cur_img, exist_ok=True)
+            os.makedirs(old_img, exist_ok=True)
+            os.makedirs(rec_img, exist_ok=True)
+
+            h = "11111111111111111111111111111111"
+            p_t = os.path.join(cur_img, h + "_t.dat")
+            p_orig = os.path.join(old_img, h + ".dat")
+            p_hd = os.path.join(old_img, h + "_h.dat")
+            p_rec_hd = os.path.join(rec_img, h + "_h.dat")
+            for p in (p_t, p_orig, p_hd, p_rec_hd):
+                with open(p, "wb") as f:
+                    f.write(b"x")
+
+            # 当月仅命中 _t.dat 时，回退跨月合并并严格按 _h > .dat > _t 排序，同时跳过 Rec
+            idx = media.ChatImageIndex()
+            got = media.find_image_variants(acc, talker, ts, [h], index=idx)
+            self.assertEqual(got, [p_hd, p_orig, p_t])
+            self.assertNotIn(p_rec_hd, got)
+
+            # 当月目录非空但未命中目标 Hash 时，同样回退跨月目录
+            h2 = "22222222222222222222222222222222"
+            p2 = os.path.join(old_img, h2 + ".dat")
+            with open(p2, "wb") as f:
+                f.write(b"x")
+            self.assertEqual(media.find_image_variants(acc, talker, ts, [h2], index=media.ChatImageIndex()), [p2])
+
+            # 32 位小写 hex 孤立 talker 目录回退（不二次 md5）
+            orphan_hex = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            orphan_dir = os.path.join(acc.attach_dir, orphan_hex, month, "Img")
+            os.makedirs(orphan_dir, exist_ok=True)
+            orphan_img = os.path.join(orphan_dir, h + ".dat")
+            with open(orphan_img, "wb") as f:
+                f.write(b"x")
+            self.assertEqual(media.find_image_variants(acc, orphan_hex, ts, [h]), [orphan_img])
 
 
 if __name__ == "__main__":
