@@ -27,6 +27,7 @@ _SCANNER_C = r"""
 #include <CommonCrypto/CommonCrypto.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <ctype.h>
+#include <errno.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -34,7 +35,9 @@ _SCANNER_C = r"""
 #include <stdlib.h>
 #include <string.h>
 
-#define MAX_TARGETS 64
+#define MAX_TARGETS_LIMIT 65536u
+#define SPEC_LINE_BUF 1024u
+#define LIST_LINE_BUF 4096u
 
 typedef struct {
     char label[64];
@@ -44,8 +47,9 @@ typedef struct {
     uint8_t key[16];
 } target_t;
 
-static target_t g_targets[MAX_TARGETS];
-static int g_ntargets = 0;
+static target_t *g_targets = NULL;
+static size_t g_ntargets = 0;
+static size_t g_cap_targets = 0;
 static uint8_t g_iv1[16];
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 
@@ -55,7 +59,7 @@ typedef struct {
 } slice_t;
 
 static int all_found(void) {
-    for (int i = 0; i < g_ntargets; i++) {
+    for (size_t i = 0; i < g_ntargets; i++) {
         if (!atomic_load_explicit(&g_targets[i].found, memory_order_acquire)) return 0;
     }
     return 1;
@@ -81,15 +85,15 @@ static void check_candidate(const uint8_t raw[16]) {
         return;
     }
 
-    for (int t = 0; t < g_ntargets; t++) {
+    for (size_t t = 0; t < g_ntargets; t++) {
         if (atomic_load_explicit(&g_targets[t].found, memory_order_acquire)) continue;
         uint8_t pt[16];
         size_t moved = 0;
-        if (CCCryptorUpdate(cryptor, g_targets[t].ct0, 16, pt, 16, &moved) != kCCSuccess) {
+        if (CCCryptorUpdate(cryptor, g_targets[t].ct0, 16, pt, 16, &moved) != kCCSuccess || moved != 16) {
             continue;
         }
         int match = 1;
-        for (int k = 0; k < 8; k++) {
+        for (size_t k = 0; k < 8; k++) {
             if ((pt[k] ^ g_iv1[k]) != g_targets[t].frag[k]) {
                 match = 0;
                 break;
@@ -101,7 +105,7 @@ static void check_candidate(const uint8_t raw[16]) {
                 memcpy(g_targets[t].key, raw, 16);
                 atomic_store_explicit(&g_targets[t].found, 1, memory_order_release);
                 printf("HIT\t%s\t", g_targets[t].label);
-                for (int k = 0; k < 16; k++) printf("%02x", raw[k]);
+                for (size_t k = 0; k < 16; k++) printf("%02x", raw[k]);
                 printf("\n");
                 fflush(stdout);
             }
@@ -112,30 +116,47 @@ static void check_candidate(const uint8_t raw[16]) {
 }
 
 static int hex_val(uint8_t c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    if (c >= '0' && c <= '9') return (int)(c - '0');
+    if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);
+    if (c >= 'A' && c <= 'F') return (int)(c - 'A' + 10);
     return -1;
+}
+
+static int parse_hex_bytes(const char *hex, uint8_t *out, size_t nbytes) {
+    if (!hex || strlen(hex) != nbytes * 2u) return -1;
+    for (size_t i = 0; i < nbytes; i++) {
+        int hi = hex_val((uint8_t)hex[i * 2u]);
+        int lo = hex_val((uint8_t)hex[i * 2u + 1u]);
+        if (hi < 0 || lo < 0) return -1;
+        out[i] = (uint8_t)(((unsigned int)hi << 4u) | (unsigned int)lo);
+    }
+    return 0;
+}
+
+static void drain_line(FILE *fp) {
+    int ch;
+    while ((ch = fgetc(fp)) != EOF && ch != '\n') {
+    }
 }
 
 static void *worker_fn(void *arg) {
     slice_t *s = (slice_t *)arg;
     const uint8_t *d = s->buf;
     size_t n = s->len;
-    if (n < 16) return NULL;
+    if (n < 16u) return NULL;
 
-    for (size_t i = 0; i + 16 <= n; i++) {
-        if ((i & 0x3FFFF) == 0 && all_found()) return NULL;
+    for (size_t i = 0; i + 16u <= n; i++) {
+        if ((i & 0x3FFFFu) == 0u && all_found()) return NULL;
         check_candidate(d + i);
 
-        if (i + 32 <= n && hex_val(d[i]) >= 0 && hex_val(d[i + 1]) >= 0) {
+        if (i + 32u <= n && hex_val(d[i]) >= 0 && hex_val(d[i + 1u]) >= 0) {
             uint8_t decoded[16];
             int ok = 1;
-            for (int k = 0; k < 16; k++) {
-                int hi = hex_val(d[i + k * 2]);
-                int lo = hex_val(d[i + k * 2 + 1]);
+            for (size_t k = 0; k < 16u; k++) {
+                int hi = hex_val(d[i + k * 2u]);
+                int lo = hex_val(d[i + k * 2u + 1u]);
                 if (hi < 0 || lo < 0) { ok = 0; break; }
-                decoded[k] = (uint8_t)((hi << 4) | lo);
+                decoded[k] = (uint8_t)(((unsigned int)hi << 4u) | (unsigned int)lo);
             }
             if (ok) check_candidate(decoded);
         }
@@ -143,68 +164,243 @@ static void *worker_fn(void *arg) {
     return NULL;
 }
 
-int main(int argc, char **argv) {
-    if (argc < 3) {
-        fprintf(stderr, "usage: %s <spec.txt> <region1.bin> [...]\n", argv[0]);
-        return 2;
+static int parse_spec_file(const char *spec_path) {
+    FILE *sf = fopen(spec_path, "r");
+    if (!sf) {
+        fprintf(stderr, "spec: open %s failed: %s\n", spec_path, strerror(errno));
+        return -1;
     }
-    FILE *sf = fopen(argv[1], "r");
-    if (!sf) { perror("spec"); return 1; }
-    char iv_hex[64];
-    if (fscanf(sf, "%63s", iv_hex) != 1 || strlen(iv_hex) != 32) {
-        fclose(sf); return 1;
-    }
-    for (int i = 0; i < 16; i++) {
-        g_iv1[i] = (uint8_t)((hex_val((uint8_t)iv_hex[i*2]) << 4) | hex_val((uint8_t)iv_hex[i*2+1]));
-    }
-    char lbl[64], fhex[32], chex[64];
-    while (g_ntargets < MAX_TARGETS && fscanf(sf, "%63s %31s %63s", lbl, fhex, chex) == 3) {
-        if (strlen(fhex) != 16 || strlen(chex) != 32) continue;
+
+    char line[SPEC_LINE_BUF];
+    int got_iv = 0;
+    size_t lineno = 0;
+    while (fgets(line, (int)sizeof(line), sf) != NULL) {
+        lineno++;
+        size_t len = strlen(line);
+        int truncated = (len > 0u && line[len - 1u] != '\n' && !feof(sf));
+        if (truncated) {
+            drain_line(sf);
+            if (!got_iv) {
+                fprintf(stderr, "spec:%zu: IV line too long\n", lineno);
+                fclose(sf);
+                return -1;
+            }
+            fprintf(stderr, "spec:%zu: line too long, skipping\n", lineno);
+            continue;
+        }
+
+        char *p = line;
+        while (*p && isspace((unsigned char)*p)) p++;
+        if (*p == '\0') continue;
+
+        if (!got_iv) {
+            char *tok = strtok(p, " \t\r\n");
+            char *extra = strtok(NULL, " \t\r\n");
+            if (!tok || extra || parse_hex_bytes(tok, g_iv1, 16u) != 0) {
+                fprintf(stderr, "spec:%zu: invalid IV hex\n", lineno);
+                fclose(sf);
+                return -1;
+            }
+            got_iv = 1;
+            continue;
+        }
+
+        char *lbl = strtok(p, " \t\r\n");
+        char *fhex = strtok(NULL, " \t\r\n");
+        char *chex = strtok(NULL, " \t\r\n");
+        char *extra = strtok(NULL, " \t\r\n");
+        if (!lbl || !fhex || !chex || extra) {
+            fprintf(stderr, "spec:%zu: invalid target fields\n", lineno);
+            fclose(sf);
+            return -1;
+        }
+        size_t lbl_len = strlen(lbl);
+        if (lbl_len == 0u || lbl_len >= sizeof(g_targets[0].label)) {
+            fprintf(stderr, "spec:%zu: label too long (%zu bytes), skipping\n", lineno, lbl_len);
+            continue;
+        }
+
+        uint8_t frag[8];
+        uint8_t ct0[16];
+        if (parse_hex_bytes(fhex, frag, 8u) != 0) {
+            fprintf(stderr, "spec:%zu: invalid frag hex for %s\n", lineno, lbl);
+            fclose(sf);
+            return -1;
+        }
+        if (parse_hex_bytes(chex, ct0, 16u) != 0) {
+            fprintf(stderr, "spec:%zu: invalid ct0 hex for %s\n", lineno, lbl);
+            fclose(sf);
+            return -1;
+        }
+
+        if (g_ntargets >= MAX_TARGETS_LIMIT) {
+            fprintf(stderr, "spec:%zu: target count exceeds limit (%u)\n", lineno, MAX_TARGETS_LIMIT);
+            fclose(sf);
+            return -1;
+        }
+        if (g_ntargets == g_cap_targets) {
+            size_t new_cap = g_cap_targets ? g_cap_targets * 2u : 64u;
+            if (new_cap > MAX_TARGETS_LIMIT) new_cap = MAX_TARGETS_LIMIT;
+            target_t *grown = (target_t *)realloc(g_targets, new_cap * sizeof(target_t));
+            if (!grown) {
+                fprintf(stderr, "spec: out of memory allocating targets\n");
+                fclose(sf);
+                return -1;
+            }
+            g_targets = grown;
+            g_cap_targets = new_cap;
+        }
+
         target_t *t = &g_targets[g_ntargets++];
-        strncpy(t->label, lbl, sizeof(t->label) - 1);
-        for (int i = 0; i < 8; i++)
-            t->frag[i] = (uint8_t)((hex_val((uint8_t)fhex[i*2]) << 4) | hex_val((uint8_t)fhex[i*2+1]));
-        for (int i = 0; i < 16; i++)
-            t->ct0[i] = (uint8_t)((hex_val((uint8_t)chex[i*2]) << 4) | hex_val((uint8_t)chex[i*2+1]));
+        memcpy(t->label, lbl, lbl_len + 1u);
+        memcpy(t->frag, frag, sizeof(frag));
+        memcpy(t->ct0, ct0, sizeof(ct0));
+        memset(t->key, 0, sizeof(t->key));
         atomic_init(&t->found, 0);
     }
+
+    int read_err = ferror(sf);
     fclose(sf);
-    if (g_ntargets == 0) return 1;
-
-    for (int a = 2; a < argc && !all_found(); a++) {
-        FILE *f = fopen(argv[a], "rb");
-        if (!f) continue;
-        fseek(f, 0, SEEK_END);
-        long sz = ftell(f);
-        fseek(f, 0, SEEK_SET);
-        if (sz < 16) { fclose(f); continue; }
-        uint8_t *buf = (uint8_t *)malloc((size_t)sz);
-        if (!buf) { fclose(f); continue; }
-        if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) {
-            free(buf); fclose(f); continue;
-        }
-        fclose(f);
-
-        int nth = 8;
-        pthread_t th[8];
-        slice_t sl[8];
-        size_t chunk = (size_t)sz / (size_t)nth + 1;
-        for (int i = 0; i < nth; i++) {
-            size_t st = (size_t)i * chunk;
-            if (st >= (size_t)sz) {
-                sl[i].buf = buf; sl[i].len = 0;
-            } else {
-                size_t ed = st + chunk + 31;
-                if (ed > (size_t)sz) ed = (size_t)sz;
-                sl[i].buf = buf + st;
-                sl[i].len = ed - st;
-            }
-            pthread_create(&th[i], NULL, worker_fn, &sl[i]);
-        }
-        for (int i = 0; i < nth; i++) pthread_join(th[i], NULL);
-        free(buf);
+    if (read_err) {
+        fprintf(stderr, "spec: read error on %s\n", spec_path);
+        return -1;
+    }
+    if (!got_iv || g_ntargets == 0u) {
+        fprintf(stderr, "spec: no valid targets in %s\n", spec_path);
+        return -1;
     }
     return 0;
+}
+
+static int scan_file(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        fprintf(stderr, "scan: open %s failed: %s\n", path, strerror(errno));
+        return -1;
+    }
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fprintf(stderr, "scan: fseek %s failed: %s\n", path, strerror(errno));
+        fclose(f);
+        return -1;
+    }
+    long sz = ftell(f);
+    if (sz < 0) {
+        fprintf(stderr, "scan: ftell %s failed: %s\n", path, strerror(errno));
+        fclose(f);
+        return -1;
+    }
+    if (fseek(f, 0, SEEK_SET) != 0) {
+        fprintf(stderr, "scan: rewind %s failed: %s\n", path, strerror(errno));
+        fclose(f);
+        return -1;
+    }
+    size_t file_sz = (size_t)sz;
+    if (file_sz < 16u) {
+        fclose(f);
+        return 0;
+    }
+
+    uint8_t *buf = (uint8_t *)malloc(file_sz);
+    if (!buf) {
+        fprintf(stderr, "scan: malloc(%zu) for %s failed\n", file_sz, path);
+        fclose(f);
+        return -1;
+    }
+    if (fread(buf, 1u, file_sz, f) != file_sz) {
+        fprintf(stderr, "scan: fread %s failed\n", path);
+        free(buf);
+        fclose(f);
+        return -1;
+    }
+    fclose(f);
+
+    const size_t max_threads = 8u;
+    size_t nth = (file_sz < 4096u) ? 1u : max_threads;
+    pthread_t th[8];
+    int created[8] = {0};
+    slice_t sl[8];
+    size_t chunk = file_sz / nth + (file_sz % nth != 0u ? 1u : 0u);
+    size_t active = 0u;
+
+    for (size_t i = 0; i < nth; i++) {
+        if (i > file_sz / chunk) break;
+        size_t st = i * chunk;
+        if (st >= file_sz) break;
+        size_t rem = file_sz - st;
+        size_t take = (chunk <= rem) ? chunk : rem;
+        size_t extra = (rem - take >= 31u) ? 31u : (rem - take);
+        sl[active].buf = buf + st;
+        sl[active].len = take + extra;
+        int rc = pthread_create(&th[active], NULL, worker_fn, &sl[active]);
+        if (rc == 0) {
+            created[active] = 1;
+        } else {
+            fprintf(stderr, "scan: pthread_create failed (%d), running synchronously\n", rc);
+            worker_fn(&sl[active]);
+        }
+        active++;
+    }
+    for (size_t i = 0; i < active; i++) {
+        if (created[i]) {
+            pthread_join(th[i], NULL);
+        }
+    }
+    free(buf);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 3) {
+        fprintf(stderr, "usage: %s <spec.txt> (--list <manifest.txt> | <region1.bin> [...])\n", argv[0]);
+        return 2;
+    }
+    int use_list = (strcmp(argv[2], "--list") == 0);
+    if (use_list && argc != 4) {
+        fprintf(stderr, "usage: %s <spec.txt> --list <manifest.txt>\n", argv[0]);
+        return 2;
+    }
+
+    if (parse_spec_file(argv[1]) != 0) {
+        free(g_targets);
+        return 1;
+    }
+
+    int io_errors = 0;
+    if (use_list) {
+        FILE *lf = fopen(argv[3], "r");
+        if (!lf) {
+            fprintf(stderr, "list: open %s failed: %s\n", argv[3], strerror(errno));
+            free(g_targets);
+            return 1;
+        }
+        char pbuf[LIST_LINE_BUF];
+        while (!all_found() && fgets(pbuf, (int)sizeof(pbuf), lf) != NULL) {
+            size_t len = strlen(pbuf);
+            if (len > 0u && pbuf[len - 1u] != '\n' && !feof(lf)) {
+                drain_line(lf);
+                fprintf(stderr, "list: path line too long, skipping\n");
+                io_errors++;
+                continue;
+            }
+            while (len > 0u && (pbuf[len - 1u] == '\n' || pbuf[len - 1u] == '\r')) {
+                pbuf[--len] = '\0';
+            }
+            if (len == 0u) continue;
+            if (scan_file(pbuf) != 0) io_errors++;
+        }
+        if (ferror(lf)) {
+            fprintf(stderr, "list: read error on %s\n", argv[3]);
+            io_errors++;
+        }
+        fclose(lf);
+    } else {
+        for (int a = 2; a < argc && !all_found(); a++) {
+            if (scan_file(argv[a]) != 0) io_errors++;
+        }
+    }
+
+    free(g_targets);
+    return io_errors ? 1 : 0;
 }
 """
 
@@ -221,67 +417,131 @@ def wecom_dump(debugger, command, exe_ctx, result, internal_dict):
         print("WECOM_ERR invalid_process")
         return
     process.Stop()
-    time.sleep(0.15)
-    info = lldb.SBMemoryRegionInfo()
-    addr, idx, total = 0, 0, 0
-    while MAX_BYTES <= 0 or total < MAX_BYTES:
-        err = process.GetMemoryRegionInfo(addr, info)
-        if err.Fail():
-            break
-        base, end = info.GetRegionBase(), info.GetRegionEnd()
-        if end <= base:
-            break
-        size = end - base
-        if info.IsWritable() and not info.IsExecutable() and 0 < size <= 256 * 1024 * 1024:
-            rerr = lldb.SBError()
-            data = process.ReadMemory(base, size, rerr)
-            if rerr.Success() and data:
-                p = os.path.join(OUTDIR, "rw_%04d_%x.bin" % (idx, base))
-                with open(p, "wb") as fh:
-                    fh.write(data)
-                total += len(data)
-                idx += 1
-        addr = end
-    print("WECOM_DUMP_DONE regions=%d mb=%.1f" % (idx, total / 1e6))
     try:
-        process.Detach()
-    except Exception:
-        pass
+        time.sleep(0.15)
+        info = lldb.SBMemoryRegionInfo()
+        addr, idx, total = 0, 0, 0
+        while MAX_BYTES <= 0 or total < MAX_BYTES:
+            err = process.GetMemoryRegionInfo(addr, info)
+            if err.Fail():
+                break
+            base, end = info.GetRegionBase(), info.GetRegionEnd()
+            if end <= base or end <= addr:
+                break
+            size = end - base
+            if info.IsWritable() and not info.IsExecutable() and 0 < size <= 256 * 1024 * 1024:
+                read_size = size if MAX_BYTES <= 0 else min(size, MAX_BYTES - total)
+                if read_size <= 0:
+                    break
+                rerr = lldb.SBError()
+                data = process.ReadMemory(base, read_size, rerr)
+                if rerr.Success() and data:
+                    if len(data) < read_size:
+                        print("WECOM_WARN short_read base=0x%x want=%d got=%d" % (base, read_size, len(data)))
+                    p = os.path.join(OUTDIR, "rw_%04d_%x.bin" % (idx, base))
+                    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+                    try:
+                        os.fchmod(fd, 0o600)
+                        with os.fdopen(fd, "wb") as fh:
+                            fd = -1
+                            fh.write(data)
+                    finally:
+                        if fd >= 0:
+                            os.close(fd)
+                    total += len(data)
+                    idx += 1
+            addr = end
+        print("WECOM_DUMP_DONE regions=%d mb=%.1f" % (idx, total / 1e6))
+    finally:
+        try:
+            process.Detach()
+        except Exception:
+            pass
 """
+
+
+def _validate_lldb_script_path(path: str) -> str:
+    if "\n" in path or "\r" in path or "\x00" in path:
+        raise ValueError("LLDB 脚本路径包含非法控制字符：%r" % (path,))
+    return path
+
+
+def _write_text_0600(path: str, content: str) -> None:
+    parent = os.path.dirname(os.path.abspath(path))
+    fd, tmp_path = tempfile.mkstemp(dir=parent, prefix=".wecom-", suffix=".tmp")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = -1
+            fh.write(content)
+        os.replace(tmp_path, path)
+    except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 def wecom_pid() -> Optional[int]:
     """返回企业微信主进程 PID（过滤 CEF Helper 与 Agent 子进程）。"""
     env = os.environ.copy()
     env["LC_ALL"] = "en_US.UTF-8"
+    uid = str(os.getuid())
     for cmd in (
-        ["pgrep", "-x", "企业微信"],
-        ["pgrep", "-x", "WeCom"],
-        ["pgrep", "-f", r"Contents/MacOS/企业微信$"],
-        ["pgrep", "-f", r"Contents/MacOS/WeCom$"],
+        ["pgrep", "-u", uid, "-x", "企业微信"],
+        ["pgrep", "-u", uid, "-x", "WeCom"],
+        ["pgrep", "-u", uid, "-f", r"Contents/MacOS/企业微信$"],
+        ["pgrep", "-u", uid, "-f", r"Contents/MacOS/WeCom$"],
     ):
         try:
             out = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=10).stdout.split()
         except Exception:  # noqa: BLE001
             out = []
-        if out:
-            return int(out[0])
+        for tok in out:
+            try:
+                return int(tok)
+            except ValueError:
+                continue
     return None
 
 
 def compile_scanner(out_bin: str) -> str:
     if shutil.which("clang") is None:
         raise SystemExit("找不到 clang，请先安装 Xcode Command Line Tools：xcode-select --install")
+    if os.path.islink(out_bin) or os.path.islink(out_bin + ".c"):
+        raise SystemExit("拒绝向符号链接路径写入密钥校验器：%s" % out_bin)
+    parent = os.path.dirname(os.path.abspath(out_bin))
     src_path = out_bin + ".c"
-    with open(src_path, "w", encoding="utf-8") as f:
-        f.write(_SCANNER_C)
-    proc = subprocess.run(
-        ["clang", "-O3", "-Wno-deprecated-declarations", "-lpthread", "-o", out_bin, src_path],
-        capture_output=True,
-        text=True,
-    )
-    if proc.returncode != 0 or not os.path.isfile(out_bin):
-        raise SystemExit("编译密钥校验器失败：\n%s" % proc.stderr)
+    _write_text_0600(src_path, _SCANNER_C)
+
+    fd, tmp_bin = tempfile.mkstemp(dir=parent, prefix=".wecom-scan-", suffix=".bin")
+    os.close(fd)
+    try:
+        try:
+            proc = subprocess.run(
+                ["clang", "-O3", "-Wno-deprecated-declarations", "-lpthread", "-o", tmp_bin, src_path],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+        except subprocess.TimeoutExpired:
+            raise SystemExit("编译密钥校验器超时（超过 60s），请检查本机 clang 工具链状态。") from None
+        if proc.returncode != 0 or not os.path.isfile(tmp_bin):
+            raise SystemExit("编译密钥校验器失败：\n%s" % proc.stderr)
+        os.chmod(tmp_bin, 0o700)
+        os.replace(tmp_bin, out_bin)
+    except BaseException:
+        try:
+            os.unlink(tmp_bin)
+        except OSError:
+            pass
+        raise
     return out_bin
 
 
@@ -290,6 +550,8 @@ def build_scan_targets(accounts: List[paths.WeComAccount]) -> Tuple[List[Tuple[s
     targets: List[Tuple[str, str, bytes]] = []
     lines = [crypto.page_iv(1).hex()]
     for acc in accounts:
+        if not acc.vid or any(ch.isspace() or ch == "\x00" for ch in acc.vid):
+            raise ValueError("账号 vid 包含空白或非法控制字符：%r" % (acc.vid,))
         for role, dbp in (("db", acc.message_db), ("prof", acc.profile_info_db)):
             if not dbp or not os.path.isfile(dbp):
                 continue
@@ -314,18 +576,37 @@ def scan_blobs_for_keys(accounts: List[paths.WeComAccount],
     targets, spec_text = build_scan_targets(accounts)
     if not targets or not blob_files:
         return {}
+    for bf in blob_files:
+        if "\n" in bf or "\r" in bf or "\x00" in bf:
+            raise ValueError("内存切片路径包含非法控制字符：%r" % (bf,))
+
     spec_path = os.path.join(work_tmp, "spec.txt")
-    with open(spec_path, "w", encoding="utf-8") as f:
-        f.write(spec_text)
+    _write_text_0600(spec_path, spec_text)
+
+    manifest_path = os.path.join(work_tmp, "blobs.list")
+    _write_text_0600(manifest_path, "\n".join(blob_files) + "\n")
 
     scanner_bin = compile_scanner(os.path.join(work_tmp, "wecom_scan"))
     target_map = {lbl: (dbp, p1) for lbl, dbp, p1 in targets}
 
-    proc = subprocess.run(
-        [scanner_bin, spec_path] + blob_files,
-        capture_output=True,
-        text=True,
-    )
+    try:
+        proc = subprocess.run(
+            [scanner_bin, spec_path, "--list", manifest_path],
+            capture_output=True,
+            text=True,
+            timeout=600,
+        )
+    except subprocess.TimeoutExpired:
+        print("      [警告] 密钥扫描器运行超时（超过 600s），已中止扫描。")
+        return {}
+
+    if proc.returncode != 0:
+        err_msg = (proc.stderr or "").strip()
+        print("      [警告] 密钥扫描器异常退出（rc=%d）%s" % (
+            proc.returncode,
+            "：%s" % err_msg if err_msg else "。",
+        ))
+
     found: Dict[str, Dict[str, str]] = {}
     for ln in proc.stdout.splitlines():
         if not ln.startswith("HIT\t"):
@@ -336,7 +617,10 @@ def scan_blobs_for_keys(accounts: List[paths.WeComAccount],
         lbl, key_hex = parts[1], parts[2]
         if lbl not in target_map or len(key_hex) != 32:
             continue
-        kb = bytes.fromhex(key_hex)
+        try:
+            kb = bytes.fromhex(key_hex)
+        except ValueError:
+            continue
         _dbp, p1 = target_map[lbl]
         if not crypto.verify_key_bytes(kb, p1):
             continue
@@ -367,6 +651,9 @@ def scan_blobs_for_keys(accounts: List[paths.WeComAccount],
 def capture_all(accounts: Optional[List[paths.WeComAccount]] = None,
                 max_mb: int = 1536) -> Dict[str, Dict[str, str]]:
     """附加当前运行的原版企业微信主进程，一次扫描提取内存中所有已加载账号的 16 字节密钥。"""
+    if isinstance(max_mb, bool) or not isinstance(max_mb, int) or max_mb < 0:
+        raise ValueError("max_mb 必须为 >= 0 的整数：%r" % (max_mb,))
+
     if shutil.which("lldb") is None:
         raise SystemExit("找不到 lldb，请先安装 Xcode Command Line Tools：xcode-select --install")
 
@@ -389,10 +676,10 @@ def capture_all(accounts: Optional[List[paths.WeComAccount]] = None,
     os.chmod(tmp_dir, 0o700)
     try:
         dump_dir = os.path.join(tmp_dir, "regions")
-        os.makedirs(dump_dir, exist_ok=True)
-        lldb_py = os.path.join(tmp_dir, "dump_helper.py")
-        with open(lldb_py, "w", encoding="utf-8") as f:
-            f.write(_LLDB_DUMP_SCRIPT.format(outdir=dump_dir, max_mb=int(max_mb)))
+        os.makedirs(dump_dir, mode=0o700, exist_ok=True)
+        os.chmod(dump_dir, 0o700)
+        lldb_py = _validate_lldb_script_path(os.path.join(tmp_dir, "dump_helper.py"))
+        _write_text_0600(lldb_py, _LLDB_DUMP_SCRIPT.format(outdir=dump_dir, max_mb=int(max_mb)))
 
         print("[1/3] 附加企业微信主进程 (PID=%d) 导出可写内存段…" % pid)
         t0 = time.time()
@@ -402,10 +689,25 @@ def capture_all(accounts: Optional[List[paths.WeComAccount]] = None,
             "-o", "wecom_dump",
             "-o", "quit",
         ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
-        for ln in proc.stdout.splitlines():
-            if "WECOM_" in ln or "error:" in ln.lower():
-                print("      " + ln.strip())
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        except subprocess.TimeoutExpired as exc:
+            print("      [警告] lldb 导出内存超时（超过 300s）。")
+            err_raw = exc.stderr
+            if isinstance(err_raw, bytes):
+                err_text = err_raw.decode("utf-8", errors="replace").strip()
+            else:
+                err_text = (err_raw or "").strip()
+            if err_text:
+                print("      lldb stderr: %s" % err_text.splitlines()[-1])
+        else:
+            for ln in proc.stdout.splitlines():
+                if "WECOM_" in ln or "error:" in ln.lower():
+                    print("      " + ln.strip())
+            if proc.stderr and (proc.returncode != 0 or "error:" in proc.stderr.lower()):
+                err_lines = [ln.strip() for ln in proc.stderr.splitlines() if ln.strip()]
+                if err_lines:
+                    print("      lldb stderr: %s" % err_lines[-1])
 
         blobs = sorted(glob.glob(os.path.join(dump_dir, "rw_*.bin")))
         total_mb = sum(os.path.getsize(b) for b in blobs) / 1e6
@@ -420,5 +722,8 @@ def capture_all(accounts: Optional[List[paths.WeComAccount]] = None,
         print("[3/3] 扫描完成（耗时 %.1fs），成功匹配 %d 个企业账号。" % (time.time() - t1, len(found)))
         return found
     finally:
-        # 无论成功或异常，确保物理清除临时内存切片
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+        # 无论成功或异常，确保物理清除临时内存切片；失败时显式告警残留路径
+        try:
+            shutil.rmtree(tmp_dir)
+        except Exception as exc:  # noqa: BLE001
+            print("      [警告] 清理临时内存切片目录失败（请手动删除敏感残留）：%s (%s)" % (tmp_dir, exc))
