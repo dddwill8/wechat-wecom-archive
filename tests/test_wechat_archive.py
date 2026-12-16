@@ -2422,6 +2422,251 @@ class WechatArchiveTest(unittest.TestCase):
                 ]),
             )
 
+    def test_v2_corrupt_truncated_images_and_dangling_media_path_self_heal(self) -> None:
+        import json
+        import struct
+        from Crypto.Cipher import AES
+
+        def _encode_v2(plain: bytes, key: media_mod.MediaKey) -> bytes:
+            if len(plain) <= 1024:
+                aes_size = len(plain)
+                raw_mid = b""
+                xor_plain = b""
+            else:
+                aes_size = 1024
+                rest = plain[1024:]
+                max_xor = 1024 * 1024
+                if len(rest) <= max_xor:
+                    raw_mid = b""
+                    xor_plain = rest
+                else:
+                    raw_mid = rest[:-max_xor]
+                    xor_plain = rest[-max_xor:]
+            pad_len = 16 - (aes_size % 16)
+            aes_ct = AES.new(key.aes, AES.MODE_ECB).encrypt(
+                plain[:aes_size] + bytes([pad_len]) * pad_len
+            )
+            xor_table = bytes(i ^ (key.xor & 0xFF) for i in range(256))
+            xor_ct = xor_plain.translate(xor_table)
+            return (
+                media_mod.V2_SIG
+                + struct.pack("<II", aes_size, len(xor_ct))
+                + b"\x01"
+                + aes_ct
+                + raw_mid
+                + xor_ct
+            )
+
+        def _make_hd_png(extra_bytes: int = 8192) -> bytes:
+            body_len = 1024 * 1024 + extra_bytes
+            return (
+                b"\x89PNG\r\n\x1a\n"
+                + (b"PNG_BODY" * ((body_len // 8) + 1))[:body_len]
+                + b"\x00\x00\x00\x00IEND\xae\x42\x60\x82"
+            )
+
+        def _make_hd_jpg(extra_bytes: int = 12288) -> bytes:
+            body_len = 1024 * 1024 + extra_bytes
+            return (
+                b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01"
+                + (b"JPG_BODY" * ((body_len // 8) + 1))[:body_len]
+                + b"\xff\xd9"
+            )
+
+        def _make_legacy_corrupt_v2_output(plain: bytes, key: media_mod.MediaKey) -> bytes:
+            """模拟旧版 Bug 产物：前 1024 B 头合法，后半截被错误异或并截断至 1024 + 1 MiB。"""
+            xor_table = bytes(i ^ (key.xor & 0xFF) for i in range(256))
+            return plain[:1024] + plain[1024 : 1024 + 1024 * 1024].translate(xor_table)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            acc_root = base / "xwechat_files" / "wxid_me"
+            dec_dir = base / "decrypted"
+            out_dir = base / "out"
+            media_dir = out_dir / "media"
+            media_dir.mkdir(parents=True)
+            archive_db = out_dir / "archive.db"
+
+            acc = Account(root=str(acc_root), container=tmp, wxid="wxid_me")
+            mkey = media_mod._derive(1234567890, "wxid_me")
+            talker = "wxid_v2_peer"
+            t_md5 = acc.md5(talker)
+            tbl = "Msg_" + t_md5
+            ts0 = 1767225600
+            month = media_mod._month_dir(ts0)
+
+            img_dir = Path(acc.attach_dir) / t_md5 / month / "Img"
+            img_dir.mkdir(parents=True, exist_ok=True)
+
+            # 1) 顶层高清 PNG（> 1 MB）与顶层高清 JPG（> 1 MB）
+            h_png = "10101010101010101010101010101010"
+            h_jpg = "20202020202020202020202020202020"
+            full_png = _make_hd_png(8192)
+            full_jpg = _make_hd_jpg(12288)
+            (img_dir / f"{h_png}_h.dat").write_bytes(_encode_v2(full_png, mkey))
+            (img_dir / f"{h_jpg}_h.dat").write_bytes(_encode_v2(full_jpg, mkey))
+
+            # 2) 既有健康图（小图）不重复重解
+            h_ok = "30303030303030303030303030303030"
+            healthy_png = b"\x89PNG\r\n\x1a\n" + b"H" * 128 + b"\x00\x00\x00\x00IEND\xae\x42\x60\x82"
+            (img_dir / f"{h_ok}_h.dat").write_bytes(_encode_v2(healthy_png, mkey))
+
+            # 3) 已有完好缩略图，但源 _h.dat 损坏 -> 绝不反向破坏缩略图
+            h_bad_hd = "40404040404040404040404040404040"
+            good_thumb = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01" + b"T" * 128 + b"\xff\xd9"
+            (img_dir / f"{h_bad_hd}_t.dat").write_bytes(_encode_v2(good_thumb, mkey))
+            (img_dir / f"{h_bad_hd}_h.dat").write_bytes(
+                media_mod.V2_SIG + struct.pack("<II", 1024, 100) + b"\x01" + b"\xff" * 40
+            )
+
+            # 4) 合并转发内嵌高清 PNG 与 JPG（通过 Rec/ 定位）
+            slot_hex = "aabbccddeeff0011"
+            rec_img_dir = Path(acc.attach_dir) / t_md5 / month / "Rec" / slot_hex / "Img"
+            rec_img_dir.mkdir(parents=True, exist_ok=True)
+            rec_full_png = _make_hd_png(4096)
+            rec_full_jpg = _make_hd_jpg(6144)
+            (rec_img_dir / "0_h.dat").write_bytes(_encode_v2(rec_full_png, mkey))
+            (rec_img_dir / "1_h.dat").write_bytes(_encode_v2(rec_full_jpg, mkey))
+
+            # 预置旧版 Bug 留下的残损文件与健康文件
+            old_png_rel = "media/legacy_corrupt_png.png"
+            old_jpg_rel = "media/legacy_corrupt_jpg.jpg"
+            old_ok_rel = "media/legacy_healthy.png"
+            old_thumb_rel = "media/legacy_good_thumb.jpg"
+            old_rec_png_rel = "media/legacy_rec_corrupt.png"
+            old_rec_jpg_rel = "media/legacy_rec_corrupt.jpg"
+            (out_dir / old_png_rel).write_bytes(_make_legacy_corrupt_v2_output(full_png, mkey))
+            (out_dir / old_jpg_rel).write_bytes(_make_legacy_corrupt_v2_output(full_jpg, mkey))
+            (out_dir / old_ok_rel).write_bytes(healthy_png)
+            (out_dir / old_thumb_rel).write_bytes(good_thumb)
+            (out_dir / old_rec_png_rel).write_bytes(_make_legacy_corrupt_v2_output(rec_full_png, mkey))
+            (out_dir / old_rec_jpg_rel).write_bytes(_make_legacy_corrupt_v2_output(rec_full_jpg, mkey))
+
+            ok_ino_before = os.lstat(str(out_dir / old_ok_rel)).st_ino
+            thumb_ino_before = os.lstat(str(out_dir / old_thumb_rel)).st_ino
+
+            # 预置存量 archive.db（含悬空 media/lost.jpg 与 record 悬空 media/rec_lost.jpg）
+            old_rec_extra = json.dumps({
+                "title": "高清图转发",
+                "items": [
+                    {"kind": "image", "text": "[图片]", "media_path": old_rec_png_rel, "media_src": "0_h.dat"},
+                    {"kind": "image", "text": "[图片]", "media_path": old_rec_jpg_rel, "media_src": "1_h.dat"},
+                    {"kind": "image", "text": "[图片]", "media_path": "media/rec_lost.jpg", "media_src": "2_h.dat"},
+                ],
+            }, ensure_ascii=False)
+
+            con = sqlite3.connect(str(archive_db))
+            con.executescript(SCHEMA)
+            preset_msgs = [
+                (f"{tbl}:1", "image", "[图片]", old_png_rel, "image", "", f"{h_png}_h.dat"),
+                (f"{tbl}:2", "image", "[图片]", old_jpg_rel, "image", "", f"{h_jpg}_h.dat"),
+                (f"{tbl}:3", "image", "[图片]", "media/lost.jpg", "image", "", "lost_h.dat"),
+                (f"{tbl}:4", "image", "[图片]", old_ok_rel, "image", "", f"{h_ok}_h.dat"),
+                (f"{tbl}:5", "image", "[图片]", old_thumb_rel, "image", "", f"{h_bad_hd}_t.dat"),
+                (f"{tbl}:6", "record", "[聊天记录] 高清图转发", "", "", old_rec_extra, ""),
+            ]
+            for idx_m, (uid, kind, txt, mp, mk, ex, msrc) in enumerate(preset_msgs, start=1):
+                con.execute(
+                    "INSERT INTO messages(uid,talker,talker_name,sender,sender_name,is_self,"
+                    "ts,local_type,kind,text,url,quoted,media_path,media_kind,src_table,extra)"
+                    " VALUES(?,?,?,?,?,0,?,3,?,?,'','',?,?,?,?)",
+                    (uid, talker, "V2好友", talker, "V2好友", ts0 + idx_m, kind, txt, mp, mk, tbl, ex),
+                )
+                if mk:
+                    sz = (out_dir / mp).stat().st_size if (out_dir / mp).is_file() else 1234
+                    con.execute(
+                        "INSERT INTO media(id,uid,kind,name,src,out,size,status) VALUES(?,?,?,?,?,?,?,?)",
+                        (uid, uid, kind, os.path.basename(mp), msrc, mp, sz, "ok"),
+                    )
+            con.commit()
+            con.close()
+
+            _init_contact_db(
+                dec_dir / "contact" / "contact.db",
+                [("wxid_me", "", "Me"), (talker, "V2好友", "V2")],
+            )
+            _init_session_db(dec_dir / "session" / "session.db", [talker])
+
+            rec_xml = (
+                "<msg><appmsg><type>19</type><title>高清图转发</title>"
+                "<recorditem><![CDATA[<recordinfo><title>高清图转发</title><datalist>"
+                '<dataitem datatype="2" dataid="d0"></dataitem>'
+                '<dataitem datatype="2" dataid="d1"></dataitem>'
+                '<dataitem datatype="2" dataid="d2"></dataitem>'
+                "</datalist></recordinfo>]]></recorditem></appmsg></msg>"
+            )
+            _init_msg_db(
+                dec_dir / "message" / "message_0.db",
+                [(1, talker)],
+                tbl,
+                [
+                    (1, 1, 3, ts0 + 1, f'<msg><img md5="{h_png}" /></msg>', b"", 0, 1),
+                    (2, 2, 3, ts0 + 2, f'<msg><img md5="{h_jpg}" /></msg>', b"", 0, 1),
+                    (3, 3, 3, ts0 + 3, '<msg><img md5="99999999999999999999999999999999" /></msg>', b"", 0, 1),
+                    (4, 4, 3, ts0 + 4, f'<msg><img md5="{h_ok}" /></msg>', b"", 0, 1),
+                    (5, 5, 3, ts0 + 5, f'<msg><img md5="{h_bad_hd}" /></msg>', b"", 0, 1),
+                    (6, 6, 49, ts0 + 6, rec_xml, slot_hex.encode("ascii"), 0, 1),
+                ],
+            )
+
+            with Builder(acc, str(dec_dir), str(out_dir), str(archive_db), media_key=mkey) as b:
+                stats = b.run(verbose=False)
+            self.assertEqual(stats["new"], 0)
+            self.assertEqual(stats["dup"], 6)
+            # 顶层 2 张 + 合并转发内嵌 2 张自愈成功
+            self.assertEqual(stats["media_ok"], 4)
+
+            con = sqlite3.connect(str(archive_db))
+            msg_rows = dict(con.execute("SELECT uid, media_path FROM messages").fetchall())
+            media_rows = {
+                r[0]: (r[1], r[2], r[3], r[4])
+                for r in con.execute("SELECT uid, status, src, out, size FROM media")
+            }
+            rec_extra_after = json.loads(
+                con.execute("SELECT extra FROM messages WHERE uid=?", (f"{tbl}:6",)).fetchone()[0]
+            )
+            con.close()
+
+            # 1) 顶层高清 PNG / JPG 完整字节恢复，且旧残损孤儿文件已清理
+            new_png_rel = msg_rows[f"{tbl}:1"]
+            new_jpg_rel = msg_rows[f"{tbl}:2"]
+            self.assertEqual((out_dir / new_png_rel).read_bytes(), full_png)
+            self.assertEqual((out_dir / new_jpg_rel).read_bytes(), full_jpg)
+            self.assertFalse((out_dir / old_png_rel).exists())
+            self.assertFalse((out_dir / old_jpg_rel).exists())
+            self.assertEqual(media_rows[f"{tbl}:1"][0], "ok")
+            self.assertEqual(media_rows[f"{tbl}:1"][3], len(full_png))
+            self.assertEqual(media_rows[f"{tbl}:2"][0], "ok")
+            self.assertEqual(media_rows[f"{tbl}:2"][3], len(full_jpg))
+
+            # 2) 悬空 media/lost.jpg 被清空且 media.status 更新为 missing
+            self.assertEqual(msg_rows[f"{tbl}:3"], "")
+            self.assertEqual(media_rows[f"{tbl}:3"][0], "missing")
+            self.assertEqual(media_rows[f"{tbl}:3"][2], "")
+
+            # 3) 既有健康图不重复重解，源 _h.dat 损坏时绝不破坏完好缩略图
+            self.assertEqual(msg_rows[f"{tbl}:4"], old_ok_rel)
+            self.assertEqual(os.lstat(str(out_dir / old_ok_rel)).st_ino, ok_ino_before)
+            self.assertEqual((out_dir / old_ok_rel).read_bytes(), healthy_png)
+            self.assertEqual(msg_rows[f"{tbl}:5"], old_thumb_rel)
+            self.assertEqual(os.lstat(str(out_dir / old_thumb_rel)).st_ino, thumb_ino_before)
+            self.assertEqual((out_dir / old_thumb_rel).read_bytes(), good_thumb)
+
+            # 4) 合并转发内嵌高清 PNG / JPG 完整恢复、旧残损文件清理、悬空 media_path 清空
+            rec_items = rec_extra_after["items"]
+            self.assertEqual((out_dir / rec_items[0]["media_path"]).read_bytes(), rec_full_png)
+            self.assertEqual((out_dir / rec_items[1]["media_path"]).read_bytes(), rec_full_jpg)
+            self.assertFalse((out_dir / old_rec_png_rel).exists())
+            self.assertFalse((out_dir / old_rec_jpg_rel).exists())
+            self.assertNotIn("media_path", rec_items[2])
+
+            # 5) 再次增量重跑应完全幂等（0 重复重解）
+            with Builder(acc, str(dec_dir), str(out_dir), str(archive_db), media_key=mkey) as b2:
+                stats2 = b2.run(verbose=False)
+            self.assertEqual(stats2["new"], 0)
+            self.assertEqual(stats2["media_ok"], 0)
+            self.assertEqual(stats2["media_miss"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
