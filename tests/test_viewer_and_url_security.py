@@ -249,12 +249,14 @@ function makeEl(id){
     id, textContent: '', innerHTML: '', value: '', style: {},
     classList: { _s: new Set(), add(c){this._s.add(c)}, remove(c){this._s.delete(c)}, contains(c){return this._s.has(c)} },
     scrollTop: 0,
+    addEventListener(){},
   };
   return elements[id];
 }
 const document = {
   getElementById(id){ return makeEl(id); },
   querySelector(){ return null; },
+  querySelectorAll(){ return []; },
   addEventListener(){},
 };
 makeEl('payload').textContent = JSON.stringify({
@@ -332,6 +334,114 @@ console.log('JS_OK');
             )
             self.assertEqual(proc.returncode, 0, msg=proc.stderr + "\n" + proc.stdout)
             self.assertIn("JS_OK", proc.stdout)
+
+    def test_collect_handles_abnormal_timestamps(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "archive.db"
+            _create_archive_db(db_path, with_media_status=True)
+            con = sqlite3.connect(str(db_path))
+            con.execute("INSERT INTO sessions(talker,name,msg_count,first_ts,last_ts) VALUES('t1','A',5,0,1767225600)")
+            rows = [
+                ("u1", "t1", "A", "t1", "A", 0, None, 1, "text", "null_ts", "", "", "", "", "m", ""),
+                ("u2", "t1", "A", "t1", "A", 0, 0, 1, "text", "zero_ts", "", "", "", "", "m", ""),
+                ("u3", "t1", "A", "t1", "A", 0, -5, 1, "text", "neg_ts", "", "", "", "", "m", ""),
+                ("u4", "t1", "A", "t1", "A", 0, 99999999999999999, 1, "text", "huge_ts", "", "", "", "", "m", ""),
+                ("u5", "t1", "A", "t1", "A", 0, 1767225600000, 1, "text", "ms_ts", "", "", "", "", "m", ""),
+            ]
+            con.executemany(
+                "INSERT INTO messages(uid,talker,talker_name,sender,sender_name,is_self,ts,local_type,"
+                "kind,text,url,quoted,media_path,media_kind,src_table,extra) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                rows,
+            )
+            con.commit()
+            con.close()
+
+            data = viewer.collect(str(db_path), limit=0, base_dir=tmp)
+            by_uid = {m["uid"]: m for m in data["messages"]}
+            self.assertEqual(len(by_uid), 5)
+            self.assertEqual(by_uid["u1"]["time"], "")
+            self.assertEqual(by_uid["u2"]["time"], "")
+            self.assertEqual(by_uid["u3"]["time"], "")
+            self.assertEqual(by_uid["u4"]["time"], "")
+            self.assertRegex(by_uid["u5"]["time"], r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$")
+
+    def test_open_export_modal_talker_collision_fallback(self) -> None:
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node 未安装，跳过前端 JS 语义测试")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "archive.db"
+            _create_archive_db(db_path, with_media_status=True)
+            out_html = Path(tmp) / "index.html"
+            viewer.build(str(db_path), str(out_html))
+            html_text = out_html.read_text(encoding="utf-8")
+
+            m = re.search(r"<script>\s*(const DATA = .*?)</script>", html_text, re.S)
+            self.assertIsNotNone(m)
+            js_src = m.group(1)
+            init_idx = js_src.index("\nrenderSessions();")
+            defs_js = js_src[:init_idx].replace(
+                "const DATA = JSON.parse(document.getElementById('payload').textContent);",
+                "const DATA = JSON.parse(document.getElementById('payload').textContent);",
+            )
+            js_test = r"""
+const assert = require('assert');
+const elements = {};
+function makeEl(id) {
+  if (!elements[id]) elements[id] = {
+    id, textContent: '', innerHTML: '', value: '', style: {},
+    classList: { _s: new Set(), add(c){this._s.add(c)}, remove(c){this._s.delete(c)}, contains(c){return this._s.has(c)} },
+    scrollTop: 0,
+    addEventListener(){},
+  };
+  return elements[id];
+}
+const document = {
+  getElementById(id){ return makeEl(id); },
+  querySelector(){ return null; },
+  querySelectorAll(){ return []; },
+  addEventListener(){},
+};
+makeEl('payload').textContent = JSON.stringify({
+  platform: 'wechat',
+  wxid: 'wxid_me',
+  base_dir: '/tmp/wxarchive_data',
+  sessions: [
+    {talker: 'wxid_unique', name: '唯一好友', msg_count: 1},
+    {talker: '111@chatroom', name: '重名群', msg_count: 1},
+    {talker: '222@chatroom', name: '重名群', msg_count: 1},
+    {talker: 'wxid_a', name: 'wxid_b', msg_count: 1},
+    {talker: 'wxid_b', name: '李四', msg_count: 1},
+  ],
+  messages: [],
+  generated: '2026-01-01 00:00',
+});
+""" + defs_js + r"""
+// 1) 唯一会话名输出 --talker '唯一好友'
+cur = 'wxid_unique';
+openExportModal([{uid: 'u1', talker: 'wxid_unique', time: '2026-01-02 10:00', text: 'hi'}]);
+assert(makeEl('expCliCmd').textContent.includes("--talker '唯一好友'"), makeEl('expCliCmd').textContent);
+
+// 2) 重名会话自动回退输出 --talker '<talker_id>'
+cur = '111@chatroom';
+openExportModal([{uid: 'u2', talker: '111@chatroom', time: '2026-01-02 10:00', text: 'hi'}]);
+assert(makeEl('expCliCmd').textContent.includes("--talker '111@chatroom'"), makeEl('expCliCmd').textContent);
+
+// 3) s.name 与另一会话 s.talker 碰撞时自动回退输出 --talker '<talker_id>'
+cur = 'wxid_a';
+openExportModal([{uid: 'u3', talker: 'wxid_a', time: '2026-01-02 10:00', text: 'hi'}]);
+assert(makeEl('expCliCmd').textContent.includes("--talker 'wxid_a'"), makeEl('expCliCmd').textContent);
+console.log('COLLISION_OK');
+"""
+            proc = subprocess.run(
+                [node_bin, "-e", js_test],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr + "\n" + proc.stdout)
+            self.assertIn("COLLISION_OK", proc.stdout)
 
 
 if __name__ == "__main__":
