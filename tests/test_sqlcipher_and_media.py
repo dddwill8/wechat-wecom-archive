@@ -1,7 +1,9 @@
+import errno
 import hashlib
 import hmac
 import os
 import sqlite3
+import stat
 import struct
 import subprocess
 import tempfile
@@ -288,6 +290,553 @@ class SqlcipherTest(unittest.TestCase):
             con.close()
             self.assertEqual(len(bodies), 35)
             self.assertNotIn("wal-committed-row", bodies)
+
+    def _encrypt_plain_db_and_wal(
+        self, tmpdir: str, plain_db: bytes, plain_wal: bytes | None, name: str = "case"
+    ) -> tuple[str, str]:
+        enc_db = bytearray()
+        npages = len(plain_db) // sqlcipher.PAGE
+        for idx in range(npages):
+            page = plain_db[idx * sqlcipher.PAGE : (idx + 1) * sqlcipher.PAGE]
+            enc_db.extend(
+                _encrypt_sqlcipher4_page(
+                    self.enc_key, self.mac_key, self.salt, page, idx + 1
+                )
+            )
+        src_db = os.path.join(tmpdir, f"{name}.db")
+        with open(src_db, "wb") as f:
+            f.write(enc_db)
+        if plain_wal is not None:
+            enc_wal = _encrypt_sqlcipher4_wal(plain_wal, self.enc_key, self.mac_key, self.salt)
+            with open(src_db + "-wal", "wb") as f:
+                f.write(enc_wal)
+        return src_db, os.path.join(tmpdir, f"{name}_dec.db")
+
+    def _init_reserved_wal_db(
+        self, db_path: str, auto_vacuum: str | None = None
+    ) -> sqlite3.Connection:
+        con = sqlite3.connect(db_path)
+        con.execute("PRAGMA page_size=4096")
+        if auto_vacuum is not None:
+            con.execute(f"PRAGMA auto_vacuum={auto_vacuum}")
+        con.execute("PRAGMA user_version=1")
+        con.commit()
+        con.close()
+
+        with open(db_path, "rb") as f:
+            raw = bytearray(f.read())
+        raw[20] = sqlcipher.RES
+        raw[105:107] = (sqlcipher.PAGE - sqlcipher.RES).to_bytes(2, "big")
+        with open(db_path, "wb") as f:
+            f.write(raw)
+
+        con = sqlite3.connect(db_path)
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute("PRAGMA wal_autocheckpoint=0")
+        return con
+
+    def _build_single_frame_enc_wal(
+        self, pgno: int, commit: int, page_plain: bytes
+    ) -> bytes:
+        hdr = bytearray(32)
+        struct.pack_into(">IIII", hdr, 0, sqlcipher.WAL_MAGIC_LE, sqlcipher.WAL_VERSION, sqlcipher.PAGE, 1)
+        hdr[16:24] = b"\x11\x22\x33\x44\x55\x66\x77\x88"
+        s0, s1 = _wal_checksum(bytes(hdr[:24]), 0, 0, "<II")
+        struct.pack_into(">II", hdr, 24, s0, s1)
+
+        enc_page = _encrypt_sqlcipher4_page(
+            self.enc_key, self.mac_key, self.salt, page_plain, pgno
+        )
+        fhdr = bytearray(24)
+        struct.pack_into(">II", fhdr, 0, pgno, commit)
+        fhdr[8:16] = hdr[16:24]
+        s0, s1 = _wal_checksum(bytes(fhdr[:8]), s0, s1, "<II")
+        s0, s1 = _wal_checksum(enc_page, s0, s1, "<II")
+        struct.pack_into(">II", fhdr, 16, s0, s1)
+        return bytes(hdr) + bytes(fhdr) + enc_page
+
+    def test_malicious_single_frame_wal_rejected_and_falls_back(self):
+        with tempfile.TemporaryDirectory() as d:
+            plain_db, _ = _build_plain_db_and_wal(d)
+            orig_pages = len(plain_db) // sqlcipher.PAGE
+            page2 = plain_db[sqlcipher.PAGE : 2 * sqlcipher.PAGE]
+
+            cases = [
+                ("pgno_max_s32", 0x7FFFFFFE, orig_pages),
+                ("commit_max_s32", 2, 0x7FFFFFFE),
+                ("pgno_max_u32", 0xFFFFFFFF, orig_pages),
+                ("commit_max_u32", 2, 0xFFFFFFFF),
+                # 第一层上界放行（orig_pages + 1 <= max_allowed），但与 Page 1 in_header_db_size 失配
+                ("db_size_mismatch", 2, orig_pages + 1),
+            ]
+            for label, pgno, commit in cases:
+                with self.subTest(label=label):
+                    src_db, dst_db = self._encrypt_plain_db_and_wal(d, plain_db, None, name=label)
+                    mal_wal = self._build_single_frame_enc_wal(pgno, commit, page2)
+                    with open(src_db + "-wal", "wb") as f:
+                        f.write(mal_wal)
+
+                    with warnings.catch_warnings(record=True) as caught:
+                        warnings.simplefilter("always")
+                        res = sqlcipher.decrypt_file(src_db, dst_db, self.raw_key, rounds=self.rounds)
+                    self.assertEqual(res, "ok")
+                    self.assertTrue(any("WAL" in str(w.message) for w in caught))
+                    self.assertEqual(os.path.getsize(dst_db), len(plain_db))
+                    con = sqlite3.connect(dst_db)
+                    self.assertEqual(con.execute("PRAGMA quick_check(1)").fetchall(), [("ok",)])
+                    self.assertEqual(con.execute("SELECT COUNT(*) FROM msg").fetchone()[0], 35)
+                    con.close()
+
+    def test_real_sqlite_wal_scenarios_zero_false_positives(self):
+        with tempfile.TemporaryDirectory() as d:
+            # 1) 正常增长
+            p1 = os.path.join(d, "grow.db")
+            con = self._init_reserved_wal_db(p1)
+            con.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+            for i in range(10):
+                con.execute("INSERT INTO t(v) VALUES (?)", (f"init-{i}-" + "x" * 150,))
+            con.commit()
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            with open(p1, "rb") as f:
+                db1 = f.read()
+            for i in range(60):
+                con.execute("INSERT INTO t(v) VALUES (?)", (f"grow-{i}-" + "y" * 200,))
+            con.commit()
+            with open(p1 + "-wal", "rb") as f:
+                wal1 = f.read()
+            con.close()
+
+            src1, dst1 = self._encrypt_plain_db_and_wal(d, db1, wal1, name="sc_grow")
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                self.assertEqual(sqlcipher.decrypt_file(src1, dst1, self.raw_key, rounds=self.rounds), "ok")
+            self.assertEqual(caught, [])
+            self.assertGreater(os.path.getsize(dst1), len(db1))
+            con = sqlite3.connect(dst1)
+            self.assertEqual(con.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM t").fetchone()[0], 70)
+            con.close()
+
+            # 2) 仅更新（WAL 无 Page 1 帧）
+            p2 = os.path.join(d, "update_only.db")
+            con = self._init_reserved_wal_db(p2)
+            con.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+            for i in range(40):
+                con.execute("INSERT INTO t(v) VALUES (?)", (f"orig-{i:02d}-" + "a" * 120,))
+            con.commit()
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            with open(p2, "rb") as f:
+                db2 = f.read()
+            con.execute("UPDATE t SET v = ? WHERE id = 20", ("updated-20-" + "b" * 117,))
+            con.commit()
+            with open(p2 + "-wal", "rb") as f:
+                wal2 = f.read()
+            con.close()
+
+            frame_sz = 24 + sqlcipher.PAGE
+            non_p1_frames = []
+            for off in range(32, len(wal2), frame_sz):
+                if off + frame_sz <= len(wal2):
+                    pg = int.from_bytes(wal2[off : off + 4], "big")
+                    if pg != 1:
+                        non_p1_frames.append((pg, wal2[off + 24 : off + frame_sz]))
+            self.assertTrue(len(non_p1_frames) >= 1)
+            orig_pages2 = len(db2) // sqlcipher.PAGE
+            hdr2 = bytearray(wal2[:32])
+            word_fmt2 = "<II" if int.from_bytes(hdr2[:4], "big") == sqlcipher.WAL_MAGIC_LE else ">II"
+            s0, s1 = _wal_checksum(bytes(hdr2[:24]), 0, 0, word_fmt2)
+            wal2_no_p1 = bytearray(hdr2)
+            for idx_f, (pg, fdata) in enumerate(non_p1_frames):
+                cm = orig_pages2 if idx_f == len(non_p1_frames) - 1 else 0
+                fh = bytearray(24)
+                struct.pack_into(">II", fh, 0, pg, cm)
+                fh[8:16] = hdr2[16:24]
+                s0, s1 = _wal_checksum(bytes(fh[:8]), s0, s1, word_fmt2)
+                s0, s1 = _wal_checksum(fdata, s0, s1, word_fmt2)
+                struct.pack_into(">II", fh, 16, s0, s1)
+                wal2_no_p1.extend(fh)
+                wal2_no_p1.extend(fdata)
+
+            src2, dst2 = self._encrypt_plain_db_and_wal(d, db2, bytes(wal2_no_p1), name="sc_update_nop1")
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                self.assertEqual(sqlcipher.decrypt_file(src2, dst2, self.raw_key, rounds=self.rounds), "ok")
+            self.assertEqual(caught, [])
+            con = sqlite3.connect(dst2)
+            self.assertEqual(con.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+            self.assertTrue(con.execute("SELECT v FROM t WHERE id = 20").fetchone()[0].startswith("updated-20-"))
+            con.close()
+
+            # 3) VACUUM 缩容
+            p3 = os.path.join(d, "vacuum_shrink.db")
+            con = self._init_reserved_wal_db(p3)
+            con.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+            for i in range(120):
+                con.execute("INSERT INTO t(v) VALUES (?)", (f"row-{i}-" + "z" * 300,))
+            con.commit()
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            with open(p3, "rb") as f:
+                db3 = f.read()
+            con.execute("DELETE FROM t WHERE id > 5")
+            con.commit()
+            con.execute("VACUUM")
+            with open(p3 + "-wal", "rb") as f:
+                wal3 = f.read()
+            con.close()
+
+            src3, dst3 = self._encrypt_plain_db_and_wal(d, db3, wal3, name="sc_vacuum")
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                self.assertEqual(sqlcipher.decrypt_file(src3, dst3, self.raw_key, rounds=self.rounds), "ok")
+            self.assertEqual(caught, [])
+            self.assertLess(os.path.getsize(dst3), len(db3))
+            con = sqlite3.connect(dst3)
+            self.assertEqual(con.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM t").fetchone()[0], 5)
+            con.close()
+
+            # 4) 先增后缩（同一 WAL 内先大增提交再删除并 VACUUM 缩容）
+            p4 = os.path.join(d, "grow_then_shrink.db")
+            con = self._init_reserved_wal_db(p4)
+            con.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+            for i in range(20):
+                con.execute("INSERT INTO t(v) VALUES (?)", (f"base-{i}-" + "m" * 200,))
+            con.commit()
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            with open(p4, "rb") as f:
+                db4 = f.read()
+            for i in range(150):
+                con.execute("INSERT INTO t(v) VALUES (?)", (f"spike-{i}-" + "n" * 300,))
+            con.commit()
+            con.execute("DELETE FROM t WHERE id > 3")
+            con.commit()
+            con.execute("VACUUM")
+            with open(p4 + "-wal", "rb") as f:
+                wal4 = f.read()
+            con.close()
+
+            src4, dst4 = self._encrypt_plain_db_and_wal(d, db4, wal4, name="sc_grow_shrink")
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                self.assertEqual(sqlcipher.decrypt_file(src4, dst4, self.raw_key, rounds=self.rounds), "ok")
+            self.assertEqual(caught, [])
+            con = sqlite3.connect(dst4)
+            self.assertEqual(con.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM t").fetchone()[0], 3)
+            con.close()
+
+            # 5) auto_vacuum=FULL 同事务先增后删（含合法 pgno > tx_commit 帧）
+            p5 = os.path.join(d, "autovacuum_full.db")
+            con = self._init_reserved_wal_db(p5, auto_vacuum="FULL")
+            con.execute("PRAGMA cache_size=2")
+            con.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+            for i in range(30):
+                con.execute("INSERT INTO t(v) VALUES (?)", (f"av-{i}-" + "k" * 200,))
+            con.commit()
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            with open(p5, "rb") as f:
+                db5 = f.read()
+            con.execute("BEGIN")
+            for i in range(200):
+                con.execute("INSERT INTO t(v) VALUES (?)", (f"tmp-{i}-" + "q" * 500,))
+            con.execute("DELETE FROM t WHERE id > 2")
+            con.commit()
+            with open(p5 + "-wal", "rb") as f:
+                wal5 = f.read()
+            con.close()
+
+            tx_max_pgno = 0
+            tx_commit = 0
+            for off in range(32, len(wal5), frame_sz):
+                if off + frame_sz <= len(wal5):
+                    pg, cm = struct.unpack_from(">II", wal5, off)
+                    if pg > tx_max_pgno:
+                        tx_max_pgno = pg
+                    if cm > 0:
+                        tx_commit = cm
+            self.assertGreater(tx_commit, 0)
+            self.assertGreater(tx_max_pgno, tx_commit)
+
+            src5, dst5 = self._encrypt_plain_db_and_wal(d, db5, wal5, name="sc_autovac")
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                self.assertEqual(sqlcipher.decrypt_file(src5, dst5, self.raw_key, rounds=self.rounds), "ok")
+            self.assertEqual(caught, [])
+            con = sqlite3.connect(dst5)
+            self.assertEqual(con.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM t").fetchone()[0], 2)
+            con.close()
+
+    def test_page1_hmac_flip_reserve_check_and_corrupt_main_db(self):
+        with tempfile.TemporaryDirectory() as d:
+            # 1) Page 1 HMAC 翻转 1 bit（无 WAL 与带 WAL）
+            for with_wal in (False, True):
+                with self.subTest(with_wal=with_wal):
+                    sub = os.path.join(d, f"hmac_flip_{int(with_wal)}")
+                    os.makedirs(sub, exist_ok=True)
+                    src_db, dst_db = self._make_encrypted_pair(sub)
+                    if not with_wal:
+                        os.remove(src_db + "-wal")
+                    with open(dst_db, "wb") as f:
+                        f.write(b"old-dst-keep")
+
+                    with open(src_db, "rb") as f:
+                        data = bytearray(f.read())
+                    data[sqlcipher.PAGE - 1] ^= 0x01
+                    with open(src_db, "wb") as f:
+                        f.write(data)
+
+                    self.assertFalse(sqlcipher.test_key(src_db, self.raw_key, rounds=self.rounds))
+                    self.assertIsNone(sqlcipher.best_rounds(src_db, self.raw_key, (self.rounds,)))
+                    res = sqlcipher.decrypt_file(src_db, dst_db, self.raw_key, rounds=self.rounds)
+                    self.assertEqual(res, "err:hmac_page_1")
+                    with open(dst_db, "rb") as f:
+                        self.assertEqual(f.read(), b"old-dst-keep")
+
+            # 2) plain1[20] != 80 (reserve != RES) 被 test_key 与 decrypt_file 拒绝
+            sub_plain = os.path.join(d, "plain_src")
+            os.makedirs(sub_plain, exist_ok=True)
+            plain_db, _ = _build_plain_db_and_wal(sub_plain)
+            bad_res_plain = bytearray(plain_db)
+            bad_res_plain[20] = 0
+            src_bad_res, dst_bad_res = self._encrypt_plain_db_and_wal(
+                d, bytes(bad_res_plain), None, name="bad_res"
+            )
+            with open(dst_bad_res, "wb") as f:
+                f.write(b"old-dst-res")
+            self.assertFalse(sqlcipher.test_key(src_bad_res, self.raw_key, rounds=self.rounds))
+            self.assertEqual(
+                sqlcipher.decrypt_file(src_bad_res, dst_bad_res, self.raw_key, rounds=self.rounds),
+                "badkey",
+            )
+            with open(dst_bad_res, "rb") as f:
+                self.assertEqual(f.read(), b"old-dst-res")
+
+            # 3) 无 WAL 损坏主库（合法 HMAC 但 SQLite B-tree 损坏）返回 err:corrupt:* 不覆盖旧 dst
+            corrupt_plain = bytearray(plain_db)
+            corrupt_plain[sqlcipher.PAGE : sqlcipher.PAGE + 256] = b"\xFF" * 256
+            src_corrupt, dst_corrupt = self._encrypt_plain_db_and_wal(
+                d, bytes(corrupt_plain), None, name="corrupt_main"
+            )
+            with open(dst_corrupt, "wb") as f:
+                f.write(b"old-dst-corrupt")
+            res = sqlcipher.decrypt_file(
+                src_corrupt, dst_corrupt, self.raw_key, rounds=self.rounds, apply_wal=False
+            )
+            self.assertTrue(res.startswith("err:corrupt:"), f"unexpected result: {res!r}")
+            with open(dst_corrupt, "rb") as f:
+                self.assertEqual(f.read(), b"old-dst-corrupt")
+            self.assertEqual([n for n in os.listdir(d) if n.endswith(".tmp")], [])
+
+    def test_truncation_plaintext_and_empty_file_boundaries(self):
+        with tempfile.TemporaryDirectory() as d:
+            # 1) <4096B 非明文截断主库 -> err:truncated_page_1
+            short_enc = os.path.join(d, "short_enc.db")
+            with open(short_enc, "wb") as f:
+                f.write(b"\x99" * 1234)
+            self.assertEqual(
+                sqlcipher.decrypt_file(short_enc, os.path.join(d, "out1.db"), self.raw_key, rounds=self.rounds),
+                "err:truncated_page_1",
+            )
+
+            # 2) 非 4096 对齐尾部残页 -> err:truncated_page_<N>
+            src_db, dst_db = self._make_encrypted_pair(d)
+            os.remove(src_db + "-wal")
+            with open(src_db, "rb") as f:
+                raw = f.read()
+            npages = len(raw) // sqlcipher.PAGE
+            tail_db = os.path.join(d, "tail.db")
+            with open(tail_db, "wb") as f:
+                f.write(raw + b"\xAB" * 100)
+            self.assertEqual(
+                sqlcipher.decrypt_file(tail_db, dst_db, self.raw_key, rounds=self.rounds),
+                f"err:truncated_page_{npages + 1}",
+            )
+            self.assertFalse(os.path.exists(dst_db))
+            self.assertEqual([n for n in os.listdir(d) if n.endswith(".tmp")], [])
+
+            # 3) 明文库（含完整明文库与 <4096B 明文头）与 0 B 空文件 -> skip
+            plain_full = os.path.join(d, "plain_full.db")
+            con = sqlite3.connect(plain_full)
+            con.execute("CREATE TABLE x(a INT)")
+            con.commit()
+            con.close()
+            self.assertEqual(
+                sqlcipher.decrypt_file(plain_full, os.path.join(d, "out_pf.db"), self.raw_key, rounds=self.rounds),
+                "skip",
+            )
+
+            plain_short = os.path.join(d, "plain_short.db")
+            with open(plain_short, "wb") as f:
+                f.write(sqlcipher.SQLITE_HDR + b"\x00" * 100)
+            self.assertEqual(
+                sqlcipher.decrypt_file(plain_short, os.path.join(d, "out_ps.db"), self.raw_key, rounds=self.rounds),
+                "skip",
+            )
+
+            empty_file = os.path.join(d, "empty.db")
+            with open(empty_file, "wb") as f:
+                pass
+            self.assertEqual(
+                sqlcipher.decrypt_file(empty_file, os.path.join(d, "out_e.db"), self.raw_key, rounds=self.rounds),
+                "skip",
+            )
+
+    def test_permissions_tmp_symlink_protection_and_oserror_contract(self):
+        with tempfile.TemporaryDirectory() as d:
+            src_db, dst_db = self._make_encrypted_pair(d)
+            victim = os.path.join(d, "victim.txt")
+            with open(victim, "wb") as f:
+                f.write(b"do-not-overwrite")
+            # 预置 dst + ".tmp" 软链指向外部文件
+            os.symlink(victim, dst_db + ".tmp")
+
+            res = sqlcipher.decrypt_file(src_db, dst_db, self.raw_key, rounds=self.rounds)
+            self.assertEqual(res, "ok")
+            self.assertEqual(stat.S_IMODE(os.stat(dst_db).st_mode), 0o600)
+            with open(victim, "rb") as f:
+                self.assertEqual(f.read(), b"do-not-overwrite")
+            self.assertTrue(os.path.islink(dst_db + ".tmp"))
+
+            # OSError 返回 err:* 且无自身临时文件残留
+            out_dir = os.path.join(d, "err_out")
+            dst_err = os.path.join(out_dir, "err.db")
+            with mock.patch("wxarchive.sqlcipher.os.replace", side_effect=OSError(errno.EACCES, "denied")):
+                res_err = sqlcipher.decrypt_file(src_db, dst_err, self.raw_key, rounds=self.rounds)
+            self.assertTrue(res_err.startswith("err:"), f"unexpected: {res_err!r}")
+            self.assertFalse(os.path.exists(dst_err))
+            self.assertEqual([n for n in os.listdir(out_dir) if n.endswith(".tmp")], [])
+
+    def test_wal_vanish_no_crash_and_live_db_stat_retry_fallback(self):
+        with tempfile.TemporaryDirectory() as d:
+            # 1) WAL 轮转消失不崩溃且无告警
+            src_db, dst_db = self._make_encrypted_pair(d)
+            real_open = os.open
+
+            def vanish_wal_open(path, flags, *args, **kwargs):
+                if str(path).endswith("-wal"):
+                    raise FileNotFoundError(errno.ENOENT, "vanished", path)
+                return real_open(path, flags, *args, **kwargs)
+
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                with mock.patch("wxarchive.sqlcipher.os.open", side_effect=vanish_wal_open):
+                    res = sqlcipher.decrypt_file(src_db, dst_db, self.raw_key, rounds=self.rounds)
+            self.assertEqual(res, "ok")
+            self.assertEqual(caught, [])
+
+            # 2) 活库主库 stat 第 1 次变动后重试成功合并 WAL
+            dst_retry_ok = os.path.join(d, "retry_ok.db")
+            real_stat = os.stat
+            calls = {"n": 0}
+
+            def flaky_stat(path, *args, **kwargs):
+                st = real_stat(path, *args, **kwargs)
+                if os.path.abspath(str(path)) == os.path.abspath(src_db):
+                    calls["n"] += 1
+                    if calls["n"] == 1:
+                        return mock.Mock(
+                            st_ino=st.st_ino,
+                            st_size=st.st_size,
+                            st_mtime_ns=st.st_mtime_ns + 1000,
+                        )
+                return st
+
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                with mock.patch("wxarchive.sqlcipher.os.stat", side_effect=flaky_stat):
+                    res = sqlcipher.decrypt_file(src_db, dst_retry_ok, self.raw_key, rounds=self.rounds)
+            self.assertEqual(res, "ok")
+            self.assertEqual(caught, [])
+            con = sqlite3.connect(dst_retry_ok)
+            bodies = [r[0] for r in con.execute("SELECT body FROM msg").fetchall()]
+            con.close()
+            self.assertIn("wal-committed-row", bodies)
+
+            # 3) 活库主库 stat 持续变动超次后放弃 WAL 合并、发告警并安全回退主库
+            dst_retry_fb = os.path.join(d, "retry_fb.db")
+            bump = {"n": 0}
+
+            def always_changing_stat(path, *args, **kwargs):
+                st = real_stat(path, *args, **kwargs)
+                if os.path.abspath(str(path)) == os.path.abspath(src_db):
+                    bump["n"] += 1
+                    return mock.Mock(
+                        st_ino=st.st_ino,
+                        st_size=st.st_size,
+                        st_mtime_ns=st.st_mtime_ns + bump["n"] * 1000,
+                    )
+                return st
+
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                with mock.patch("wxarchive.sqlcipher.os.stat", side_effect=always_changing_stat):
+                    res = sqlcipher.decrypt_file(src_db, dst_retry_fb, self.raw_key, rounds=self.rounds)
+            self.assertEqual(res, "ok")
+            self.assertEqual(bump["n"], 3)  # 初始 1 次 + 重试 2 次
+            self.assertTrue(any("WAL" in str(w.message) for w in caught))
+            con = sqlite3.connect(dst_retry_fb)
+            bodies = [r[0] for r in con.execute("SELECT body FROM msg").fetchall()]
+            con.close()
+            self.assertEqual(len(bodies), 35)
+            self.assertNotIn("wal-committed-row", bodies)
+
+    def test_symlink_rejection_and_checksum_hmac_input_guards(self):
+        with tempfile.TemporaryDirectory() as d:
+            src_db, _ = self._make_encrypted_pair(d)
+            real_wal = src_db + "-wal"
+
+            # 1) decrypt_file 与 test_key 拦截 .db 软链
+            db_link = os.path.join(d, "link.db")
+            os.symlink(src_db, db_link)
+            self.assertFalse(sqlcipher.test_key(db_link, self.raw_key, rounds=self.rounds))
+            res_link = sqlcipher.decrypt_file(
+                db_link, os.path.join(d, "out_link.db"), self.raw_key, rounds=self.rounds
+            )
+            self.assertTrue(res_link.startswith("err:"), f"unexpected: {res_link!r}")
+
+            # 2) decrypt_storage 跳过 .db 软链
+            stor_in = os.path.join(d, "stor_in")
+            stor_out = os.path.join(d, "stor_out")
+            os.makedirs(stor_in, exist_ok=True)
+            os.symlink(src_db, os.path.join(stor_in, "linked.db"))
+            ok_cnt, failed = sqlcipher.decrypt_storage(
+                stor_in, stor_out, self.raw_key, rounds=self.rounds, verbose=False
+            )
+            self.assertEqual(ok_cnt, 0)
+            self.assertEqual(failed, [])
+            self.assertFalse(os.path.exists(os.path.join(stor_out, "linked.db")))
+
+            # 3) -wal 软链拒绝合并并发告警回退主库
+            wal_sym_dir = os.path.join(d, "wal_sym")
+            os.makedirs(wal_sym_dir, exist_ok=True)
+            src_copy = os.path.join(wal_sym_dir, "main.db")
+            with open(src_db, "rb") as sf, open(src_copy, "wb") as df:
+                df.write(sf.read())
+            os.symlink(real_wal, src_copy + "-wal")
+            dst_wal_sym = os.path.join(wal_sym_dir, "out.db")
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                res = sqlcipher.decrypt_file(src_copy, dst_wal_sym, self.raw_key, rounds=self.rounds)
+            self.assertEqual(res, "ok")
+            self.assertTrue(any("WAL" in str(w.message) for w in caught))
+            con = sqlite3.connect(dst_wal_sym)
+            bodies = [r[0] for r in con.execute("SELECT body FROM msg").fetchall()]
+            con.close()
+            self.assertEqual(len(bodies), 35)
+            self.assertNotIn("wal-committed-row", bodies)
+
+            # 4) _wal_checksum 非 8 B 对齐抛出 ValueError
+            for bad_len in (1, 7, 9, 15):
+                with self.assertRaises(ValueError):
+                    sqlcipher._wal_checksum(b"\x00" * bad_len, 0, 0, "<II")
+
+            # 5) _verify_page_hmac 长度与 page_no 边界校验
+            self.assertFalse(sqlcipher._verify_page_hmac(self.mac_key, b"\x00" * 100, 1))
+            self.assertFalse(sqlcipher._verify_page_hmac(self.mac_key, b"\x00" * sqlcipher.PAGE, 0))
+            self.assertFalse(
+                sqlcipher._verify_page_hmac(self.mac_key, b"\x00" * sqlcipher.PAGE, 0x100000000)
+            )
 
 
 class MediaTest(unittest.TestCase):
