@@ -20,9 +20,11 @@ import argparse
 import datetime
 import json
 import os
+import platform
 import shutil
 import sqlite3
 import sys
+import tempfile
 import time
 from typing import List, Optional
 
@@ -71,9 +73,26 @@ def load_keys(base: str) -> dict:
 def save_keys(base: str, data: dict) -> None:
     os.makedirs(base, exist_ok=True)
     p = keys_file(base)
-    with open(p, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
-    os.chmod(p, 0o600)
+    fd, tmp_path = tempfile.mkstemp(dir=base, prefix=".keys-", suffix=".tmp")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            fd = -1
+            json.dump(data, f, indent=2, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, p)
+    except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 def _fts5_status() -> str:
@@ -92,8 +111,16 @@ def _wx_doctor(args) -> int:
     base = workdir(args.workdir)
     print("== 环境（个人微信） ==")
     print("  微信客户端        %s" % (paths.find_app() or "未找到（可继续，但取密钥需要它）"))
+    arch = platform.machine()
+    print("  CPU 架构          %s" % ("arm64" if arch == "arm64" else "%s（个人微信 lldb 抓密钥仅支持 arm64）" % (arch or "unknown")))
     print("  SIP               %s" % keycap.sip_status())
-    print("  lldb              %s" % ("ok" if keycap.sip_disabled() else "需要关闭 SIP 才能附加进程"))
+    if shutil.which("lldb") is None:
+        lldb_status = "缺失 → xcode-select --install"
+    elif not keycap.sip_disabled():
+        lldb_status = "已安装（需关闭 SIP 才能附加进程）"
+    else:
+        lldb_status = "ok"
+    print("  lldb              %s" % lldb_status)
     try:
         import Crypto  # noqa: F401
         print("  pycryptodome      ok")
@@ -217,7 +244,7 @@ def _wx_export(args) -> int:
     n = b.export_jsonl(os.path.join(base, "export.jsonl"))
     m = b.export_markdown(os.path.join(base, "chats.md"))
     b.close()
-    html = viewer.build(adb, os.path.join(base, "index.html"))
+    html = viewer.build(adb, os.path.join(base, "index.html"), limit=args.viewer_limit)
     print("新增 %d 条，跳过重复 %d 条；媒体命中 %d，缺失 %d，超出体积上限未拷贝 %d"
           % (st["new"], st["dup"], st["media_ok"], st["media_miss"], st["media_skipped"]))
     print("导出：%s（%d 条）  %s（%d 个会话）  %s" % (
@@ -236,8 +263,11 @@ def _wx_run(args) -> int:
         if args.no_capture:
             print("没有可用密钥，且指定了 --no-capture")
             return 1
-        print("需要抓取数据库密钥（微信会被自动重启一次）…")
-        key = keycap.capture(acc, seconds=args.seconds)
+        if args.no_restart:
+            print("需要抓取数据库密钥（不重启微信，请确保微信正在运行）…")
+        else:
+            print("需要抓取数据库密钥（微信会被自动重启一次）…")
+        key = keycap.capture(acc, seconds=args.seconds, restart=not args.no_restart)
         if not key:
             return 1
         rounds = sqlcipher.best_rounds(acc.message_db, key) or 256000
@@ -263,7 +293,7 @@ def _wx_run(args) -> int:
     n = b.export_jsonl(os.path.join(base, "export.jsonl"))
     m = b.export_markdown(os.path.join(base, "chats.md"))
     b.close()
-    html = viewer.build(adb, os.path.join(base, "index.html"))
+    html = viewer.build(adb, os.path.join(base, "index.html"), limit=args.viewer_limit)
     print("  新增 %d 条，重复 %d 条；媒体命中 %d，缺失 %d，超限未拷贝 %d"
           % (st["new"], st["dup"], st["media_ok"], st["media_miss"], st["media_skipped"]))
     print("\n完成：")
@@ -365,7 +395,7 @@ def _wecom_key(args) -> int:
     if not accts:
         print("未找到任何本地企业微信账号。")
         return 1
-    captured = wecom_keycap.capture_all(accts)
+    captured = wecom_keycap.capture_all(accts, max_mb=args.max_dump_mb)
     if not captured:
         print("\n未提取到可用密钥。常见原因：")
         print("  · SIP 尚未关闭（`csrutil status` 需为 disabled）")
@@ -410,7 +440,8 @@ def _wecom_decrypt(args) -> int:
     return 0 if any_ok else 1
 
 
-def _wecom_export_one(acc: wecom_paths.WeComAccount, adir: str, max_media_mb: int) -> int:
+def _wecom_export_one(acc: wecom_paths.WeComAccount, adir: str, max_media_mb: int,
+                      viewer_limit: int = 0) -> int:
     dec = os.path.join(adir, "decrypted")
     data_msg = os.path.join(dec, "data", "message.db")
     prof_msg = os.path.join(dec, "profile", "Messages1", "Info.db")
@@ -423,7 +454,7 @@ def _wecom_export_one(acc: wecom_paths.WeComAccount, adir: str, max_media_mb: in
     n = b.export_jsonl(os.path.join(adir, "export.jsonl"))
     m = b.export_markdown(os.path.join(adir, "chats.md"))
     b.close()
-    html = viewer.build(adb, os.path.join(adir, "index.html"))
+    html = viewer.build(adb, os.path.join(adir, "index.html"), limit=viewer_limit)
     print("  新增 %d 条，重复 %d 条；附件命中 %d，未缓存 %d，超限未拷贝 %d"
           % (st["new"], st["dup"], st["media_ok"], st["media_miss"], st["media_skipped"]))
     print("  浏览界面  %s" % html)
@@ -450,7 +481,7 @@ def _wecom_export(args) -> int:
     for acc in accts:
         print("== 归档导出企业账号 %s ==" % acc.vid)
         adir = wecom_account_dir(root_base, acc.vid)
-        if _wecom_export_one(acc, adir, args.max_media_mb) != 0:
+        if _wecom_export_one(acc, adir, args.max_media_mb, viewer_limit=args.viewer_limit) != 0:
             rc = 1
     return rc
 
@@ -479,7 +510,7 @@ def _wecom_run(args) -> int:
             print("没有可用的缓存密钥，且指定了 --no-capture（请先运行 `python3 -m wxarchive -p wecom key`）")
             return 1
         print("需要提取企业微信数据库密钥（无需重启企微，直接扫描当前运行进程）…")
-        captured = wecom_keycap.capture_all(accts_all)
+        captured = wecom_keycap.capture_all(accts_all, max_mb=args.max_dump_mb)
         if not captured:
             return 1
         keys = _wecom_merge_captured_keys(root_base, captured)
@@ -499,7 +530,7 @@ def _wecom_run(args) -> int:
         if not ok:
             continue
         print("\n附件匹配与归一化入库…")
-        if _wecom_export_one(acc, adir, args.max_media_mb) == 0:
+        if _wecom_export_one(acc, adir, args.max_media_mb, viewer_limit=args.viewer_limit) == 0:
             any_ok = True
     return 0 if any_ok else 1
 
@@ -511,7 +542,9 @@ def _resolve_archive_base(args) -> str:
 
     root_base = wecom_rootdir(args.workdir)
     # 若用户显式把 -w 指到了具体某个 <vid> 目录（自身已包含 archive.db），直接使用
-    if os.path.isfile(os.path.join(root_base, "archive.db")) and not args.wxid:
+    if os.path.isfile(os.path.join(root_base, "archive.db")) and (
+        not args.wxid or os.path.basename(root_base) == args.wxid
+    ):
         return root_base
 
     if args.wxid:
@@ -563,6 +596,10 @@ def cmd_run(args) -> int:
     return _wecom_run(args) if args.platform == "wecom" else _wx_run(args)
 
 
+def _escape_like(s: str) -> str:
+    return s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def cmd_search(args) -> int:
     base = _resolve_archive_base(args)
     adb = os.path.join(base, "archive.db")
@@ -570,21 +607,37 @@ def cmd_search(args) -> int:
         hint = "python3 -m wxarchive -p wecom run" if args.platform == "wecom" else "python3 -m wxarchive run"
         print("还没有归档（%s），先运行 %s" % (adb, hint))
         return 1
+    kw_stripped = args.keyword.strip()
+    if not kw_stripped:
+        print("\n共 0 条")
+        return 0
     con = sqlite3.connect(adb)
     con.row_factory = sqlite3.Row
-    kw = args.keyword.replace('"', '""')
-    sql = ("select m.time, m.talker_name, m.sender_name, m.is_self, m.kind, m.text, m.media_path"
-           " from msg_fts f join (select uid, datetime(ts,'unixepoch','localtime') time,"
-           " talker_name, sender_name, is_self, kind, text, media_path from messages) m"
-           " on m.uid = f.uid where msg_fts match ? order by m.uid limit ?")
+    like_pat = "%%%s%%" % _escape_like(kw_stripped)
+    like_sql = (
+        "select datetime(ts,'unixepoch','localtime') time, talker_name,"
+        " sender_name, is_self, kind, text, media_path from messages"
+        " where (text like ? escape '\\' or quoted like ? escape '\\'"
+        " or talker_name like ? escape '\\')"
+        " order by ts desc limit ?"
+    )
     try:
-        rows = con.execute(sql, ('"%s"' % kw, args.limit)).fetchall()
-    except sqlite3.OperationalError:
-        rows = con.execute("select datetime(ts,'unixepoch','localtime') time, talker_name,"
-                           " sender_name, is_self, kind, text, media_path from messages"
-                           " where text like ? order by ts desc limit ?",
-                           ("%%%s%%" % args.keyword, args.limit)).fetchall()
-    con.close()
+        if len(kw_stripped) < 3:
+            rows = con.execute(like_sql, (like_pat, like_pat, like_pat, args.limit)).fetchall()
+        else:
+            kw = kw_stripped.replace('"', '""')
+            fts_sql = (
+                "select m.time, m.talker_name, m.sender_name, m.is_self, m.kind, m.text, m.media_path"
+                " from msg_fts f join (select uid, datetime(ts,'unixepoch','localtime') time,"
+                " talker_name, sender_name, is_self, kind, text, media_path from messages) m"
+                " on m.uid = f.uid where msg_fts match ? order by m.uid limit ?"
+            )
+            try:
+                rows = con.execute(fts_sql, ('"%s"' % kw, args.limit)).fetchall()
+            except sqlite3.OperationalError:
+                rows = con.execute(like_sql, (like_pat, like_pat, like_pat, args.limit)).fetchall()
+    finally:
+        con.close()
     for r in rows:
         who = "我" if r["is_self"] else (r["sender_name"] or "")
         print("[%s] %s · %s：%s" % (r["time"], r["talker_name"], who,
@@ -689,20 +742,27 @@ def build_parser() -> argparse.ArgumentParser:
 
     # run/key 的额外参数
     for name in ("run", "key"):
-        sp = sub._name_parser_map[name]
+        sp = sub.choices[name]
         sp.add_argument("--seconds", type=int, default=45, help="断点等待秒数（个人微信抓密钥用）")
         sp.add_argument("--no-restart", action="store_true", help="不重启客户端")
-    sub._name_parser_map["run"].add_argument(
+        sp.add_argument("--max-dump-mb", type=int, default=1536,
+                        help="（企业微信）内存导出累计体积上限 MB，0 表示不限（默认 1536）")
+    sub.choices["run"].add_argument(
         "--no-capture", action="store_true", help="不提取新密钥，仅复用 keys.json 中的缓存",
     )
     for name in ("run", "decrypt", "export"):
-        sub._name_parser_map[name].add_argument(
+        sub.choices[name].add_argument(
             "--all", action="store_true", help="（企业微信）批量同步所有已缓存密钥的企业账号",
         )
     for name in ("run", "export"):
-        sub._name_parser_map[name].add_argument(
+        sp = sub.choices[name]
+        sp.add_argument(
             "--max-media-mb", type=int, default=50,
             help="单个文件/视频超过该体积只记路径不拷贝（默认 50MB）",
+        )
+        sp.add_argument(
+            "--viewer-limit", type=int, default=0,
+            help="离线 HTML 浏览界面最多嵌入的消息条数，0 表示导出全部（默认 0）",
         )
     return p
 
