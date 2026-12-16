@@ -9,7 +9,9 @@
 """
 from __future__ import annotations
 
+from collections import Counter, defaultdict
 import datetime
+import hashlib
 import json
 import os
 import re
@@ -56,7 +58,31 @@ def _pick_col(cols: List[str], candidates: Tuple[str, ...]) -> Optional[str]:
 
 def _uid_tag(uid: str) -> str:
     clean = re.sub(r"[^\w.-]+", "_", uid or "")
-    return clean[-28:] or "msg"
+    if not clean:
+        return "msg"
+    if len(clean) <= 28:
+        return clean
+    digest = hashlib.md5((uid or "").encode("utf-8", "replace")).hexdigest()[:8]
+    return "%s_%s" % (digest, clean[-20:])
+
+
+def _normalize_fp_text(val: Any) -> str:
+    return re.sub(r"\s+", " ", str(val or "")).strip()
+
+
+def _msg_fingerprint(
+    talker: str, sender: str, ts: int, kind: str,
+    text: Any, quoted: Any, url: Any,
+) -> Tuple[str, str, int, str, str, str, str]:
+    return (
+        str(talker or "").strip(),
+        str(sender or "").strip(),
+        int(ts or 0),
+        str(kind or "").strip(),
+        _normalize_fp_text(text),
+        _normalize_fp_text(quoted),
+        str(url or "").strip(),
+    )
 
 
 class WeComBuilder:
@@ -81,8 +107,11 @@ class WeComBuilder:
         self.conv_names: Dict[str, str] = {}
         # 数字会话 ID（如 Info.db 的 conv_id） -> 主库归一化 talker（如 R:1069... 或 S:a_b）
         self.num_to_talker: Dict[str, str] = {}
-        # (talker, sender_id, ts_sec, ctype) / server_id 去重集合，防止两套库同一条消息重复入库
-        self._seen_fingerprints: Set[Tuple[str, str, int]] = set()
+        # 主库内容级指纹频次计数（仅由 data 及已归档的非 wecom:prof:* 记录构建）与待升级 prof 记录索引
+        self._data_fp_counts: Counter = Counter()
+        self._prof_fp_counts: Counter = Counter()
+        self._prof_scanned: bool = False
+        self._prof_uid_by_fp: Dict[Tuple, List[str]] = defaultdict(list)
         self._seen_server_ids: Set[str] = set()
 
         self.media_index = wecom_media.WeComMediaIndex(account, decrypted_dir=decrypted_dir)
@@ -90,11 +119,17 @@ class WeComBuilder:
         self.stats = {"new": 0, "dup": 0, "media_ok": 0, "media_miss": 0, "media_skipped": 0}
 
         # 预加载已有归档里的消息指纹，保证多次增量同步时跨库幂等
-        for uid, talker, sender, ts, ltype in self.con.execute(
-                "SELECT uid, talker, sender, ts, local_type FROM messages"):
-            self._seen_fingerprints.add((str(talker), str(sender), int(ts or 0)))
-            if ":svr:" in str(uid):
-                self._seen_server_ids.add(str(uid).split(":svr:", 1)[1])
+        for uid, talker, sender, ts, kind, text, quoted, url in self.con.execute(
+                "SELECT uid, talker, sender, ts, kind, text, quoted, url"
+                " FROM messages ORDER BY ts ASC, rowid ASC"):
+            uid_s = str(uid or "")
+            fp = _msg_fingerprint(talker, sender, int(ts or 0), kind, text, quoted, url)
+            if uid_s.startswith("wecom:prof:"):
+                self._prof_uid_by_fp[fp].append(uid_s)
+            else:
+                self._data_fp_counts[fp] += 1
+            if ":svr:" in uid_s:
+                self._seen_server_ids.add(uid_s.split(":svr:", 1)[1])
 
     def _put_user(self, uid: str, name: str, prio: int,
                   remark: str = "", nick: str = "") -> None:
@@ -301,6 +336,8 @@ class WeComBuilder:
     def _ingest_db(self, db_path: str, source_tag: str, hints: Dict[str, str]) -> int:
         if not os.path.isfile(db_path):
             return 0
+        if source_tag == "prof":
+            self._prof_scanned = True
         shadow_suffixes = ("_content", "_segdir", "_segments", "_docsize", "_idx", "_data", "_config", "_stat")
         added = 0
         con = _open_ro(db_path)
@@ -376,24 +413,52 @@ class WeComBuilder:
                         else "wecom:%s:%s:%s" % (source_tag, talker, msgid)
                     )
 
-                    fp_key = (talker, sender_id, ts)
-                    if (svrid and svrid in self._seen_server_ids) or (
-                        source_tag == "prof" and fp_key in self._seen_fingerprints
-                    ):
+                    if svrid and svrid in self._seen_server_ids:
+                        if source_tag == "prof":
+                            info = wecom_parser.parse_message(ctype, row["_content"], row["_extra"])
+                            fp = _msg_fingerprint(
+                                talker, sender_id, ts, info["kind"],
+                                info["text"], info["quoted"], info["url"],
+                            )
+                            self._prof_fp_counts[fp] += 1
                         self.stats["dup"] += 1
                         continue
 
                     if self.cur.execute("SELECT 1 FROM messages WHERE uid=?", (uid,)).fetchone():
-                        self._seen_fingerprints.add(fp_key)
+                        if source_tag == "prof":
+                            info = wecom_parser.parse_message(ctype, row["_content"], row["_extra"])
+                            fp = _msg_fingerprint(
+                                talker, sender_id, ts, info["kind"],
+                                info["text"], info["quoted"], info["url"],
+                            )
+                            self._prof_fp_counts[fp] += 1
                         if svrid:
                             self._seen_server_ids.add(svrid)
                         self.stats["dup"] += 1
                         continue
 
                     info = wecom_parser.parse_message(ctype, row["_content"], row["_extra"])
+                    fp = _msg_fingerprint(
+                        talker, sender_id, ts, info["kind"],
+                        info["text"], info["quoted"], info["url"],
+                    )
+                    if source_tag == "prof":
+                        self._prof_fp_counts[fp] += 1
+                        if self._data_fp_counts[fp] > 0:
+                            self._data_fp_counts[fp] -= 1
+                            self.stats["dup"] += 1
+                            continue
+
+                    upgrade_uid = ""
+                    if source_tag == "data" and svrid:
+                        prof_cands = self._prof_uid_by_fp.get(fp)
+                        if prof_cands:
+                            upgrade_uid = prof_cands.pop(0)
+
                     is_self = 1 if self.account.is_me(sender_id) else 0
                     sname = self._display_sender(sender_id)
 
+                    is_media_kind = info["kind"] in ("image", "video", "file")
                     media_path, media_src = "", ""
                     extra_json = ""
                     if info["kind"] == "record" and info.get("record"):
@@ -401,47 +466,87 @@ class WeComBuilder:
                         extra_json = json.dumps(info["record"], ensure_ascii=False)
                     elif info.get("media_items"):
                         for m_item in info["media_items"]:
-                            media_path, media_src = self._save_media_meta(_uid_tag(uid), m_item, ts)
-                            if media_path:
+                            mp, ms = self._save_media_meta(_uid_tag(uid), m_item, ts)
+                            if mp:
+                                media_path, media_src = mp, ms
                                 break
-                        if media_path:
-                            self.stats["media_ok"] += 1
-                        elif info["kind"] in ("image", "video", "file", "voice"):
-                            self.stats["media_miss"] += 1
-                    elif info["kind"] in ("image", "video", "file"):
-                        self.stats["media_miss"] += 1
+                            if ms and not media_src:
+                                media_src = ms
 
-                    self.cur.execute(
-                        "INSERT OR REPLACE INTO messages("
-                        "uid, talker, talker_name, sender, sender_name, is_self, ts, local_type,"
-                        "kind, text, url, quoted, media_path, media_kind, src_table, extra"
-                        ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                        (
-                            uid, talker, talker_name, sender_id, sname, is_self, ts, ctype,
-                            info["kind"], info["text"], info["url"], info["quoted"],
-                            media_path, info["kind"] if media_path else "",
-                            "%s:%s" % (source_tag, tbl), extra_json,
-                        ),
-                    )
+                    kept_old_media = False
+                    if upgrade_uid and not media_path:
+                        old_row = self.cur.execute(
+                            "SELECT media_path, media_kind FROM messages WHERE uid=?",
+                            (upgrade_uid,),
+                        ).fetchone()
+                        if old_row and old_row[0] and os.path.isfile(os.path.join(self.out_dir, old_row[0])):
+                            media_path = old_row[0]
+                            kept_old_media = True
+
+                    media_kind = info["kind"] if (media_path or is_media_kind) else ""
                     fts_text = (info["text"] or "") + ("\n" + info["quoted"] if info.get("quoted") else "")
-                    self.cur.execute(
-                        "INSERT INTO msg_fts(text, talker_name, uid) VALUES(?,?,?)",
-                        (fts_text, talker_name, uid),
-                    )
-                    if media_path:
-                        abs_mp = os.path.join(self.out_dir, media_path)
+
+                    if upgrade_uid:
+                        msg_rowid_row = self.cur.execute(
+                            "SELECT rowid FROM messages WHERE uid=?", (upgrade_uid,)
+                        ).fetchone()
                         self.cur.execute(
-                            "INSERT OR REPLACE INTO media(id, uid, kind, name, src, out, size, status)"
-                            " VALUES(?,?,?,?,?,?,?,?)",
+                            "UPDATE messages SET uid=?, talker_name=?, sender_name=?, local_type=?,"
+                            " kind=?, text=?, url=?, quoted=?, media_path=?, media_kind=?,"
+                            " src_table=?, extra=? WHERE uid=?",
                             (
-                                uid, uid, info["kind"], os.path.basename(media_path),
-                                media_src, media_path,
-                                os.path.getsize(abs_mp) if os.path.exists(abs_mp) else 0,
-                                "ok",
+                                uid, talker_name, sname, ctype,
+                                info["kind"], info["text"], info["url"], info["quoted"],
+                                media_path, media_kind, "%s:%s" % (source_tag, tbl),
+                                extra_json, upgrade_uid,
                             ),
                         )
+                        if msg_rowid_row:
+                            self._update_fts_row(int(msg_rowid_row[0]), upgrade_uid, uid, fts_text, talker_name)
+                        if kept_old_media:
+                            old_m = self.cur.execute(
+                                "SELECT src, out, size, name FROM media WHERE uid=?",
+                                (upgrade_uid,),
+                            ).fetchone()
+                            self.cur.execute("DELETE FROM media WHERE uid=? OR id=?", (upgrade_uid, upgrade_uid))
+                            abs_mp = os.path.join(self.out_dir, media_path)
+                            m_name = (old_m[3] if old_m and old_m[3] else os.path.basename(media_path))
+                            m_src = (old_m[0] if old_m else "")
+                            m_size = (
+                                old_m[2] if old_m and old_m[2]
+                                else (os.path.getsize(abs_mp) if os.path.exists(abs_mp) else 0)
+                            )
+                            self.cur.execute(
+                                "INSERT OR REPLACE INTO media(id, uid, kind, name, src, out, size, status)"
+                                " VALUES(?,?,?,?,?,?,?,?)",
+                                (uid, uid, info["kind"], m_name, m_src, media_path, m_size, "ok"),
+                            )
+                        else:
+                            self.cur.execute("DELETE FROM media WHERE uid=? OR id=?", (upgrade_uid, upgrade_uid))
+                            if is_media_kind or media_path:
+                                self._record_media_status(uid, info, media_path, media_src)
+                    else:
+                        self.cur.execute(
+                            "INSERT OR REPLACE INTO messages("
+                            "uid, talker, talker_name, sender, sender_name, is_self, ts, local_type,"
+                            "kind, text, url, quoted, media_path, media_kind, src_table, extra"
+                            ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                            (
+                                uid, talker, talker_name, sender_id, sname, is_self, ts, ctype,
+                                info["kind"], info["text"], info["url"], info["quoted"],
+                                media_path, media_kind, "%s:%s" % (source_tag, tbl), extra_json,
+                            ),
+                        )
+                        msg_rowid = self.cur.lastrowid
+                        self.cur.execute(
+                            "INSERT INTO msg_fts(rowid, text, talker_name, uid) VALUES(?,?,?,?)",
+                            (msg_rowid, fts_text, talker_name, uid),
+                        )
+                        if is_media_kind or media_path:
+                            self._record_media_status(uid, info, media_path, media_src)
 
-                    self._seen_fingerprints.add(fp_key)
+                    if source_tag != "prof":
+                        self._data_fp_counts[fp] += 1
                     if svrid:
                         self._seen_server_ids.add(svrid)
                     self.stats["new"] += 1
@@ -449,6 +554,151 @@ class WeComBuilder:
         finally:
             con.close()
         return added
+
+    def _record_media_status(self, uid: str, info: Dict[str, Any],
+                             media_path: str, media_src: str) -> None:
+        if media_path:
+            self.stats["media_ok"] += 1
+            m_status = "ok"
+            m_name = os.path.basename(media_path)
+            m_out = media_path
+            abs_mp = os.path.join(self.out_dir, media_path)
+            m_size = os.path.getsize(abs_mp) if os.path.exists(abs_mp) else 0
+        elif media_src:
+            m_status = "skipped"
+            m_name = os.path.basename(media_src)
+            m_out = ""
+            m_size = os.path.getsize(media_src) if os.path.exists(media_src) else 0
+        else:
+            self.stats["media_miss"] += 1
+            m_status = "missing"
+            m_name = info.get("title") or ""
+            m_out = ""
+            m_size = 0
+        self.cur.execute(
+            "INSERT OR REPLACE INTO media(id, uid, kind, name, src, out, size, status)"
+            " VALUES(?,?,?,?,?,?,?,?)",
+            (uid, uid, info["kind"], m_name, media_src, m_out, m_size, m_status),
+        )
+
+    def _update_fts_row(self, msg_rowid: int, old_uid: str, new_uid: str,
+                        fts_text: str, talker_name: str) -> None:
+        row = self.cur.execute(
+            "SELECT uid FROM msg_fts WHERE rowid=?", (msg_rowid,)
+        ).fetchone()
+        if row and row[0] == old_uid:
+            self.cur.execute("DELETE FROM msg_fts WHERE rowid=?", (msg_rowid,))
+        else:
+            self.cur.execute("DELETE FROM msg_fts WHERE uid=?", (old_uid,))
+        self.cur.execute(
+            "INSERT INTO msg_fts(rowid, text, talker_name, uid) VALUES(?,?,?,?)",
+            (msg_rowid, fts_text, talker_name, new_uid),
+        )
+
+    def _heal_legacy_prof_duplicates(self) -> None:
+        """清理存量 archive.db 中已被正式 svr 记录覆盖的孤立 wecom:prof:* 重复行。"""
+        prof_rows = self.cur.execute(
+            "SELECT uid, talker, sender, ts, kind, text, quoted, url, media_path, media_kind"
+            " FROM messages WHERE uid LIKE 'wecom:prof:%' ORDER BY ts ASC, rowid ASC"
+        ).fetchall()
+        if not prof_rows:
+            return
+
+        svr_by_fp: Dict[Tuple, List[Tuple[str, str, str]]] = defaultdict(list)
+        for s_uid, talker, sender, ts, kind, text, quoted, url, s_mpath, s_mkind in self.cur.execute(
+            "SELECT uid, talker, sender, ts, kind, text, quoted, url, media_path, media_kind"
+            " FROM messages WHERE uid LIKE 'wecom:%:svr:%' ORDER BY ts ASC, rowid ASC"
+        ):
+            fp = _msg_fingerprint(talker, sender, int(ts or 0), kind, text, quoted, url)
+            svr_by_fp[fp].append((str(s_uid), str(s_mpath or ""), str(s_mkind or "")))
+
+        prof_by_fp: Dict[Tuple, List[Tuple]] = defaultdict(list)
+        for row in prof_rows:
+            fp = _msg_fingerprint(row[1], row[2], int(row[3] or 0), row[4], row[5], row[6], row[7])
+            prof_by_fp[fp].append(row)
+
+        for fp, p_list in prof_by_fp.items():
+            matches = svr_by_fp.get(fp)
+            if not matches:
+                continue
+            expected_prof = (
+                max(0, self._prof_fp_counts[fp] - self._data_fp_counts[fp])
+                if self._prof_scanned else 0
+            )
+            excess = len(p_list) - expected_prof
+            if excess <= 0:
+                continue
+            for p_uid, talker, sender, ts, kind, text, quoted, url, p_mpath, p_mkind in p_list[:excess]:
+                if not matches:
+                    break
+                s_uid, s_mpath, s_mkind = matches.pop(0)
+                if not s_mpath and p_mpath and os.path.isfile(os.path.join(self.out_dir, p_mpath)):
+                    new_mkind = s_mkind or p_mkind or kind
+                    self.cur.execute(
+                        "UPDATE messages SET media_path=?, media_kind=? WHERE uid=?",
+                        (p_mpath, new_mkind, s_uid),
+                    )
+                    old_m = self.cur.execute(
+                        "SELECT name, src, out, size FROM media WHERE uid=?", (p_uid,)
+                    ).fetchone()
+                    abs_mp = os.path.join(self.out_dir, p_mpath)
+                    m_name = old_m[0] if old_m and old_m[0] else os.path.basename(p_mpath)
+                    m_src = old_m[1] if old_m else ""
+                    m_size = (
+                        old_m[3] if old_m and old_m[3]
+                        else (os.path.getsize(abs_mp) if os.path.exists(abs_mp) else 0)
+                    )
+                    self.cur.execute(
+                        "INSERT OR REPLACE INTO media(id, uid, kind, name, src, out, size, status)"
+                        " VALUES(?,?,?,?,?,?,?,?)",
+                        (s_uid, s_uid, kind, m_name, m_src, p_mpath, m_size, "ok"),
+                    )
+                self.cur.execute("DELETE FROM messages WHERE uid=?", (p_uid,))
+                self.cur.execute("DELETE FROM media WHERE uid=? OR id=?", (p_uid, p_uid))
+                self.cur.execute("DELETE FROM msg_fts WHERE uid=?", (p_uid,))
+
+    def _sync_talker_names(self) -> None:
+        """会话名更新或回填时，同步刷新 messages 与 msg_fts 中的 talker_name。"""
+        for tk, nm in self.conv_names.items():
+            if not nm or nm == tk:
+                continue
+            rows = self.cur.execute(
+                "SELECT rowid, uid, text, quoted FROM messages"
+                " WHERE talker=? AND (talker_name IS NULL OR talker_name != ?)",
+                (tk, nm),
+            ).fetchall()
+            if not rows:
+                continue
+            for msg_rowid, uid, mtext, mquoted in rows:
+                fts_text = (mtext or "") + ("\n" + mquoted if mquoted else "")
+                self._update_fts_row(int(msg_rowid), str(uid), str(uid), fts_text, nm)
+            self.cur.execute(
+                "UPDATE messages SET talker_name=?"
+                " WHERE talker=? AND (talker_name IS NULL OR talker_name != ?)",
+                (nm, tk, nm),
+            )
+
+    def _rebuild_sessions(self) -> None:
+        latest_names: Dict[str, str] = {}
+        for tk, tname in self.cur.execute(
+            "SELECT talker, talker_name FROM messages"
+            " WHERE talker_name IS NOT NULL AND talker_name != '' AND talker_name != talker"
+            " ORDER BY ts DESC, rowid DESC"
+        ):
+            if tk not in latest_names:
+                latest_names[tk] = tname
+
+        agg = self.cur.execute(
+            "SELECT talker, COUNT(*), MIN(ts), MAX(ts) FROM messages GROUP BY talker"
+        ).fetchall()
+        for tk, cnt, first_ts, last_ts in agg:
+            conv_nm = self.conv_names.get(tk, "")
+            sname = conv_nm if (conv_nm and conv_nm != tk) else (latest_names.get(tk) or tk)
+            self.cur.execute(
+                "INSERT OR REPLACE INTO sessions(talker, name, msg_count, first_ts, last_ts)"
+                " VALUES(?,?,?,?,?)",
+                (tk, sname, cnt, first_ts, last_ts),
+            )
 
     def run(self) -> Dict[str, int]:
         data_msg = os.path.join(self.dec, "data", "message.db")
@@ -464,18 +714,9 @@ class WeComBuilder:
         self._ingest_db(data_msg, "data", hints)
         self._ingest_db(prof_msg, "prof", hints)
 
-        # 刷新会话汇总表与名称
-        for tk, nm in self.conv_names.items():
-            if nm and nm != tk:
-                self.cur.execute(
-                    "UPDATE messages SET talker_name=? WHERE talker=? AND (talker_name='' OR talker_name=talker)",
-                    (nm, tk),
-                )
-        self.cur.execute("""
-            INSERT OR REPLACE INTO sessions(talker, name, msg_count, first_ts, last_ts)
-            SELECT talker, MAX(talker_name), COUNT(*), MIN(ts), MAX(ts)
-            FROM messages GROUP BY talker
-        """)
+        self._heal_legacy_prof_duplicates()
+        self._sync_talker_names()
+        self._rebuild_sessions()
         self.cur.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('platform', 'wecom')")
         self.cur.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('wxid', ?)", (self.account.vid,))
         self.cur.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('profile_id', ?)", (self.account.profile_id,))
@@ -504,8 +745,8 @@ class WeComBuilder:
                     datetime.datetime.fromtimestamp(last).strftime("%Y-%m-%d"),
                 ))
                 prev_day = None
-                for ts, sender, is_self, _kind, text, url, mpath in self.con.execute(
-                        "SELECT ts, sender_name, is_self, kind, text, url, media_path"
+                for ts, sender, is_self, _kind, text, url, quoted, mpath in self.con.execute(
+                        "SELECT ts, sender_name, is_self, kind, text, url, quoted, media_path"
                         " FROM messages WHERE talker=? ORDER BY ts", (talker,)):
                     day = datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
                     if day != prev_day:
@@ -513,8 +754,11 @@ class WeComBuilder:
                         prev_day = day
                     when = datetime.datetime.fromtimestamp(ts).strftime("%H:%M")
                     who = "我" if is_self else (sender or "对方")
-                    line = "- `%s` **%s**：%s" % (when, who, (text or "").replace("\n", " "))
-                    if url and url not in (text or ""):
+                    text_safe = text or ""
+                    line = "- `%s` **%s**：%s" % (when, who, text_safe.replace("\n", " "))
+                    if quoted:
+                        line += "（引用：%s）" % quoted.replace("\n", " ")
+                    if url and url not in text_safe:
                         line += " <%s>" % url
                     if mpath:
                         line += " → `%s`" % mpath

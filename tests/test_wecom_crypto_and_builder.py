@@ -1,0 +1,427 @@
+import hashlib
+import os
+import sqlite3
+import struct
+import tempfile
+import unittest
+
+from wxarchive.wecom import builder as wecom_builder
+from wxarchive.wecom import crypto as wecom_crypto
+from wxarchive.wecom.paths import WeComAccount
+
+
+def _make_wal_header(magic: int, salt: bytes, page_size: int = 4096) -> bytes:
+    big_endian = magic == 0x377F0683
+    hdr24 = struct.pack(">IIII", magic, 3007000, page_size, 1) + salt[:8]
+    s1, s2 = wecom_crypto._wal_checksum(hdr24, big_endian)
+    return hdr24 + struct.pack(">II", s1, s2)
+
+
+def _make_wal_frame(magic: int, pgno: int, commit: int, salt: bytes,
+                    page_data: bytes, s1: int, s2: int) -> tuple[bytes, int, int]:
+    big_endian = magic == 0x377F0683
+    hdr16 = struct.pack(">II", pgno, commit) + salt[:8]
+    s1, s2 = wecom_crypto._wal_checksum(hdr16[:8], big_endian, s1, s2)
+    s1, s2 = wecom_crypto._wal_checksum(page_data, big_endian, s1, s2)
+    return hdr16 + struct.pack(">II", s1, s2) + page_data, s1, s2
+
+
+def _encrypt_plain_db(plain_path: str, enc_path: str, raw_key: bytes) -> None:
+    with open(plain_path, "rb") as f:
+        data = f.read()
+    ps = wecom_crypto.PAGE_SIZE
+    out = bytearray()
+    for idx in range(0, len(data), ps):
+        page = data[idx:idx + ps]
+        if len(page) < ps:
+            page = page + b"\x00" * (ps - len(page))
+        out.extend(wecom_crypto.encrypt_page(raw_key, page, (idx // ps) + 1))
+    with open(enc_path, "wb") as f:
+        f.write(out)
+
+
+def _encrypt_plain_wal(plain_wal_path: str, enc_wal_path: str, raw_key: bytes) -> None:
+    with open(plain_wal_path, "rb") as f:
+        wal = f.read()
+    ps = wecom_crypto.PAGE_SIZE
+    magic = int.from_bytes(wal[:4], "big")
+    big_endian = magic == 0x377F0683
+    salt = wal[16:24]
+    s1, s2 = struct.unpack(">II", wal[24:32])
+    frame_sz = 24 + ps
+    out = bytearray(wal[:32])
+    off = 32
+    while off + frame_sz <= len(wal):
+        hdr = wal[off:off + 24]
+        pgno = int.from_bytes(hdr[:4], "big")
+        commit = int.from_bytes(hdr[4:8], "big")
+        page = wal[off + 24:off + frame_sz]
+        enc_page = wecom_crypto.encrypt_page(raw_key, page, pgno)
+        frame, s1, s2 = _make_wal_frame(magic, pgno, commit, salt, enc_page, s1, s2)
+        out.extend(frame)
+        off += frame_sz
+    with open(enc_wal_path, "wb") as f:
+        f.write(out)
+
+
+class WeComCryptoWalTest(unittest.TestCase):
+    def test_real_sqlite_wal_checksum_and_streaming_decrypt(self):
+        raw_key = b"0123456789abcdef"
+        with tempfile.TemporaryDirectory() as tmp:
+            plain_db = os.path.join(tmp, "plain.db")
+            enc_db = os.path.join(tmp, "enc.db")
+            enc_wal = enc_db + "-wal"
+            dec_db = os.path.join(tmp, "dec.db")
+
+            # 1) 用真实 sqlite3 生成主库（2 页以上），再切 WAL 写入跨页新增数据
+            con = sqlite3.connect(plain_db)
+            con.execute("PRAGMA page_size=4096")
+            con.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, body TEXT)")
+            for i in range(10):
+                con.execute("INSERT INTO t(id, body) VALUES(?, ?)", (i, ("A" * 400) + str(i)))
+            con.commit()
+            _encrypt_plain_db(plain_db, enc_db, raw_key)
+
+            con.execute("PRAGMA journal_mode=WAL")
+            con.execute("PRAGMA wal_autocheckpoint=0")
+            for i in range(10, 40):
+                con.execute("INSERT INTO t(id, body) VALUES(?, ?)", (i, ("B" * 400) + str(i)))
+            con.commit()
+
+            plain_wal = plain_db + "-wal"
+            self.assertTrue(os.path.isfile(plain_wal))
+            with open(plain_wal, "rb") as wf:
+                raw_wal = wf.read()
+
+            # 原生 WAL 应能通过累积校验和并解析出全部已提交帧
+            committed = wecom_crypto._wal_committed_frames(raw_wal)
+            self.assertGreater(len(committed), 0)
+
+            # 构造加密库 + 加密 WAL，并追加一个未提交残留帧 + 篡改帧
+            _encrypt_plain_wal(plain_wal, enc_wal, raw_key)
+            with open(enc_wal, "rb") as ewf:
+                enc_wal_bytes = bytearray(ewf.read())
+
+            # 末尾追加一帧 salt 相同但校验和错误的半写/篡改帧
+            salt = bytes(enc_wal_bytes[16:24])
+            bad_frame = struct.pack(">II", 1, 999) + salt + b"\x00" * 8 + (b"\xff" * 4096)
+            with open(enc_wal, "wb") as ewf:
+                ewf.write(enc_wal_bytes + bad_frame)
+
+            status, wal_n = wecom_crypto.decrypt_file(enc_db, dec_db, raw_key, apply_wal=True)
+            self.assertEqual(status, "ok")
+            self.assertEqual(wal_n, len(committed))
+
+            dcon = sqlite3.connect(dec_db)
+            self.assertEqual(dcon.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+            cnt = dcon.execute("SELECT COUNT(*) FROM t").fetchone()[0]
+            self.assertEqual(cnt, 40)
+            dcon.close()
+            con.close()
+
+    def test_wal_big_endian_magic_and_shrink_truncate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plain_db = os.path.join(tmp, "plain.db")
+            dec_db = os.path.join(tmp, "dec.db")
+            con = sqlite3.connect(plain_db)
+            con.execute("PRAGMA page_size=4096")
+            con.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, body TEXT)")
+            for i in range(30):
+                con.execute("INSERT INTO t(id, body) VALUES(?, ?)", (i, "X" * 500))
+            con.commit()
+            con.close()
+
+            orig_size = os.path.getsize(plain_db)
+            orig_pages = orig_size // 4096
+            self.assertGreater(orig_pages, 2)
+
+            with open(plain_db, "rb") as f:
+                page1 = f.read(4096)
+
+            # 构造大端 0x377F0683 WAL，将 commit 页数缩容为 2 页，并在第 2 帧后篡改第 3 帧
+            magic = 0x377F0683
+            salt = b"\x11\x22\x33\x44\x55\x66\x77\x88"
+            wal_hdr = _make_wal_header(magic, salt)
+            s1, s2 = struct.unpack(">II", wal_hdr[24:32])
+            f1, s1, s2 = _make_wal_frame(magic, 1, 2, salt, page1, s1, s2)
+            # 第 2 帧故意破坏校验和，不应被采纳
+            f2_bad, _, _ = _make_wal_frame(magic, 2, 5, salt, b"\xaa" * 4096, s1, s2)
+            f2_bad = f2_bad[:16] + b"\x00\x00\x00\x00\x00\x00\x00\x00" + f2_bad[24:]
+
+            with open(plain_db + "-wal", "wb") as wf:
+                wf.write(wal_hdr + f1 + f2_bad)
+
+            status, wal_n = wecom_crypto.decrypt_file(plain_db, dec_db, None, apply_wal=True)
+            self.assertEqual(status, "plain")
+            self.assertEqual(wal_n, 1)
+            self.assertEqual(os.path.getsize(dec_db), 2 * 4096)
+
+    def test_wal_header_checksum_mismatch_rejected(self):
+        salt = b"\x01\x02\x03\x04\x05\x06\x07\x08"
+        hdr = _make_wal_header(0x377F0682, salt)
+        s1, s2 = struct.unpack(">II", hdr[24:32])
+        f1, _, _ = _make_wal_frame(0x377F0682, 1, 1, salt, b"\x00" * 4096, s1, s2)
+        bad_hdr = hdr[:24] + b"\xff\xff\xff\xff\xff\xff\xff\xff"
+        self.assertEqual(wecom_crypto._wal_committed_frames(bad_hdr + f1), [])
+
+
+class WeComBuilderDedupAndHealTest(unittest.TestCase):
+    def _make_account(self, tmp: str) -> WeComAccount:
+        data_root = os.path.join(tmp, "WXWork", "Data", "1688850000000001")
+        profile_dir = os.path.join(tmp, "Profiles", "A" * 32)
+        os.makedirs(os.path.join(data_root, "Data"), exist_ok=True)
+        os.makedirs(os.path.join(profile_dir, "Messages1"), exist_ok=True)
+        return WeComAccount(
+            vid="1688850000000001",
+            container=tmp,
+            data_root=data_root,
+            profile_id="A" * 32,
+            profile_dir=profile_dir,
+        )
+
+    def _init_dec_dirs(self, dec_dir: str) -> tuple[str, str, str]:
+        os.makedirs(os.path.join(dec_dir, "data"), exist_ok=True)
+        os.makedirs(os.path.join(dec_dir, "profile", "Messages1"), exist_ok=True)
+        data_msg = os.path.join(dec_dir, "data", "message.db")
+        prof_msg = os.path.join(dec_dir, "profile", "Messages1", "Info.db")
+        prof_sess = os.path.join(dec_dir, "profile", "Messages1", "Session.db")
+        return data_msg, prof_msg, prof_sess
+
+    def _create_msg_table(self, db_path: str) -> sqlite3.Connection:
+        con = sqlite3.connect(db_path)
+        con.execute(
+            "CREATE TABLE IF NOT EXISTS message_table("
+            "message_id INTEGER PRIMARY KEY, server_id TEXT, conversation_id TEXT,"
+            " sender_id TEXT, send_time INTEGER, content_type INTEGER, content TEXT, extra_content TEXT)"
+        )
+        return con
+
+    def test_same_second_burst_and_prof_to_svr_upgrade(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            acc = self._make_account(tmp)
+            dec_dir = os.path.join(tmp, "dec")
+            out_dir = os.path.join(tmp, "out")
+            os.makedirs(out_dir, exist_ok=True)
+            data_msg, prof_msg, _ = self._init_dec_dirs(dec_dir)
+            archive_db = os.path.join(out_dir, "archive.db")
+
+            # Info.db 同秒连发 3 条不同消息 + 2 条相同消息
+            pcon = self._create_msg_table(prof_msg)
+            rows = [
+                (1, "", "R:1001", "2001", 1700000000, 2, "msg1"),
+                (2, "", "R:1001", "2001", 1700000000, 2, "msg2"),
+                (3, "", "R:1001", "2001", 1700000000, 2, "msg3"),
+                (4, "", "R:1001", "2001", 1700000000, 2, "dup_same"),
+                (5, "", "R:1001", "2001", 1700000000, 2, "dup_same"),
+            ]
+            for mid, svrid, cid, sid, ts, ct, txt in rows:
+                pcon.execute(
+                    "INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)",
+                    (mid, svrid, cid, sid, ts, ct, txt, ""),
+                )
+            pcon.commit()
+            pcon.close()
+
+            b1 = wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db)
+            st1 = b1.run()
+            b1.close()
+            self.assertEqual(st1["new"], 5)
+
+            # 次轮：msg2 与其中 1 条 dup_same 落入主库 data/message.db（带 server_id）
+            dcon = self._create_msg_table(data_msg)
+            dcon.execute(
+                "INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)",
+                (101, "9002", "R:1001", "2001", 1700000000, 2, "msg2", ""),
+            )
+            dcon.execute(
+                "INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)",
+                (102, "9004", "R:1001", "2001", 1700000000, 2, "dup_same", ""),
+            )
+            dcon.commit()
+            dcon.close()
+
+            b2 = wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db)
+            b2.run()
+            b2.close()
+
+            acon = sqlite3.connect(archive_db)
+            uids = [r[0] for r in acon.execute("SELECT uid FROM messages ORDER BY uid").fetchall()]
+            fts_uids = [r[0] for r in acon.execute("SELECT uid FROM msg_fts ORDER BY uid").fetchall()]
+            self.assertEqual(len(uids), 5)
+            self.assertIn("wecom:R:1001:svr:9002", uids)
+            self.assertIn("wecom:R:1001:svr:9004", uids)
+            # 另一条同内容的 dup_same 仍保留，不被误吞
+            dup_same_rows = acon.execute(
+                "SELECT uid FROM messages WHERE text='dup_same'"
+            ).fetchall()
+            self.assertEqual(len(dup_same_rows), 2)
+            self.assertEqual(uids, fts_uids)
+            acon.close()
+
+    def test_legacy_archive_self_heal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            acc = self._make_account(tmp)
+            dec_dir = os.path.join(tmp, "dec")
+            out_dir = os.path.join(tmp, "out")
+            os.makedirs(os.path.join(out_dir, "media"), exist_ok=True)
+            data_msg, _, _ = self._init_dec_dirs(dec_dir)
+            dcon = self._create_msg_table(data_msg)
+            dcon.commit()
+            dcon.close()
+
+            # 预置存量重复库：1 条 svr 缺失媒体 + 2 条同指纹 prof（其中 1 条有本地媒体）
+            archive_db = os.path.join(out_dir, "archive.db")
+            b_init = wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db)
+            local_img = os.path.join("media", "kept.jpg")
+            with open(os.path.join(out_dir, local_img), "wb") as f:
+                f.write(b"fakejpeg")
+
+            for uid, mpath, mkind in [
+                ("wecom:prof:R:1:10", local_img, "image"),
+                ("wecom:prof:R:1:11", "", ""),
+                ("wecom:R:1:svr:500", "", "image"),
+            ]:
+                b_init.cur.execute(
+                    "INSERT INTO messages(uid, talker, talker_name, sender, sender_name,"
+                    " is_self, ts, local_type, kind, text, url, quoted, media_path, media_kind, src_table, extra)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (uid, "R:1", "R:1", "u1", "u1", 0, 1700000100, 7, "image", "[图片]", "", "", mpath, mkind, "test", ""),
+                )
+                b_init.cur.execute(
+                    "INSERT INTO msg_fts(text, talker_name, uid) VALUES(?,?,?)",
+                    ("[图片]", "R:1", uid),
+                )
+            b_init.cur.execute(
+                "INSERT INTO media(id, uid, kind, name, src, out, size, status) VALUES(?,?,?,?,?,?,?,?)",
+                ("wecom:prof:R:1:10", "wecom:prof:R:1:10", "image", "kept.jpg", "/tmp/x", local_img, 8, "ok"),
+            )
+            b_init.close()
+
+            b_heal = wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db)
+            b_heal.run()
+            b_heal.close()
+
+            acon = sqlite3.connect(archive_db)
+            rows = acon.execute("SELECT uid, media_path FROM messages ORDER BY uid").fetchall()
+            self.assertEqual(len(rows), 2)
+            row_map = dict(rows)
+            self.assertEqual(row_map["wecom:R:1:svr:500"], local_img)
+            self.assertIn("wecom:prof:R:1:11", row_map)
+            self.assertNotIn("wecom:prof:R:1:10", row_map)
+            fts_uids = {r[0] for r in acon.execute("SELECT uid FROM msg_fts").fetchall()}
+            self.assertEqual(fts_uids, {"wecom:R:1:svr:500", "wecom:prof:R:1:11"})
+            m_status = acon.execute(
+                "SELECT status, out FROM media WHERE uid='wecom:R:1:svr:500'"
+            ).fetchone()
+            self.assertEqual(m_status, ("ok", local_img))
+            acon.close()
+
+    def test_media_three_states_uid_tag_session_rename_and_markdown_quoted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            acc = self._make_account(tmp)
+            dec_dir = os.path.join(tmp, "dec")
+            out_dir = os.path.join(tmp, "out")
+            os.makedirs(out_dir, exist_ok=True)
+            data_msg, _, _ = self._init_dec_dirs(dec_dir)
+
+            # 准备媒体缓存文件：小图（ok）与超大文件（skipped）
+            cache_img_dir = os.path.join(acc.profile_dir, "Caches", "Images", "2023-11")
+            cache_file_dir = os.path.join(acc.profile_dir, "Caches", "Files", "2023-11")
+            os.makedirs(cache_img_dir, exist_ok=True)
+            os.makedirs(cache_file_dir, exist_ok=True)
+            ok_bytes = b"\xff\xd8\xff\xe0" + b"0" * 100
+            ok_md5 = hashlib.md5(ok_bytes).hexdigest()
+            big_bytes = b"Z" * (2 * 1024 * 1024)  # 2 MB > max_media_mb=1
+            big_md5 = hashlib.md5(big_bytes).hexdigest()
+            ok_img = os.path.join(cache_img_dir, ok_md5 + ".jpg")
+            big_file = os.path.join(cache_file_dir, big_md5 + ".zip")
+            with open(ok_img, "wb") as f:
+                f.write(ok_bytes)
+            with open(big_file, "wb") as f:
+                f.write(big_bytes)
+
+            dcon = self._create_msg_table(data_msg)
+            # 1) 图片 ok（带 md5 哈希）
+            dcon.execute(
+                "INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)",
+                (1, "101", "S:1688850000000001_2002", "2002", 1700000010, 14, b"\x00\x01" + ok_md5.encode("ascii"), ""),
+            )
+            # 2) 超大文件 skipped
+            dcon.execute(
+                "INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)",
+                (2, "102", "S:1688850000000001_2002", "2002", 1700000020, 15, b"\x00\x01" + big_md5.encode("ascii"), ""),
+            )
+            # 3) 缺失视频 missing
+            dcon.execute(
+                "INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)",
+                (3, "103", "S:1688850000000001_2002", "2002", 1700000030, 23, b"\x00\x01" + ("f" * 32).encode("ascii"), ""),
+            )
+            # 4) 带引用回复的文本消息
+            dcon.execute(
+                "INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)",
+                (4, "104", "S:1688850000000001_2002", "2002", 1700000040, 2, "收到！", ""),
+            )
+            dcon.commit()
+            dcon.close()
+
+            # 构造 session.db 初始会话名 "Z_Old_Name"，随后改名为 "A_New_Name"
+            s_db = os.path.join(dec_dir, "data", "session.db")
+            scon = sqlite3.connect(s_db)
+            scon.execute("CREATE TABLE conversation_table(id TEXT PRIMARY KEY, name TEXT)")
+            scon.execute("INSERT INTO conversation_table VALUES('S:1688850000000001_2002', 'Z_Old_Name')")
+            scon.commit()
+            scon.close()
+
+            archive_db = os.path.join(out_dir, "archive.db")
+            b1 = wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db, max_media_mb=1)
+            st1 = b1.run()
+            # 补一条带 quoted 的记录验证 markdown 导出
+            b1.cur.execute("UPDATE messages SET quoted=? WHERE uid=?", ("原始引用内容", "wecom:S:1688850000000001_2002:svr:104"))
+            b1.close()
+
+            self.assertEqual(st1["media_ok"], 1)
+            self.assertEqual(st1["media_skipped"], 1)
+            self.assertEqual(st1["media_miss"], 1)  # skipped 不重复计入 media_miss
+
+            # 改名为字典序更小的 A_New_Name 后重跑
+            scon = sqlite3.connect(s_db)
+            scon.execute("UPDATE conversation_table SET name='A_New_Name'")
+            scon.commit()
+            scon.close()
+
+            b2 = wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db, max_media_mb=1)
+            b2.run()
+            md_path = os.path.join(out_dir, "chats.md")
+            b2.export_markdown(md_path)
+            b2.close()
+
+            acon = sqlite3.connect(archive_db)
+            # 验证 media 三态与 messages.media_kind
+            media_rows = dict(acon.execute("SELECT uid, status FROM media").fetchall())
+            self.assertEqual(media_rows["wecom:S:1688850000000001_2002:svr:101"], "ok")
+            self.assertEqual(media_rows["wecom:S:1688850000000001_2002:svr:102"], "skipped")
+            self.assertEqual(media_rows["wecom:S:1688850000000001_2002:svr:103"], "missing")
+
+            mkinds = dict(acon.execute("SELECT uid, media_kind FROM messages").fetchall())
+            self.assertEqual(mkinds["wecom:S:1688850000000001_2002:svr:102"], "file")
+            self.assertEqual(mkinds["wecom:S:1688850000000001_2002:svr:103"], "video")
+
+            # 验证会话改名同步 FTS 且不被字典序更大的旧名覆盖
+            sess_name = acon.execute(
+                "SELECT name FROM sessions WHERE talker='S:1688850000000001_2002'"
+            ).fetchone()[0]
+            self.assertEqual(sess_name, "A_New_Name")
+            fts_names = {r[0] for r in acon.execute("SELECT talker_name FROM msg_fts").fetchall()}
+            self.assertEqual(fts_names, {"A_New_Name"})
+            acon.close()
+
+            # 验证 chats.md 包含 quoted
+            with open(md_path, "r", encoding="utf-8") as mf:
+                md_text = mf.read()
+            self.assertIn("（引用：原始引用内容）", md_text)
+
+            # 验证长 uid _uid_tag 不撞名
+            t1 = wecom_builder._uid_tag("wecom:prof:S:1688851111111111_1688859999999999:1")
+            t2 = wecom_builder._uid_tag("wecom:prof:S:1688852222222222_1688859999999999:1")
+            self.assertNotEqual(t1, t2)
+            self.assertEqual(len(t1), 29)  # 8位md5 + '_' + 20位tail
