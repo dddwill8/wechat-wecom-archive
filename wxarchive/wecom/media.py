@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+from pathlib import Path
 import re
 import shutil
 import sqlite3
@@ -214,7 +215,7 @@ class WeComMediaIndex:
     def _load_cache_mapping(self, db_path: str, seen_paths: set) -> None:
         con = None
         try:
-            con = sqlite3.connect("file:%s?mode=ro" % db_path, uri=True)
+            con = sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True)
             rows = con.execute("SELECT key, file_name, file_md5 FROM mapping").fetchall()
         except sqlite3.Error:
             return
