@@ -21,12 +21,13 @@ import datetime
 import json
 import os
 import platform
+import re
 import shutil
 import sqlite3
 import sys
 import tempfile
 import time
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 from . import archive as archive_mod
 from . import keycap, media as media_mod, paths, sqlcipher, viewer
@@ -38,23 +39,44 @@ from .wecom import paths as wecom_paths
 
 # ------------------------------------------------------------------ 工作目录与密钥文件
 
+_HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def _is_safe_single_segment(name: str) -> bool:
+    if not isinstance(name, str) or not name:
+        return False
+    if "\x00" in name or "/" in name or "\\" in name:
+        return False
+    if name in (".", "..") or os.path.isabs(name):
+        return False
+    return True
+
+
+def _clean_term_line(val) -> str:
+    return archive_mod.sanitize_terminal_text(val).replace("\n", " ")
+
+
 def workdir(path: Optional[str]) -> str:
-    base = os.path.abspath(path or os.environ.get("WXARCHIVE_DIR") or "wxarchive_data")
+    raw = path or os.environ.get("WXARCHIVE_DIR") or "wxarchive_data"
+    base = os.path.abspath(os.path.expanduser(raw))
+    archive_mod.ensure_dir_0700(base, chmod_if_existing=False)
     for sub in ("decrypted", "media"):
-        os.makedirs(os.path.join(base, sub), exist_ok=True)
+        archive_mod.ensure_dir_0700(os.path.join(base, sub), chmod_if_existing=True)
     return base
 
 
 def wecom_rootdir(path: Optional[str]) -> str:
-    base = os.path.abspath(path or os.environ.get("WECOM_ARCHIVE_DIR") or "wecom_data")
-    os.makedirs(base, exist_ok=True)
+    raw = path or os.environ.get("WECOM_ARCHIVE_DIR") or "wecom_data"
+    base = os.path.abspath(os.path.expanduser(raw))
+    archive_mod.ensure_dir_0700(base, chmod_if_existing=False)
     return base
 
 
 def wecom_account_dir(root_base: str, vid: str) -> str:
-    adir = os.path.join(root_base, vid)
+    adir = os.path.join(os.path.expanduser(root_base), vid)
+    archive_mod.ensure_dir_0700(adir, chmod_if_existing=False)
     for sub in ("decrypted", "media"):
-        os.makedirs(os.path.join(adir, sub), exist_ok=True)
+        archive_mod.ensure_dir_0700(os.path.join(adir, sub), chmod_if_existing=True)
     return adir
 
 
@@ -62,17 +84,107 @@ def keys_file(base: str) -> str:
     return os.path.join(base, "keys.json")
 
 
+def _backup_corrupt_keys(base: str, raw_bytes: bytes) -> str:
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    base_name = "keys.json.bak.%s" % stamp
+    idx = 0
+    while True:
+        cand = os.path.join(base, base_name if idx == 0 else "%s.%d" % (base_name, idx))
+        try:
+            fd = os.open(cand, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            idx += 1
+            continue
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                fd = -1
+                f.write(raw_bytes)
+                f.flush()
+                os.fsync(f.fileno())
+            return cand
+        except BaseException:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                os.unlink(cand)
+            except OSError:
+                pass
+            raise
+
+
 def load_keys(base: str) -> dict:
     p = keys_file(base)
-    if os.path.exists(p):
+    if os.path.islink(p):
+        raise SystemExit("拒绝读取软链接密钥文件：%s" % p)
+    if os.path.isdir(p):
+        raise SystemExit("密钥路径是目录而非文件：%s" % p)
+    if not os.path.exists(p):
+        return {}
+    try:
         with open(p, encoding="utf-8") as f:
-            return json.load(f)
-    return {}
+            data = json.load(f)
+    except (OSError, ValueError) as exc:
+        print("告警：密钥文件损坏或无法读取（%s）：%s，已忽略缓存。" % (p, exc))
+        return {}
+    if not isinstance(data, dict):
+        print("告警：密钥文件顶层格式异常（%s，期望 JSON 对象），已忽略缓存。" % p)
+        return {}
+    return data
+
+
+def _parse_wx_key_record(rec) -> Optional[Tuple[bytes, int, str]]:
+    """校验个人微信单账号密钥记录；非法时打印中文告警并返回 None。"""
+    if rec is None:
+        return None
+    if not isinstance(rec, dict):
+        print("告警：keys.json 中的账号密钥记录格式异常（非 JSON 对象），已忽略。")
+        return None
+    raw_key = rec.get("db_key")
+    if not raw_key:
+        return None
+    if not isinstance(raw_key, str) or not _HEX64_RE.fullmatch(raw_key):
+        print("告警：keys.json 中的 db_key 非法（需为 64 位十六进制字符串），已忽略。")
+        return None
+    raw_rounds = rec.get("kdf_rounds", 256000)
+    if raw_rounds is None:
+        rounds = 256000
+    elif isinstance(raw_rounds, bool) or not isinstance(raw_rounds, int) or raw_rounds <= 0:
+        print("告警：keys.json 中的 kdf_rounds 非法（%r），已回退默认值 256000。" % (raw_rounds,))
+        rounds = 256000
+    else:
+        rounds = raw_rounds
+    return bytes.fromhex(raw_key), rounds, raw_key
 
 
 def save_keys(base: str, data: dict) -> None:
-    os.makedirs(base, exist_ok=True)
+    archive_mod.ensure_dir_0700(base, chmod_if_existing=False)
     p = keys_file(base)
+    if os.path.islink(p):
+        raise SystemExit("拒绝覆盖软链接密钥文件：%s" % p)
+    if os.path.isdir(p):
+        raise SystemExit("密钥路径是目录，无法写入：%s" % p)
+    if os.path.isfile(p):
+        corrupt_raw: Optional[bytes] = None
+        try:
+            with open(p, "rb") as rf:
+                raw_bytes = rf.read()
+            parsed = json.loads(raw_bytes.decode("utf-8"))
+            if not isinstance(parsed, dict):
+                corrupt_raw = raw_bytes
+        except (OSError, UnicodeDecodeError, ValueError):
+            try:
+                with open(p, "rb") as rf:
+                    corrupt_raw = rf.read()
+            except OSError:
+                corrupt_raw = None
+        if corrupt_raw is not None:
+            bak_path = _backup_corrupt_keys(base, corrupt_raw)
+            print("已将损坏的原密钥文件备份到：%s（权限 600）" % bak_path)
+
     fd, tmp_path = tempfile.mkstemp(dir=base, prefix=".keys-", suffix=".tmp")
     try:
         os.fchmod(fd, 0o600)
@@ -153,11 +265,11 @@ def _wx_doctor(args) -> int:
     acc = paths.pick_account(args.wxid)
     print("\n== 密钥 ==")
     keys = load_keys(base)
-    rec = keys.get(acc.wxid)
-    if rec and rec.get("db_key"):
-        ok = sqlcipher.test_key(acc.message_db, bytes.fromhex(rec["db_key"]),
-                                rec.get("kdf_rounds", 256000))
-        print("  数据库密钥       %s（%s）" % ("有效" if ok else "已失效，需要重新抓", rec["db_key"][:8] + "…"))
+    parsed = _parse_wx_key_record(keys.get(acc.wxid))
+    if parsed is not None:
+        key_bytes, rounds, key_hex = parsed
+        ok = sqlcipher.test_key(acc.message_db, key_bytes, rounds)
+        print("  数据库密钥       %s（%s）" % ("有效" if ok else "已失效，需要重新抓", key_hex[:8] + "…"))
     else:
         print("  数据库密钥       未抓取（运行 `python3 -m wxarchive key`）")
 
@@ -174,16 +286,26 @@ def _wx_doctor(args) -> int:
 
 
 def _print_archive_summary(adb: str, indent: str = "  ") -> None:
+    if os.path.islink(adb):
+        print("%s归档库为软链接，已跳过读取（%s）" % (indent, adb))
+        return
+    if os.path.isdir(adb):
+        print("%s归档库路径异常（是目录而非文件：%s）" % (indent, adb))
+        return
     if os.path.exists(adb):
-        con = sqlite3.connect(adb)
+        con = None
         try:
+            con = sqlite3.connect(adb)
             n = con.execute("select count(*) from messages").fetchone()[0]
             s = con.execute("select count(*) from sessions").fetchone()[0]
             print("%s消息 / 会话      %d / %d" % (indent, n, s))
             for kind, c in con.execute("select kind,count(*) from messages group by kind order by 2 desc"):
                 print("%s    %-8s %d" % (indent, kind, c))
+        except sqlite3.Error as exc:
+            print("%s归档库无法读取（%s）：%s" % (indent, adb, exc))
         finally:
-            con.close()
+            if con is not None:
+                con.close()
     else:
         print("%s还没有归档" % indent)
 
@@ -214,12 +336,11 @@ def _wx_key(args) -> int:
 def _wx_decrypt(args) -> int:
     base = workdir(args.workdir)
     acc = paths.pick_account(args.wxid)
-    rec = load_keys(base).get(acc.wxid, {})
-    if not rec.get("db_key"):
-        print("还没有密钥，先运行：python3 -m wxarchive key")
+    parsed = _parse_wx_key_record(load_keys(base).get(acc.wxid))
+    if parsed is None:
+        print("还没有可用密钥，先运行：python3 -m wxarchive key")
         return 1
-    key = bytes.fromhex(rec["db_key"])
-    rounds = rec.get("kdf_rounds", 256000)
+    key, rounds, _key_hex = parsed
     if not sqlcipher.test_key(acc.message_db, key, rounds):
         print("缓存的密钥失效了（微信可能改过库），请重新抓：python3 -m wxarchive key")
         return 1
@@ -242,14 +363,11 @@ def _wx_export(args) -> int:
         print("媒体密钥派生失败，图片只能保留 .dat 原文件")
 
     adb = os.path.join(base, "archive.db")
-    b = archive_mod.Builder(acc, dec, base, adb, media_key=mk,
-                            max_media_mb=args.max_media_mb)
-    try:
+    with archive_mod.Builder(acc, dec, base, adb, media_key=mk,
+                             max_media_mb=args.max_media_mb) as b:
         st = b.run()
         n = b.export_jsonl(os.path.join(base, "export.jsonl"))
         m = b.export_markdown(os.path.join(base, "chats.md"))
-    finally:
-        b.close()
     html = viewer.build(adb, os.path.join(base, "index.html"), limit=args.viewer_limit)
     print("新增 %d 条，跳过重复 %d 条；媒体命中 %d，缺失 %d，超出体积上限未拷贝 %d"
           % (st["new"], st["dup"], st["media_ok"], st["media_miss"], st["media_skipped"]))
@@ -263,9 +381,16 @@ def _wx_run(args) -> int:
     acc = paths.pick_account(args.wxid)
     print("账号：%s" % acc.wxid)
 
-    rec = load_keys(base).get(acc.wxid, {})
-    key = bytes.fromhex(rec["db_key"]) if rec.get("db_key") else None
-    if not key or not sqlcipher.test_key(acc.message_db, key, rec.get("kdf_rounds", 256000)):
+    parsed = _parse_wx_key_record(load_keys(base).get(acc.wxid))
+    key: Optional[bytes] = None
+    rounds = 256000
+    if parsed is not None:
+        cand_key, cand_rounds, cand_hex = parsed
+        if sqlcipher.test_key(acc.message_db, cand_key, cand_rounds):
+            key, rounds = cand_key, cand_rounds
+            print("复用已保存的密钥（%s…）" % cand_hex[:8])
+
+    if key is None:
         if args.no_capture:
             print("没有可用密钥，且指定了 --no-capture")
             return 1
@@ -281,26 +406,23 @@ def _wx_run(args) -> int:
         keys[acc.wxid] = {"db_key": key.hex(), "kdf_rounds": rounds,
                           "captured_at": time.strftime("%Y-%m-%d %H:%M:%S")}
         save_keys(base, keys)
-    else:
-        print("复用已保存的密钥（%s…）" % rec["db_key"][:8])
 
-    rounds = load_keys(base)[acc.wxid].get("kdf_rounds", 256000)
     print("\n解密数据库…")
     ok, failed = sqlcipher.decrypt_storage(acc.db_storage, os.path.join(base, "decrypted"), key, rounds)
     print("  %d 个库解密成功，%d 个失败" % (ok, len(failed)))
+    if not ok:
+        print("解密失败：没有任何数据库成功解密，已中止后续导出。")
+        return 1
 
     print("\n媒体与入库…")
     mk = media_mod.derive_media_key(acc)
     print("  媒体密钥：%s" % (("code=%d" % mk.code) if mk else "派生失败"))
     adb = os.path.join(base, "archive.db")
-    b = archive_mod.Builder(acc, os.path.join(base, "decrypted"), base, adb,
-                            media_key=mk, max_media_mb=args.max_media_mb)
-    try:
+    with archive_mod.Builder(acc, os.path.join(base, "decrypted"), base, adb,
+                             media_key=mk, max_media_mb=args.max_media_mb) as b:
         st = b.run()
         n = b.export_jsonl(os.path.join(base, "export.jsonl"))
         m = b.export_markdown(os.path.join(base, "chats.md"))
-    finally:
-        b.close()
     html = viewer.build(adb, os.path.join(base, "index.html"), limit=args.viewer_limit)
     print("  新增 %d 条，重复 %d 条；媒体命中 %d，缺失 %d，超限未拷贝 %d"
           % (st["new"], st["dup"], st["media_ok"], st["media_miss"], st["media_skipped"]))
@@ -460,13 +582,10 @@ def _wecom_export_one(acc: wecom_paths.WeComAccount, adir: str, max_media_mb: in
         print("账号 %s 还没有解密后的消息库，先运行 decrypt" % acc.vid)
         return 1
     adb = os.path.join(adir, "archive.db")
-    b = wecom_builder.WeComBuilder(acc, dec, adir, adb, max_media_mb=max_media_mb)
-    try:
+    with wecom_builder.WeComBuilder(acc, dec, adir, adb, max_media_mb=max_media_mb) as b:
         st = b.run()
         n = b.export_jsonl(os.path.join(adir, "export.jsonl"))
         m = b.export_markdown(os.path.join(adir, "chats.md"))
-    finally:
-        b.close()
     html = viewer.build(adb, os.path.join(adir, "index.html"), limit=viewer_limit)
     print("  新增 %d 条，重复 %d 条；附件命中 %d，未缓存 %d，超限未拷贝 %d"
           % (st["new"], st["dup"], st["media_ok"], st["media_miss"], st["media_skipped"]))
@@ -554,36 +673,52 @@ def _resolve_archive_base(args) -> str:
         return workdir(args.workdir)
 
     root_base = wecom_rootdir(args.workdir)
-    # 若用户显式把 -w 指到了具体某个 <vid> 目录（自身已包含 archive.db），直接使用
-    if os.path.isfile(os.path.join(root_base, "archive.db")) and (
+    root_adb = os.path.join(root_base, "archive.db")
+    # 若用户显式把 -w 指到了具体某个 <vid> 目录（自身已包含非软链 archive.db），直接使用
+    if not os.path.islink(root_adb) and os.path.isfile(root_adb) and (
         not args.wxid or os.path.basename(root_base) == args.wxid
     ):
         return root_base
 
     if args.wxid:
+        if not _is_safe_single_segment(args.wxid):
+            raise SystemExit("非法的企业微信账号 ID：%s" % _clean_term_line(args.wxid))
+        cand_dir = os.path.join(root_base, args.wxid)
+        cand_adb = os.path.join(cand_dir, "archive.db")
+        if (
+            not os.path.islink(cand_dir)
+            and os.path.isdir(cand_dir)
+            and not os.path.islink(cand_adb)
+            and os.path.isfile(cand_adb)
+        ):
+            return cand_dir
         acc = wecom_paths.pick_account(args.wxid, prefer_keys=load_keys(root_base))
         return os.path.join(root_base, acc.vid)
 
-    # 未指定 --vid：优先在已生成 archive.db 的子目录中选消息数最多的账号
+    # 未指定 --vid：优先在已生成非软链 archive.db 的真实子目录中选消息数最多的账号
     candidates = []
     for entry in sorted(os.listdir(root_base)):
-        adb = os.path.join(root_base, entry, "archive.db")
-        if os.path.isfile(adb):
-            con = None
-            try:
-                con = sqlite3.connect(adb)
-                cnt = con.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
-            except sqlite3.Error:
-                cnt = 0
-            finally:
-                if con is not None:
-                    con.close()
-            candidates.append((cnt, entry, os.path.join(root_base, entry)))
+        entry_dir = os.path.join(root_base, entry)
+        if os.path.islink(entry_dir) or not os.path.isdir(entry_dir):
+            continue
+        adb = os.path.join(entry_dir, "archive.db")
+        if os.path.islink(adb) or not os.path.isfile(adb):
+            continue
+        con = None
+        try:
+            con = sqlite3.connect(adb)
+            cnt = con.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+        except sqlite3.Error:
+            cnt = 0
+        finally:
+            if con is not None:
+                con.close()
+        candidates.append((cnt, entry, entry_dir))
     if candidates:
         candidates.sort(reverse=True)
         chosen = candidates[0]
         if len(candidates) > 1:
-            print("（提示：当前默认使用企业账号 %s；如需切换可加 --vid <账号ID>）" % chosen[1])
+            print("（提示：当前默认使用企业账号 %s；如需切换可加 --vid <账号ID>）" % _clean_term_line(chosen[1]))
         return chosen[2]
 
     acc = wecom_paths.pick_account(None, prefer_keys=load_keys(root_base))
@@ -617,8 +752,14 @@ def _escape_like(s: str) -> str:
 
 
 def cmd_search(args) -> int:
+    if "\x00" in (args.keyword or ""):
+        print("关键词不能包含非法空字符（NUL）")
+        return 1
     base = _resolve_archive_base(args)
     adb = os.path.join(base, "archive.db")
+    if os.path.isdir(adb):
+        print("归档数据库路径异常（是目录而非文件）：%s" % adb)
+        return 1
     if not os.path.exists(adb):
         hint = "python3 -m wxarchive -p wecom run" if args.platform == "wecom" else "python3 -m wxarchive run"
         print("还没有归档（%s），先运行 %s" % (adb, hint))
@@ -627,24 +768,24 @@ def cmd_search(args) -> int:
     if not kw_stripped:
         print("\n共 0 条")
         return 0
-    con = sqlite3.connect(adb)
-    con.row_factory = sqlite3.Row
+    con = None
     like_pat = "%%%s%%" % _escape_like(kw_stripped)
     like_sql = (
-        "select datetime(ts,'unixepoch','localtime') time, talker_name,"
-        " sender_name, is_self, kind, text, quoted, media_path from messages"
+        "select ts, talker_name, sender_name, is_self, kind, text, quoted, media_path from messages"
         " where (text like ? escape '\\' or quoted like ? escape '\\'"
         " or talker_name like ? escape '\\')"
         " order by ts desc, rowid desc limit ?"
     )
     try:
+        con = sqlite3.connect(adb)
+        con.row_factory = sqlite3.Row
         if len(kw_stripped) < 3:
             rows = con.execute(like_sql, (like_pat, like_pat, like_pat, args.limit)).fetchall()
         else:
             kw = kw_stripped.replace('"', '""')
             fts_sql = (
-                "select datetime(m.ts,'unixepoch','localtime') time, m.talker_name,"
-                " m.sender_name, m.is_self, m.kind, m.text, m.quoted, m.media_path"
+                "select m.ts, m.talker_name, m.sender_name, m.is_self, m.kind,"
+                " m.text, m.quoted, m.media_path"
                 " from msg_fts f join messages m on m.uid = f.uid"
                 " where msg_fts match ? order by m.ts desc, m.rowid desc limit ?"
             )
@@ -652,18 +793,24 @@ def cmd_search(args) -> int:
                 rows = con.execute(fts_sql, ('"%s"' % kw, args.limit)).fetchall()
             except sqlite3.OperationalError:
                 rows = con.execute(like_sql, (like_pat, like_pat, like_pat, args.limit)).fetchall()
+    except sqlite3.Error as exc:
+        print("归档数据库无法读取（%s）：%s" % (adb, exc))
+        return 1
     finally:
-        con.close()
+        if con is not None:
+            con.close()
     for r in rows:
-        who = "我" if r["is_self"] else (r["sender_name"] or "")
+        t_str = archive_mod._safe_fmt_ts(r["ts"], "%Y-%m-%d %H:%M:%S", fallback="未知")
+        tname = _clean_term_line(r["talker_name"] or "")
+        who = "我" if r["is_self"] else _clean_term_line(r["sender_name"] or "")
         text_raw = (r["text"] or "").strip()
         quoted_raw = (r["quoted"] or "").strip()
-        print("[%s] %s · %s：%s" % (r["time"], r["talker_name"], who,
-                                    (r["text"] or "").replace("\n", " ")[:160]))
+        text_out = _clean_term_line(r["text"] or "")[:160]
+        print("[%s] %s · %s：%s" % (t_str, tname, who, text_out))
         if quoted_raw and quoted_raw != text_raw:
-            print("        ↳ 引用：%s" % quoted_raw.replace("\n", " ")[:160])
+            print("        ↳ 引用：%s" % _clean_term_line(quoted_raw)[:160])
         if r["media_path"]:
-            print("        → %s" % r["media_path"])
+            print("        → %s" % _clean_term_line(r["media_path"]))
     print("\n共 %d 条" % len(rows))
     return 0
 
@@ -671,42 +818,71 @@ def cmd_search(args) -> int:
 def cmd_list(args) -> int:
     base = _resolve_archive_base(args)
     adb = os.path.join(base, "archive.db")
+    if os.path.isdir(adb):
+        print("归档数据库路径异常（是目录而非文件）：%s" % adb)
+        return 1
     if not os.path.exists(adb):
         hint = "python3 -m wxarchive -p wecom run" if args.platform == "wecom" else "python3 -m wxarchive run"
         print("还没有归档（%s），先运行 %s" % (adb, hint))
         return 1
-    con = sqlite3.connect(adb)
+    con = None
     try:
-        for talker, name, cnt, first, last in con.execute(
-                "select talker,name,msg_count,first_ts,last_ts from sessions order by last_ts desc"):
-            print("%-28s %-20s %5d 条  %s ~ %s" % (
-                (name or talker)[:26], talker[:20], cnt,
-                time.strftime("%Y-%m-%d", time.localtime(first)),
-                time.strftime("%Y-%m-%d", time.localtime(last))))
+        con = sqlite3.connect(adb)
+        rows = con.execute(
+            "select talker,name,msg_count,first_ts,last_ts from sessions order by last_ts desc"
+        ).fetchall()
+    except sqlite3.Error as exc:
+        print("归档数据库无法读取（%s）：%s" % (adb, exc))
+        return 1
     finally:
-        con.close()
+        if con is not None:
+            con.close()
+    for talker, name, cnt, first, last in rows:
+        tk_s = _clean_term_line(talker or "")
+        nm_s = _clean_term_line(name or talker or "")
+        print("%-28s %-20s %5d 条  %s ~ %s" % (
+            nm_s[:26], tk_s[:20], int(cnt or 0),
+            archive_mod._safe_fmt_ts(first, "%Y-%m-%d", fallback="未知"),
+            archive_mod._safe_fmt_ts(last, "%Y-%m-%d", fallback="未知")))
     return 0
 
 
 def cmd_md(args) -> int:
+    if args.talker and "\x00" in args.talker:
+        print("会话筛选条件不能包含非法空字符（NUL）")
+        return 1
+    if args.keyword and "\x00" in args.keyword:
+        print("关键词不能包含非法空字符（NUL）")
+        return 1
     base = _resolve_archive_base(args)
     adb = os.path.join(base, "archive.db")
+    if os.path.isdir(adb):
+        print("归档数据库路径异常（是目录而非文件）：%s" % adb)
+        return 1
     if not os.path.exists(adb):
         hint = "python3 -m wxarchive -p wecom run" if args.platform == "wecom" else "python3 -m wxarchive run"
         print("还没有归档（%s），先运行 %s" % (adb, hint))
         return 1
-    out = args.out
+    out = os.path.expanduser(args.out) if args.out else ""
     if not out:
-        tag = (args.talker or "all").replace("/", "_")[:24]
-        out = os.path.join(base, "md_exports", "%s_%s" % (tag, time.strftime("%Y%m%d_%H%M%S")))
-    res = archive_mod.export_segment_markdown(
-        adb, base, out,
-        talker=args.talker,
-        date_from=args.date_from,
-        date_to=args.date_to,
-        keyword=args.keyword,
-        copy_media=not args.no_copy_media,
-    )
+        tag = archive_mod._safe_name(args.talker or "all", limit=24)
+        md_root = os.path.join(base, "md_exports")
+        archive_mod.ensure_dir_0700(md_root, chmod_if_existing=True)
+        out = os.path.join(md_root, "%s_%s" % (tag, time.strftime("%Y%m%d_%H%M%S")))
+    try:
+        res = archive_mod.export_segment_markdown(
+            adb, base, out,
+            talker=args.talker,
+            date_from=args.date_from,
+            date_to=args.date_to,
+            keyword=args.keyword,
+            copy_media=not args.no_copy_media,
+        )
+    except SystemExit as exc:
+        if isinstance(exc.code, str):
+            print(exc.code)
+            return 1
+        raise
     print("导出成功：%s（%d 条消息，%d 个媒体文件）" % (res["md"], res["messages"], res["media"]))
     if res["media_dir"]:
         print("媒体目录：%s" % res["media_dir"])
@@ -714,6 +890,26 @@ def cmd_md(args) -> int:
 
 
 # ------------------------------------------------------------------ 参数构建
+
+def _positive_int(val: str) -> int:
+    try:
+        n = int(val)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("需要正整数，收到：%r" % (val,)) from exc
+    if n < 1:
+        raise argparse.ArgumentTypeError("参数值必须 >= 1，收到：%d" % n)
+    return n
+
+
+def _non_negative_int(val: str) -> int:
+    try:
+        n = int(val)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("需要非负整数，收到：%r" % (val,)) from exc
+    if n < 0:
+        raise argparse.ArgumentTypeError("参数值必须 >= 0，收到：%d" % n)
+    return n
+
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
@@ -750,7 +946,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("search", help="中文全文检索")
     sp.add_argument("keyword")
-    sp.add_argument("--limit", type=int, default=30)
+    sp.add_argument("--limit", type=_positive_int, default=30)
     sp.set_defaults(func=cmd_search)
 
     sp = sub.add_parser("md", help="按会话/时间段导出带图片与媒体的 Markdown")
@@ -765,9 +961,9 @@ def build_parser() -> argparse.ArgumentParser:
     # run/key 的额外参数
     for name in ("run", "key"):
         sp = sub.choices[name]
-        sp.add_argument("--seconds", type=int, default=45, help="断点等待秒数（个人微信抓密钥用）")
+        sp.add_argument("--seconds", type=_positive_int, default=45, help="断点等待秒数（个人微信抓密钥用）")
         sp.add_argument("--no-restart", action="store_true", help="不重启客户端")
-        sp.add_argument("--max-dump-mb", type=int, default=1536,
+        sp.add_argument("--max-dump-mb", type=_non_negative_int, default=1536,
                         help="（企业微信）内存导出累计体积上限 MB，0 表示不限（默认 1536）")
     sub.choices["run"].add_argument(
         "--no-capture", action="store_true", help="不提取新密钥，仅复用 keys.json 中的缓存",
@@ -779,11 +975,11 @@ def build_parser() -> argparse.ArgumentParser:
     for name in ("run", "export"):
         sp = sub.choices[name]
         sp.add_argument(
-            "--max-media-mb", type=int, default=50,
-            help="单个文件/视频超过该体积只记路径不拷贝（默认 50MB）",
+            "--max-media-mb", type=_non_negative_int, default=50,
+            help="单个文件/视频超过该体积只记路径不拷贝，0 表示不限（默认 50MB）",
         )
         sp.add_argument(
-            "--viewer-limit", type=int, default=0,
+            "--viewer-limit", type=_non_negative_int, default=0,
             help="离线 HTML 浏览界面最多嵌入的消息条数，0 表示导出全部（默认 0）",
         )
     return p

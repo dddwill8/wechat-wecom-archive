@@ -13,6 +13,7 @@ import sqlite3
 from typing import Dict
 from urllib.parse import quote
 
+from . import archive as archive_mod
 from .media import normalize_ts
 
 MAX_MESSAGES = 0      # 0 表示导出全部消息；前端按会话/时间过滤并分批渲染
@@ -1242,11 +1243,12 @@ renderSessions(); renderStream();
 
 
 def build(archive_db: str, out_html: str, limit: int = MAX_MESSAGES) -> str:
+    archive_db = os.path.expanduser(archive_db)
+    out_html = os.path.expanduser(out_html)
     base_dir = os.path.dirname(os.path.abspath(out_html))
     data = collect(archive_db, limit, base_dir=base_dir)
     payload = json.dumps(data, ensure_ascii=False).replace("<", "\\u003c")
     page = HTML.replace("__DATA__", payload)
-    os.makedirs(os.path.dirname(out_html) or ".", exist_ok=True)
-    with open(out_html, "w", encoding="utf-8") as f:
+    with archive_mod.atomic_write_file(out_html, mode=0o600) as f:
         f.write(page)
     return out_html
