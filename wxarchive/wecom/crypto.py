@@ -12,25 +12,136 @@
 """
 from __future__ import annotations
 
+import ctypes
+import errno
 import hashlib
 import os
+import secrets
+import shutil
 import sqlite3
+import stat
 import struct
+import sys
+import tempfile
 import warnings
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import BinaryIO, Dict, List, Optional, Tuple
 
 from Crypto.Cipher import AES
 
 PAGE_SIZE = 4096
 SQLITE_HDR = b"SQLite format 3\x00"
 KEY_TAG = b"sAlT"
+_WAL_VERSION = 3007000
+_MAX_WAL_PAGES = 0x7FFFFFFE
 
 _IV_CACHE: Dict[int, bytes] = {}
 
 
 def is_plain_sqlite(page: bytes) -> bool:
     return page.startswith(SQLITE_HDR)
+
+
+def _plain_sqlite_page_size(header: bytes) -> Optional[int]:
+    """解析明文 SQLite 100 字节文件头中的合法页大小（512..65536 的 2 的幂）。"""
+    if len(header) < 100 or not is_plain_sqlite(header):
+        return None
+    ps = int.from_bytes(header[16:18], "big")
+    if ps == 1:
+        ps = 65536
+    if 512 <= ps <= 65536 and (ps & (ps - 1)) == 0:
+        return ps
+    return None
+
+
+def _open_regular_readonly(path: str) -> Tuple[BinaryIO, os.stat_result]:
+    """以 O_RDONLY | O_NOFOLLOW 打开普通文件，拦截软链并消除 isfile->open TOCTOU。"""
+    if os.path.islink(path):
+        raise OSError(errno.ELOOP, "拒绝读取符号链接", path)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    f: Optional[BinaryIO] = None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "目标不是普通文件", path)
+        f = os.fdopen(fd, "rb")
+    except BaseException:
+        if f is None:
+            os.close(fd)
+        raise
+    return f, st
+
+
+def _stat_sig(st: os.stat_result) -> Tuple[int, int, int]:
+    return (st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def _unlink_quiet(path: Optional[str]) -> None:
+    if path:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def _create_private_tmp(
+    dst_dir: str,
+    prefix: str,
+    suffix: str = ".tmp",
+) -> Tuple[BinaryIO, str]:
+    """在目标同目录创建独占 0o600 临时文件。"""
+    os.makedirs(dst_dir, mode=0o700, exist_ok=True)
+    tf = tempfile.NamedTemporaryFile(
+        mode="w+b",
+        dir=dst_dir,
+        prefix=prefix,
+        suffix=suffix,
+        delete=False,
+    )
+    try:
+        os.chmod(tf.name, 0o600)
+    except BaseException:
+        tf.close()
+        _unlink_quiet(tf.name)
+        raise
+    return tf, tf.name
+
+
+def _try_macos_clonefile(src: str, dst: str) -> bool:
+    if sys.platform != "darwin":
+        return False
+    try:
+        libc = ctypes.CDLL(None)
+        clonefile_fn = getattr(libc, "clonefile", None)
+        if clonefile_fn is None:
+            return False
+        clonefile_fn.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32]
+        clonefile_fn.restype = ctypes.c_int
+        return int(clonefile_fn(os.fsencode(src), os.fsencode(dst), 0)) == 0
+    except (OSError, AttributeError):
+        return False
+
+
+def _clone_to_private_tmp(src_path: str, dst_dir: str, prefix: str) -> str:
+    """在 dst_dir 创建独占 0o600 临时副本：macOS 优先 APFS clonefile CoW，失败回退流式拷贝。"""
+    if sys.platform == "darwin":
+        candidate = os.path.join(dst_dir, "%s%s.wal.tmp" % (prefix, secrets.token_hex(8)))
+        if _try_macos_clonefile(src_path, candidate):
+            try:
+                os.chmod(candidate, 0o600)
+            except BaseException:
+                _unlink_quiet(candidate)
+                raise
+            return candidate
+    tf, tmp_path = _create_private_tmp(dst_dir, prefix=prefix, suffix=".wal.tmp")
+    try:
+        with tf, open(src_path, "rb") as sf:
+            shutil.copyfileobj(sf, tf, length=1024 * 1024)
+    except BaseException:
+        _unlink_quiet(tmp_path)
+        raise
+    return tmp_path
 
 
 def has_wecom_shape(page: bytes) -> bool:
@@ -62,9 +173,18 @@ def _lcg_step(val: int) -> int:
     return val if val >= 0 else val + 2147483399
 
 
+def _validate_page_no(page_no: int) -> None:
+    if (
+        not isinstance(page_no, int)
+        or isinstance(page_no, bool)
+        or page_no < 1
+        or page_no > 0xFFFFFFFF
+    ):
+        raise ValueError("page_no 必须在 1..0xFFFFFFFF 之间，实际为 %r" % (page_no,))
+
+
 def page_iv(page_no: int) -> bytes:
-    if page_no < 1:
-        raise ValueError("page_no 必须从 1 开始")
+    _validate_page_no(page_no)
     hit = _IV_CACHE.get(page_no)
     if hit is not None:
         return hit
@@ -82,17 +202,18 @@ def page_iv(page_no: int) -> bytes:
 def page_key(raw_key: bytes, page_no: int) -> bytes:
     if len(raw_key) != 16:
         raise ValueError("企业微信 raw_key 必须恰好 16 字节")
+    _validate_page_no(page_no)
     return hashlib.md5(raw_key + struct.pack("<I", page_no) + KEY_TAG).digest()
 
 
 def decrypt_page(raw_key: bytes, page: bytes, page_no: int) -> bytes:
-    if len(page) < PAGE_SIZE:
-        page = page + b"\x00" * (PAGE_SIZE - len(page))
-    elif len(page) > PAGE_SIZE:
-        page = page[:PAGE_SIZE]
+    if len(page) != PAGE_SIZE:
+        raise ValueError("加密页长度必须是 %d，实际为 %d" % (PAGE_SIZE, len(page)))
 
     cipher = AES.new(page_key(raw_key, page_no), AES.MODE_CBC, page_iv(page_no))
-    if page_no == 1 and has_wecom_shape(page):
+    if page_no == 1:
+        if not has_wecom_shape(page):
+            raise ValueError("第 1 页缺少合法的企业微信页头特征")
         frag = page[16:24]
         tail = cipher.decrypt(page[8:16] + page[24:])
         if tail[:8] != frag:
@@ -134,10 +255,11 @@ def verify_key_bytes(raw_key: bytes, page1: bytes) -> bool:
 
 
 def test_key(db_path: str, raw_key: bytes) -> bool:
-    if not db_path or not os.path.isfile(db_path) or len(raw_key) != 16:
+    if not db_path or len(raw_key) != 16:
         return False
     try:
-        with open(db_path, "rb") as f:
+        f, _ = _open_regular_readonly(db_path)
+        with f:
             page1 = f.read(PAGE_SIZE)
     except OSError:
         return False
@@ -154,50 +276,6 @@ def _wal_checksum(data: bytes, big_endian_words: bool,
     return s1, s2
 
 
-def _wal_committed_frames(wal: bytes) -> List[Tuple[int, int, bytes]]:
-    """解析 WAL 日志，仅返回截至最后一次已提交事务（commit > 0）的全部有效帧。"""
-    if len(wal) < 32:
-        return []
-    magic = int.from_bytes(wal[:4], "big")
-    if magic not in (0x377F0682, 0x377F0683):
-        return []
-    big_endian_words = magic == 0x377F0683
-    ps = int.from_bytes(wal[8:12], "big")
-    if ps == 1:
-        ps = 65536
-    if ps != PAGE_SIZE:
-        return []
-
-    s1, s2 = _wal_checksum(wal[:24], big_endian_words)
-    if (s1, s2) != struct.unpack(">II", wal[24:32]):
-        return []
-
-    salt = wal[16:24]
-    frame_sz = 24 + PAGE_SIZE
-    frames: List[Tuple[int, int, bytes]] = []
-    off = 32
-    n = len(wal)
-    while off + frame_sz <= n:
-        hdr = wal[off:off + 24]
-        pgno = int.from_bytes(hdr[:4], "big")
-        commit = int.from_bytes(hdr[4:8], "big")
-        if pgno < 1 or hdr[8:16] != salt:
-            break
-        frame_page = wal[off + 24:off + frame_sz]
-        s1, s2 = _wal_checksum(hdr[:8], big_endian_words, s1, s2)
-        s1, s2 = _wal_checksum(frame_page, big_endian_words, s1, s2)
-        if (s1, s2) != struct.unpack(">II", hdr[16:24]):
-            break
-        frames.append((pgno, commit, frame_page))
-        off += frame_sz
-
-    last_commit_idx = -1
-    for idx, (_pg, commit, _data) in enumerate(frames):
-        if commit > 0:
-            last_commit_idx = idx
-    return frames[:last_commit_idx + 1] if last_commit_idx >= 0 else []
-
-
 def _sqlite_quick_check(db_path: str) -> None:
     """只读执行 PRAGMA quick_check(1)，未返回 [('ok',)] 或抛出 sqlite3.Error 时报错。"""
     uri = Path(db_path).resolve().as_uri() + "?immutable=1"
@@ -212,45 +290,63 @@ def _sqlite_quick_check(db_path: str) -> None:
 
 def _apply_wal_streaming(
     src: str,
-    tmp_dst: str,
+    tmp_main: str,
     fmt: str,
     raw_key: Optional[bytes],
-) -> int:
-    """基于同一文件句柄双遍流式扫描并应用 WAL，异常或 quick_check 失败时告警并完整回滚。"""
-    wal_path = src + "-wal"
-    if not os.path.isfile(wal_path):
-        return 0
+    db_page_size: int = PAGE_SIZE,
+) -> Tuple[Optional[str], int]:
+    """基于同一文件句柄双遍流式扫描并应用 WAL。
 
-    orig_size = os.path.getsize(tmp_dst)
-    orig_pages = orig_size // PAGE_SIZE
-    backup: Dict[int, Optional[bytes]] = {}
+    成功时返回 ``(tmp_wal, wal_applied)``（调用方负责发布 ``tmp_wal`` 并删除 ``tmp_main``）；
+    无 WAL / 0 B WAL / 无已提交帧时静默返回 ``(None, 0)``；
+    异常、超界、页头失配或 quick_check 失败时清理 ``tmp_wal``、告警并返回 ``(None, 0)``。
+    """
+    wal_path = src + "-wal"
+    tmp_wal: Optional[str] = None
     wal_applied = 0
 
     try:
-        with open(wal_path, "rb") as wf:
-            # 第一遍：仅流式校验 WAL 头与每帧元数据，定位最后一次 commit > 0 的帧边界
+        if os.path.islink(wal_path):
+            raise OSError(errno.ELOOP, "拒绝读取 WAL 符号链接", wal_path)
+        try:
+            wf, _ = _open_regular_readonly(wal_path)
+        except FileNotFoundError:
+            return None, 0
+
+        with wf:
+            # 第一遍：流式严检 WAL 头与每帧元数据，定位最后一次 commit > 0 的帧边界
             hdr = wf.read(32)
+            if len(hdr) == 0:
+                return None, 0
             if len(hdr) < 32:
-                return 0
+                raise ValueError("WAL 头截断: 仅 %d 字节" % len(hdr))
+
             magic = int.from_bytes(hdr[:4], "big")
             if magic not in (0x377F0682, 0x377F0683):
-                return 0
+                raise ValueError("WAL magic 非法: 0x%08x" % magic)
+            ver = int.from_bytes(hdr[4:8], "big")
+            if ver != _WAL_VERSION:
+                raise ValueError("WAL 版本不支持: %d" % ver)
             big_endian_words = magic == 0x377F0683
             ps = int.from_bytes(hdr[8:12], "big")
             if ps == 1:
                 ps = 65536
-            if ps != PAGE_SIZE:
-                return 0
+            if ps != db_page_size:
+                raise ValueError("WAL 页大小与主库不匹配: wal=%d, db=%d" % (ps, db_page_size))
 
             hdr_s1, hdr_s2 = _wal_checksum(hdr[:24], big_endian_words)
             if (hdr_s1, hdr_s2) != struct.unpack(">II", hdr[24:32]):
-                return 0
+                raise ValueError("WAL 头校验和失配")
 
             salt = hdr[16:24]
-            frame_sz = 24 + PAGE_SIZE
+            frame_sz = 24 + db_page_size
             s1, s2 = hdr_s1, hdr_s2
             last_commit_idx = -1
             frame_idx = 0
+            running_max_pgno = 0
+            running_max_commit = 0
+            committed_max_pgno = 0
+            committed_max_commit = 0
             while True:
                 chunk = wf.read(frame_sz)
                 if len(chunk) < frame_sz:
@@ -265,27 +361,59 @@ def _apply_wal_streaming(
                 s1, s2 = _wal_checksum(fpage, big_endian_words, s1, s2)
                 if (s1, s2) != struct.unpack(">II", fhdr[16:24]):
                     break
+                if pgno > running_max_pgno:
+                    running_max_pgno = pgno
+                if commit > running_max_commit:
+                    running_max_commit = commit
                 if commit > 0:
                     last_commit_idx = frame_idx
+                    committed_max_pgno = running_max_pgno
+                    committed_max_commit = running_max_commit
                 frame_idx += 1
 
             if last_commit_idx < 0:
-                return 0
+                return None, 0
 
-            # 第二遍：同一句柄 seek(32) 重算累积校验和并逐帧解密覆写 tmp_dst
+            # 第一层上界校验（写盘前拦截恶意/损坏大页号与伪造 commit）
+            orig_size = os.path.getsize(tmp_main)
+            orig_pages = orig_size // db_page_size
+            committed_frames = last_commit_idx + 1
+            max_allowed = min(_MAX_WAL_PAGES, orig_pages + committed_frames + 1)
+            if not (1 <= committed_max_pgno <= max_allowed):
+                raise ValueError(
+                    "WAL 帧页号超界: max_pgno=%d > max_allowed=%d"
+                    % (committed_max_pgno, max_allowed)
+                )
+            if not (1 <= committed_max_commit <= max_allowed):
+                raise ValueError(
+                    "WAL 提交页数超界: max_commit=%d > max_allowed=%d"
+                    % (committed_max_commit, max_allowed)
+                )
+
+            # 创建同目录独立 0o600 副本 tmp_wal（O(1) 内存磁盘回滚）
+            dst_dir = os.path.dirname(tmp_main) or "."
+            tmp_wal = _clone_to_private_tmp(
+                tmp_main,
+                dst_dir,
+                prefix=".%s." % os.path.basename(tmp_main),
+            )
+
+            # 第二遍：同一句柄 seek(32) 重算累积校验和并逐帧解密/覆写 tmp_wal
             wf.seek(32)
             s1, s2 = hdr_s1, hdr_s2
-            final_pages: Optional[int] = None
-            with open(tmp_dst, "r+b") as out_f:
-                for idx in range(last_commit_idx + 1):
+            final_pages = 0
+            with open(tmp_wal, "r+b") as out_f:
+                for idx in range(committed_frames):
                     chunk = wf.read(frame_sz)
                     if len(chunk) < frame_sz:
                         raise ValueError("WAL 第二遍读取第 %d 帧时长度不足" % idx)
                     fhdr = chunk[:24]
                     pgno = int.from_bytes(fhdr[:4], "big")
                     commit = int.from_bytes(fhdr[4:8], "big")
-                    if pgno < 1 or fhdr[8:16] != salt:
-                        raise ValueError("WAL 第二遍第 %d 帧 salt 或页号失配" % idx)
+                    if pgno < 1 or pgno > max_allowed or fhdr[8:16] != salt:
+                        raise ValueError("WAL 第二遍第 %d 帧 salt 或页号非法" % idx)
+                    if commit > max_allowed:
+                        raise ValueError("WAL 第二遍第 %d 帧 commit 超界" % idx)
                     fpage = chunk[24:]
                     s1, s2 = _wal_checksum(fhdr[:8], big_endian_words, s1, s2)
                     s1, s2 = _wal_checksum(fpage, big_endian_words, s1, s2)
@@ -293,42 +421,40 @@ def _apply_wal_streaming(
                         raise ValueError("WAL 第二遍第 %d 帧校验和失配" % idx)
 
                     plain = fpage if fmt == "sqlite" else decrypt_page(raw_key, fpage, pgno)  # type: ignore[arg-type]
-                    if pgno not in backup:
-                        if pgno <= orig_pages:
-                            out_f.seek((pgno - 1) * PAGE_SIZE)
-                            backup[pgno] = out_f.read(PAGE_SIZE)
-                        else:
-                            backup[pgno] = None
-                    out_f.seek((pgno - 1) * PAGE_SIZE)
+                    out_f.seek((pgno - 1) * db_page_size)
                     out_f.write(plain)
                     wal_applied += 1
                     if commit > 0:
                         final_pages = commit
 
-                if final_pages is not None and final_pages > 0:
-                    target_len = final_pages * PAGE_SIZE
-                    if target_len < orig_size:
-                        for pno in range(final_pages + 1, orig_pages + 1):
-                            if pno not in backup:
-                                out_f.seek((pno - 1) * PAGE_SIZE)
-                                backup[pno] = out_f.read(PAGE_SIZE)
-                    out_f.truncate(target_len)
+                if final_pages <= 0:
+                    raise ValueError("WAL 第二遍未观测到有效 commit 帧")
+                out_f.truncate(final_pages * db_page_size)
 
-        _sqlite_quick_check(tmp_dst)
-        return wal_applied
+                # 第二层页头 db_size 核验
+                out_f.seek(0)
+                p1_hdr = out_f.read(100)
+                if len(p1_hdr) < 100:
+                    raise ValueError("WAL 合并后第 1 页头部不完整")
+                change_counter = int.from_bytes(p1_hdr[24:28], "big")
+                in_header_db_size = int.from_bytes(p1_hdr[28:32], "big")
+                version_valid_for = int.from_bytes(p1_hdr[92:96], "big")
+                if in_header_db_size > 0 and change_counter == version_valid_for:
+                    if final_pages != in_header_db_size:
+                        raise ValueError(
+                            "WAL commit 页数 (%d) 与 Page 1 头 db_size (%d) 失配"
+                            % (final_pages, in_header_db_size)
+                        )
+
+        _sqlite_quick_check(tmp_wal)
+        return tmp_wal, wal_applied
     except Exception as exc:  # noqa: BLE001
+        _unlink_quiet(tmp_wal)
         warnings.warn(
             "企业微信 WAL 离线合并失败，已回退为主库解密结果 (%s): %s" % (src, exc),
             stacklevel=2,
         )
-        if backup or (os.path.exists(tmp_dst) and os.path.getsize(tmp_dst) != orig_size):
-            with open(tmp_dst, "r+b") as out_f:
-                out_f.truncate(orig_size)
-                for pgno, orig_bytes in backup.items():
-                    if orig_bytes is not None:
-                        out_f.seek((pgno - 1) * PAGE_SIZE)
-                        out_f.write(orig_bytes)
-        return 0
+        return None, 0
 
 
 def decrypt_file(src: str, dst: str, raw_key: Optional[bytes],
@@ -337,58 +463,129 @@ def decrypt_file(src: str, dst: str, raw_key: Optional[bytes],
 
     返回 ``(状态码, 合并的 WAL 帧数)``，状态码为 ``ok`` / ``plain`` / ``skip`` / ``badkey`` / ``err:*``。
     """
+    tmp_main: Optional[str] = None
+    tmp_wal: Optional[str] = None
+    max_retries = 2 if apply_wal else 0
+    dst_dir = os.path.dirname(dst) or "."
+    tmp_prefix = ".%s." % (os.path.basename(dst) or "db")
+
     try:
-        src_f = open(src, "rb")
-    except OSError as exc:
-        return "err:%s" % exc, 0
+        fmt = ""
+        wal_applied = 0
+        for attempt in range(max_retries + 1):
+            _unlink_quiet(tmp_wal)
+            tmp_wal = None
+            _unlink_quiet(tmp_main)
+            tmp_main = None
+            wal_applied = 0
 
-    tmp_dst = dst + ".tmp"
-    wal_applied = 0
-    try:
-        with src_f:
-            first_page = src_f.read(PAGE_SIZE)
-            if len(first_page) < PAGE_SIZE:
-                return "skip", 0
+            src_f, src_st = _open_regular_readonly(src)
+            sig_open = _stat_sig(src_st)
+            with src_f:
+                first_chunk = src_f.read(PAGE_SIZE)
+                if is_plain_sqlite(first_chunk):
+                    db_page_size = _plain_sqlite_page_size(first_chunk)
+                    if db_page_size is None:
+                        if len(first_chunk) < 100:
+                            return "skip", 0
+                        return "err:corrupt:invalid sqlite page size", 0
+                    fmt = "sqlite"
+                    if src_st.st_size < db_page_size or (src_st.st_size % db_page_size) != 0:
+                        return "err:truncated_page", 0
+                    out_f, tmp_main = _create_private_tmp(dst_dir, prefix=tmp_prefix)
+                    with out_f:
+                        out_f.write(first_chunk)
+                        total_written = len(first_chunk)
+                        while True:
+                            chunk = src_f.read(65536)
+                            if not chunk:
+                                break
+                            out_f.write(chunk)
+                            total_written += len(chunk)
+                    if total_written < db_page_size or (total_written % db_page_size) != 0:
+                        return "err:truncated_page", 0
+                else:
+                    if len(first_chunk) < PAGE_SIZE:
+                        return "skip", 0
+                    fmt = database_format(first_chunk)
+                    if fmt == "unknown":
+                        return "skip", 0
+                    db_page_size = PAGE_SIZE
+                    if not raw_key or len(raw_key) != 16 or not verify_key_bytes(raw_key, first_chunk):
+                        return "badkey", 0
+                    out_f, tmp_main = _create_private_tmp(dst_dir, prefix=tmp_prefix)
+                    with out_f:
+                        plain1 = decrypt_page(raw_key, first_chunk, 1)
+                        out_f.write(plain1)
+                        page_no = 2
+                        while True:
+                            chunk = src_f.read(PAGE_SIZE)
+                            if not chunk:
+                                break
+                            if len(chunk) < PAGE_SIZE:
+                                return "err:truncated_page_%d" % page_no, 0
+                            plain = decrypt_page(raw_key, chunk, page_no)
+                            out_f.write(plain)
+                            page_no += 1
 
-            fmt = database_format(first_page)
-            if fmt == "unknown":
-                return "skip", 0
-            if fmt == "wecom-aes128":
-                if not raw_key or len(raw_key) != 16 or not verify_key_bytes(raw_key, first_page):
-                    return "badkey", 0
+            if not apply_wal:
+                break
 
-            os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
-            with open(tmp_dst, "w+b") as out_f:
-                plain1 = first_page if fmt == "sqlite" else decrypt_page(raw_key, first_page, 1)  # type: ignore[arg-type]
-                out_f.write(plain1)
-                page_no = 2
-                while True:
-                    chunk = src_f.read(PAGE_SIZE)
-                    if not chunk:
-                        break
-                    if len(chunk) < PAGE_SIZE:
-                        chunk = chunk + b"\x00" * (PAGE_SIZE - len(chunk))
-                    plain = chunk if fmt == "sqlite" else decrypt_page(raw_key, chunk, page_no)  # type: ignore[arg-type]
-                    out_f.write(plain)
-                    page_no += 1
+            try:
+                sig_before = _stat_sig(os.stat(src, follow_symlinks=False))
+            except OSError:
+                sig_before = None
 
-        if apply_wal:
-            wal_applied = _apply_wal_streaming(src, tmp_dst, fmt, raw_key)
+            if sig_before != sig_open:
+                if attempt < max_retries:
+                    continue
+                warnings.warn(
+                    "企业微信主库在 WAL 合并前持续变动，已放弃 WAL 合并并回退主库 (%s)" % src,
+                    stacklevel=2,
+                )
+                wal_applied = 0
+                break
 
+            tmp_wal, wal_applied = _apply_wal_streaming(src, tmp_main, fmt, raw_key, db_page_size)
+
+            try:
+                sig_after = _stat_sig(os.stat(src, follow_symlinks=False))
+            except OSError:
+                sig_after = None
+
+            if sig_after != sig_open:
+                _unlink_quiet(tmp_wal)
+                tmp_wal = None
+                if attempt < max_retries:
+                    continue
+                warnings.warn(
+                    "企业微信主库在 WAL 合并期间持续变动，已放弃 WAL 合并并回退主库 (%s)" % src,
+                    stacklevel=2,
+                )
+                wal_applied = 0
+                break
+
+            if tmp_wal is not None:
+                _unlink_quiet(tmp_main)
+                tmp_main = tmp_wal
+                tmp_wal = None
+            break
+
+        assert tmp_main is not None
         if wal_applied == 0:
             try:
-                _sqlite_quick_check(tmp_dst)
+                _sqlite_quick_check(tmp_main)
             except (sqlite3.Error, ValueError) as exc:
                 return "err:corrupt:%s" % exc, 0
 
-        os.replace(tmp_dst, dst)
+        os.replace(tmp_main, dst)
+        tmp_main = None
         return ("plain" if fmt == "sqlite" else "ok"), wal_applied
+    except (OSError, ValueError) as exc:
+        return "err:%s" % exc, 0
     finally:
-        if os.path.exists(tmp_dst):
-            try:
-                os.unlink(tmp_dst)
-            except OSError:
-                pass
+        _unlink_quiet(tmp_wal)
+        _unlink_quiet(tmp_main)
 
 
 def extract_candidate_keys(rec: Optional[Dict]) -> List[bytes]:
@@ -458,23 +655,36 @@ def decrypt_account(account, out_dir: str, rec: Optional[Dict],
 
     for src, dst in tasks:
         rel_label = os.path.relpath(dst, out_dir)
+        if os.path.islink(src):
+            continue
         try:
-            with open(src, "rb") as f:
+            f, _ = _open_regular_readonly(src)
+            with f:
                 head = f.read(PAGE_SIZE)
         except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                continue
             failed.append((rel_label, f"err:{exc}"))
             continue
-        if len(head) < PAGE_SIZE:
-            continue
-        fmt = database_format(head)
+
+        plain_ps = _plain_sqlite_page_size(head)
+        if plain_ps is not None:
+            fmt = "sqlite"
+        else:
+            if len(head) < PAGE_SIZE:
+                continue
+            fmt = database_format(head)
+
         key = None
         if fmt == "wecom-aes128":
-            key = match_key_for_db(src, cands)
+            key = next((kb for kb in cands if verify_key_bytes(kb, head)), None)
             if not key:
                 failed.append((rel_label, "badkey"))
                 if verbose:
                     print("  FAIL %-44s 缺少匹配密钥" % rel_label)
                 continue
+        elif fmt == "unknown":
+            continue
 
         status, wal_n = decrypt_file(src, dst, key, apply_wal=True)
         if status in ("ok", "plain"):
