@@ -191,7 +191,48 @@ def decrypt_dat(path: str, key: Optional[MediaKey] = None) -> Tuple[bytes, str]:
     return data, detect_ext(data)
 
 
-def wxgf_to_image(data: bytes, out_path_noext: str) -> Optional[str]:
+def _is_safe_regular_file(path: str, root_dir: str) -> bool:
+    """校验 path 为 root_dir 内部（不含任何软链接跳板）的常规文件。"""
+    if not path or not root_dir or "\x00" in path or "\x00" in root_dir:
+        return False
+    if not os.path.isdir(root_dir):
+        return False
+    if os.path.islink(path):
+        return False
+    real_root = os.path.realpath(root_dir)
+    abs_root = os.path.abspath(root_dir)
+    abs_path = os.path.abspath(path)
+    try:
+        rel = os.path.relpath(abs_path, abs_root)
+    except ValueError:
+        return False
+    if rel == "." or rel == ".." or rel.startswith(".." + os.sep):
+        # 兼容 macOS /var -> /private/var 系统父级软链接：root_dir 未解引用而 path 已是 realpath
+        try:
+            rel_real = os.path.relpath(abs_path, real_root)
+        except ValueError:
+            return False
+        if rel_real == "." or rel_real == ".." or rel_real.startswith(".." + os.sep):
+            return False
+        cur = real_root
+        parts = rel_real.split(os.sep)
+    else:
+        cur = abs_root
+        parts = rel.split(os.sep)
+    for part in parts:
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            return False
+    real_path = os.path.realpath(abs_path)
+    try:
+        if os.path.commonpath([real_root, real_path]) != real_root:
+            return False
+    except ValueError:
+        return False
+    return os.path.isfile(real_path)
+
+
+def wxgf_to_image(data: bytes, out_path_noext: str, timeout: int = 15) -> Optional[str]:
     """wxgf 是微信自研容器，里面是 HEVC。有 ffmpeg 就抽首帧。"""
     if shutil.which("ffmpeg") is None:
         return None
@@ -199,14 +240,32 @@ def wxgf_to_image(data: bytes, out_path_noext: str) -> Optional[str]:
     if idx < 0:
         return None
     hevc = out_path_noext + ".hevc"
-    with open(hevc, "wb") as f:
-        f.write(data[idx:])
     png = out_path_noext + ".png"
-    r = subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "hevc",
-                        "-i", hevc, "-frames:v", "1", png], capture_output=True)
-    os.remove(hevc)
-    if r.returncode == 0 and os.path.exists(png):
-        return png
+    try:
+        with open(hevc, "wb") as f:
+            f.write(data[idx:])
+        r = subprocess.run(
+            ["ffmpeg", "-y", "-loglevel", "error", "-f", "hevc",
+             "-i", hevc, "-frames:v", "1", png],
+            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            timeout=timeout,
+        )
+        if r.returncode == 0 and os.path.isfile(png) and os.path.getsize(png) > 0:
+            return png
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+    finally:
+        if os.path.exists(hevc):
+            try:
+                os.remove(hevc)
+            except OSError:
+                pass
+    if os.path.exists(png):
+        try:
+            os.remove(png)
+        except OSError:
+            pass
     return None
 
 
@@ -247,11 +306,12 @@ def find_image_variants(account, talker: str, ts: int,
     """返回同一张图的候选文件（按质量从高到低：_h > 原图 > _t）。"""
     if not packed_hex:
         return []
-    base = os.path.join(account.chat_attach_dir(talker), _month_dir(ts), "Img")
+    chat_root = account.chat_attach_dir(talker)
+    base = os.path.join(chat_root, _month_dir(ts), "Img")
     cands: List[str] = []
     if not os.path.isdir(base):
         # 月份目录可能对不上，退到会话目录下搜索明确 Hash 文件名，但显式跳过 Rec 子目录
-        base = account.chat_attach_dir(talker)
+        base = chat_root
         if not os.path.isdir(base):
             return cands
     names = set()
@@ -267,7 +327,9 @@ def find_image_variants(account, talker: str, ts: int,
             dirs.remove("Rec")
         for name in names:
             if name in files:
-                cands.append(os.path.join(base2, name))
+                p = os.path.join(base2, name)
+                if _is_safe_regular_file(p, chat_root):
+                    cands.append(p)
     order = {"_h.dat": 0, ".dat": 1, "_t.dat": 2}
     return sorted(set(cands), key=lambda p: next(
         (v for k, v in order.items() if os.path.basename(p).endswith(k)), 9))
@@ -280,31 +342,44 @@ def find_video(account, names, ts: int) -> Tuple[Optional[str], Optional[str]]:
     """
     if isinstance(names, str):
         names = [names]
-    names = [n for n in names if n]
+    names = [
+        n for n in names
+        if n and n not in (".", "..") and "/" not in n and "\\" not in n and "\x00" not in n
+    ]
     for md5 in names:
         for base, _, files in os.walk(account.video_dir):
             for ext in (".mp4", ".mov"):
                 if md5 + ext in files:
                     src = os.path.join(base, md5 + ext)
+                    if not _is_safe_regular_file(src, account.video_dir):
+                        continue
                     for t in ("%s_thumb.jpg" % md5, "%s.jpg" % md5):
                         tp = os.path.join(base, t)
-                        if os.path.exists(tp):
+                        if _is_safe_regular_file(tp, account.video_dir):
                             return src, tp
                     return src, None
     return None, None
 
 
 def find_file(account, title: str, ts: int) -> Optional[str]:
-    if not title:
+    if (
+        not title
+        or title in (".", "..")
+        or "/" in title
+        or "\\" in title
+        or "\x00" in title
+    ):
         return None
     months = [_month_dir(ts)]
     for m in months:
         p = os.path.join(account.file_dir, m, title)
-        if os.path.exists(p):
+        if _is_safe_regular_file(p, account.file_dir):
             return p
     for base, _, files in os.walk(account.file_dir):
         if title in files:
-            return os.path.join(base, title)
+            p = os.path.join(base, title)
+            if _is_safe_regular_file(p, account.file_dir):
+                return p
     return None
 
 
@@ -364,6 +439,8 @@ class RecIndex:
                 slot = self.by_slot.setdefault((tmd5, h16), {"img": {}, "vid": {}, "file": {}})
                 for f in files:
                     p = os.path.join(base, f)
+                    if not _is_safe_regular_file(p, root):
+                        continue
                     if cat == "Img":
                         key = f[:-2] if f.endswith("_t") else f.split(".")[0]
                         slot["img"].setdefault(key, []).append(p)
@@ -389,8 +466,11 @@ class RecIndex:
                     lid_str = parts[4].split("_")[0]
                     bslot = self.by_bubble.setdefault((tmd5, lid_str), {})
                     for f in files:
+                        p = os.path.join(base, f)
+                        if not _is_safe_regular_file(p, cache_root):
+                            continue
                         key = f[:-2] if f.endswith("_b") else f.split(".")[0]
-                        bslot[key] = os.path.join(base, f)
+                        bslot[key] = p
 
         if decrypted_dir:
             self._load_hardlink(account, decrypted_dir)
@@ -398,8 +478,9 @@ class RecIndex:
     def _load_hardlink(self, account, decrypted_dir: str) -> None:
         import sqlite3
         hl_db = os.path.join(decrypted_dir, "hardlink", "hardlink.db")
-        if not os.path.exists(hl_db):
+        if not os.path.isfile(hl_db) or os.path.islink(hl_db):
             return
+        con = None
         try:
             con = sqlite3.connect(hl_db)
             dir2id = {r[0]: r[1] for r in con.execute("select rowid, username from dir2id")}
@@ -409,11 +490,16 @@ class RecIndex:
                 if not (md5 and fname and u1 and u2):
                     continue
                 p = os.path.join(account.attach_dir, u1, u2, "Img", fname)
-                if os.path.exists(p):
+                if _is_safe_regular_file(p, account.attach_dir):
                     self.hardlink_img.setdefault(md5, []).append(p)
-            con.close()
         except Exception:  # noqa: BLE001
             pass
+        finally:
+            if con is not None:
+                try:
+                    con.close()
+                except Exception:  # noqa: BLE001
+                    pass
 
     def get_slot(self, talker_md5: str, packed: bytes):
         for h16 in hex16_in(packed):
