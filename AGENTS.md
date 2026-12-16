@@ -19,7 +19,8 @@
 1. `.venv/bin/python -m compileall -q wxarchive tests`
 2. `.venv/bin/python -m unittest discover -s tests -v`
 
-队列合入前自动验证配置路径：`.agents/ship-queue.toml`
+- 队列合入前自动验证配置路径：`.agents/ship-queue.toml`
+- Swarm 锁定模型：`gemini-4-neon-medium`
 
 ## Issue / PR / Review 规范
 

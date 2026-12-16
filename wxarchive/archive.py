@@ -150,6 +150,36 @@ def _safe_filename(title: str, limit: int = 60) -> str:
     return _safe_name(stem, stem_limit) + ext
 
 
+def ensure_fts_aligned(cur: sqlite3.Cursor) -> bool:
+    """检测存量 msg_fts 是否与 messages.rowid 失配；若失配则一次性重建对齐。"""
+    msg_cnt = cur.execute("select count(*) from messages").fetchone()[0]
+    fts_cnt = cur.execute("select count(*) from msg_fts").fetchone()[0]
+    if msg_cnt == 0 and fts_cnt == 0:
+        return False
+    need_rebuild = msg_cnt != fts_cnt
+    if not need_rebuild:
+        misaligned = cur.execute(
+            "select exists("
+            "  select 1 from messages m"
+            "  left join msg_fts f on f.rowid = m.rowid"
+            "  where f.rowid is null or f.uid != m.uid"
+            ")"
+        ).fetchone()[0]
+        need_rebuild = bool(misaligned)
+    if not need_rebuild:
+        return False
+    cur.execute("delete from msg_fts")
+    cur.execute(
+        "insert into msg_fts(rowid, text, talker_name, uid)"
+        " select rowid,"
+        "  coalesce(text, '') || case when quoted is not null and quoted != '' then char(10) || quoted else '' end,"
+        "  coalesce(talker_name, ''),"
+        "  uid"
+        " from messages"
+    )
+    return True
+
+
 class Builder:
     def __init__(self, account, decrypted_dir: str, out_dir: str,
                  archive_db: str, media_key=None, max_media_mb: int = 50):
@@ -304,9 +334,9 @@ class Builder:
         row = self.cur.execute(
             "select uid from msg_fts where rowid=?", (msg_rowid,)
         ).fetchone()
-        if row and row[0] == uid:
+        if row:
             self.cur.execute("delete from msg_fts where rowid=?", (msg_rowid,))
-        else:
+        if not row or row[0] != uid:
             # 兼容旧库无对齐 rowid 时回退 uid 清理
             self.cur.execute("delete from msg_fts where uid=?", (uid,))
         self.cur.execute(
@@ -374,6 +404,8 @@ class Builder:
         shards.sort(key=lambda x: x[0])
         if not shards:
             raise SystemExit("找不到解密后的消息库（message_*.db）：%s" % msg_dir)
+
+        ensure_fts_aligned(self.cur)
 
         existing: Dict[str, Tuple[int, str, str, str]] = {}
         for rowid, uid, kind, text, tname in self.cur.execute(

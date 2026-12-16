@@ -1,3 +1,6 @@
+[queue]
+max_patch_rounds = 1
+
 [verify]
 optional_symlinks = [".venv"]
 retries = 1
