@@ -1,4 +1,5 @@
 import hashlib
+import json
 import os
 import sqlite3
 import stat
@@ -1013,6 +1014,7 @@ class WeComBuilderDedupAndHealTest(unittest.TestCase):
                 "INSERT INTO media(id, uid, kind, name, src, out, size, status) VALUES(?,?,?,?,?,?,?,?)",
                 ("wecom:prof:R:1:10", "wecom:prof:R:1:10", "image", "kept.jpg", "/tmp/x", local_img, 8, "ok"),
             )
+            b_init.con.commit()
             b_init.close()
 
             b_heal = wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db)
@@ -1095,6 +1097,7 @@ class WeComBuilderDedupAndHealTest(unittest.TestCase):
             st1 = b1.run()
             # 补一条带 quoted 的记录验证 markdown 导出
             b1.cur.execute("UPDATE messages SET quoted=? WHERE uid=?", ("原始引用内容", "wecom:S:1688850000000001_2002:svr:104"))
+            b1.con.commit()
             b1.close()
 
             self.assertEqual(st1["media_ok"], 1)
@@ -1230,6 +1233,7 @@ class WeComBuilderDedupAndHealTest(unittest.TestCase):
                 "INSERT INTO media(id, uid, kind, name, src, out, size, status) VALUES(?,?,?,?,?,?,?,?)",
                 ("wecom:R:1:svr:-1", "wecom:R:1:svr:-1", "image", "legacy_neg.jpg", "/tmp/l", local_img, 10, "ok"),
             )
+            b_init.con.commit()
             b_init.close()
 
             # 源库跨多个会话包含 -1、"-99"、"0"、"" 与合法正整数 server_id
@@ -1377,6 +1381,7 @@ class WeComBuilderDedupAndHealTest(unittest.TestCase):
                 "INSERT INTO sessions(talker, name, msg_count, first_ts, last_ts)"
                 " VALUES('ghost_unbridged', '幽灵空会话', 1, 1700000000, 1700000000)"
             )
+            b_init.con.commit()
             b_init.close()
 
             b = wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db)
@@ -1976,6 +1981,7 @@ class WeComBuilderDedupAndHealTest(unittest.TestCase):
                     "INSERT INTO msg_fts(text, talker_name, uid) VALUES(?,?,?)",
                     ("同秒文本", "R:1", uid),
                 )
+            b_init.con.commit()
             b_init.close()
 
             b_run = wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db)
@@ -2015,6 +2021,7 @@ class WeComBuilderDedupAndHealTest(unittest.TestCase):
                     "INSERT INTO msg_fts(text, talker_name, uid) VALUES(?,?,?)",
                     ("负一碰撞", "R:1", uid),
                 )
+            b_init.con.commit()
             b_init.close()
 
             b_run = wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db)
@@ -2096,6 +2103,7 @@ class WeComBuilderDedupAndHealTest(unittest.TestCase):
                 "INSERT INTO msg_fts(text, talker_name, uid) VALUES(?,?,?)",
                 ("旧表消息10", "R:1", "wecom:data:R:1:10"),
             )
+            b_init.con.commit()
             b_init.close()
 
             dcon = sqlite3.connect(data_msg)
@@ -2263,6 +2271,7 @@ class WeComBuilderDedupAndHealTest(unittest.TestCase):
                 ("wecom:R:9:svr:903", "R:9", "R:9", "2001", "2001", 0, 1700000300, 2, "text", "待自愈", "", "", "", "", "data:message_table", ""),
             )
             b_init.cur.execute("INSERT INTO msg_fts(rowid, text, talker_name, uid) VALUES(3, '待自愈', 'R:9', 'wecom:R:9:svr:903')")
+            b_init.con.commit()
             b_init.close()
 
             # data: 新入库 svr:901（缺图） + 升级 prof:R:9:2 -> svr:902（仍缺图）
@@ -2331,3 +2340,588 @@ class WeComBuilderDedupAndHealTest(unittest.TestCase):
             self.assertTrue(mpaths["wecom:R:9:svr:902"])
             self.assertNotIn("wecom:prof:R:9:99", mpaths)
             self.assertEqual(fts_uids, {"wecom:R:9:svr:901", "wecom:R:9:svr:902", "wecom:R:9:svr:903"})
+
+    def test_i43_transaction_atomicity_init_leak_and_context_manager(self):
+        """验收 1：run() 异常经 finally: b.close() 完整回滚；__init__ 失败无连接泄漏；with 上下文管理器与重复 close 幂等。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            acc = self._make_account(tmp)
+            dec_dir = os.path.join(tmp, "dec")
+            out_dir = os.path.join(tmp, "out")
+            os.makedirs(out_dir, exist_ok=True)
+            data_msg, _, prof_sess = self._init_dec_dirs(dec_dir)
+            archive_db = os.path.join(out_dir, "archive.db")
+
+            # 构造联系人库与消息库
+            scon = sqlite3.connect(prof_sess)
+            scon.execute("CREATE TABLE USER(RID TEXT, name TEXT, alias TEXT)")
+            scon.execute("INSERT INTO USER VALUES('2001', '张三', '小张')")
+            scon.commit()
+            scon.close()
+
+            dcon = self._create_msg_table(data_msg)
+            dcon.execute(
+                "INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)",
+                (1, "101", "R:1", "2001", 1700000100, 2, "待回滚消息", ""),
+            )
+            dcon.commit()
+            dcon.close()
+
+            # 1) run() 在 _rebuild_sessions 阶段抛异常，随后 finally: b.close() 关闭
+            b = wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db)
+            try:
+                with mock.patch.object(b, "_rebuild_sessions", side_effect=RuntimeError("boom")):
+                    with self.assertRaises(RuntimeError):
+                        b.run()
+            finally:
+                b.close()
+                # 重复 close() 幂等不报错
+                b.close()
+
+            # 所有表必须完整回滚，零半成品脏数据（contacts 也未提前 commit）
+            acon = sqlite3.connect(archive_db)
+            for tbl in ("contacts", "messages", "msg_fts", "sessions", "meta"):
+                cnt = acon.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0]
+                self.assertEqual(cnt, 0, f"{tbl} 未完整回滚")
+            acon.close()
+
+            # 2) __init__ 遇损坏 archive.db 或内部初始化失败时立即关闭 self.con
+            corrupt_db = os.path.join(out_dir, "corrupt.db")
+            Path(corrupt_db).write_bytes(b"NOT A SQLITE DATABASE" * 50)
+            opened_cons: list[sqlite3.Connection] = []
+            real_connect = sqlite3.connect
+
+            def tracking_connect(*args, **kwargs):
+                c = real_connect(*args, **kwargs)
+                opened_cons.append(c)
+                return c
+
+            with mock.patch("wxarchive.wecom.builder.sqlite3.connect", side_effect=tracking_connect):
+                with self.assertRaises(sqlite3.DatabaseError):
+                    wecom_builder.WeComBuilder(acc, dec_dir, out_dir, corrupt_db)
+            self.assertEqual(len(opened_cons), 1)
+            with self.assertRaises(sqlite3.ProgrammingError):
+                opened_cons[0].execute("SELECT 1")
+
+            opened_cons.clear()
+            with mock.patch("wxarchive.wecom.builder.sqlite3.connect", side_effect=tracking_connect):
+                with mock.patch.object(
+                    wecom_media, "WeComMediaIndex", side_effect=RuntimeError("index fail")
+                ):
+                    with self.assertRaises(RuntimeError):
+                        wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db)
+            self.assertEqual(len(opened_cons), 1)
+            with self.assertRaises(sqlite3.ProgrammingError):
+                opened_cons[0].execute("SELECT 1")
+
+            # 3) 支持 with WeComBuilder(...) as b: 上下文管理器
+            with wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db) as b_ctx:
+                st = b_ctx.run()
+                self.assertEqual(st["new"], 1)
+            self.assertTrue(b_ctx._closed)
+            b_ctx.close()  # 退出后再 close 仍幂等
+
+            acon = sqlite3.connect(archive_db)
+            self.assertEqual(acon.execute("SELECT COUNT(*) FROM contacts").fetchone()[0], 1)
+            self.assertEqual(acon.execute("SELECT COUNT(*) FROM messages").fetchone()[0], 1)
+            self.assertEqual(acon.execute("SELECT COUNT(*) FROM sessions").fetchone()[0], 1)
+            self.assertEqual(acon.execute("SELECT COUNT(*) FROM meta").fetchone()[0], 4)
+            acon.close()
+
+    def test_i43_dynamic_sql_identifier_quoting_no_injection(self):
+        """验收 2：_quote_ident 校验与源库含双引号/UNION SELECT 的表名、列名、排序列防 SQL 注入。"""
+        self.assertEqual(wecom_builder._quote_ident('a"b'), '"a""b"')
+        for bad in ("", "a\x00b", None, 123):
+            with self.assertRaises(ValueError):
+                wecom_builder._quote_ident(bad)  # type: ignore[arg-type]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            acc = self._make_account(tmp)
+            dec_dir = os.path.join(tmp, "dec")
+            out_dir = os.path.join(tmp, "out")
+            os.makedirs(out_dir, exist_ok=True)
+            data_msg, _, prof_sess = self._init_dec_dirs(dec_dir)
+            archive_db = os.path.join(out_dir, "archive.db")
+
+            # 1) Session.db USER 含带双引号与 UNION SELECT 载荷的列名
+            evil_name_col = 'name" FROM USER UNION SELECT "pwn_id","pwn_name","pwn_alias" --'
+            scon = sqlite3.connect(prof_sess)
+            scon.execute(
+                f'CREATE TABLE "USER"("RID" TEXT, "{evil_name_col.replace(chr(34), chr(34)*2)}" TEXT, "alias" TEXT)'
+            )
+            scon.execute('INSERT INTO "USER" VALUES(?, ?, ?)', ("2001", "正常同事", "别名A"))
+            scon.commit()
+            scon.close()
+
+            # 2) user.db 含带双引号的列名
+            u_db = os.path.join(dec_dir, "data", "user.db")
+            evil_ucol = 'real_name" FROM user_table UNION SELECT "x","pwn_user" --'
+            ucon = sqlite3.connect(u_db)
+            ucon.execute(
+                f'CREATE TABLE "user_table"("user_id" TEXT, "{evil_ucol.replace(chr(34), chr(34)*2)}" TEXT)'
+            )
+            ucon.execute('INSERT INTO "user_table" VALUES(?, ?)', ("2002", "正常用户"))
+            ucon.commit()
+            ucon.close()
+
+            # 3) session.db 含带双引号与 UNION SELECT 的 conversation 表名及列名
+            s_db = os.path.join(dec_dir, "data", "session.db")
+            evil_stbl = 'conversation" UNION SELECT "pwn_conv","pwn_title" --'
+            evil_scol = 'display_name" FROM sqlite_master --'
+            sess_con = sqlite3.connect(s_db)
+            sess_con.execute(
+                f'CREATE TABLE "{evil_stbl.replace(chr(34), chr(34)*2)}"('
+                f'"conversation_id" TEXT, "{evil_scol.replace(chr(34), chr(34)*2)}" TEXT)'
+            )
+            sess_con.execute(
+                f'INSERT INTO "{evil_stbl.replace(chr(34), chr(34)*2)}" VALUES(?, ?)',
+                ("R:777", "安全群名"),
+            )
+            sess_con.commit()
+            sess_con.close()
+
+            # 4) message.db 含带双引号与 UNION SELECT 的表名、列名与排序列
+            evil_mtbl = 'message" UNION SELECT 1,"pwn","pwn",1700000999,"pwn",1,"999",2,"" --'
+            evil_time_col = 'send_time" ASC; SELECT 1 --'
+            mcon = sqlite3.connect(data_msg)
+            mcon.execute(
+                f'CREATE TABLE "{evil_mtbl.replace(chr(34), chr(34)*2)}"('
+                f'"message_id" INTEGER, "server_id" TEXT, "conversation_id" TEXT, "sender_id" TEXT,'
+                f' "{evil_time_col.replace(chr(34), chr(34)*2)}" INTEGER, "content_type" INTEGER,'
+                f' "content" TEXT, "extra_content" TEXT)'
+            )
+            mcon.execute(
+                f'INSERT INTO "{evil_mtbl.replace(chr(34), chr(34)*2)}" VALUES(?,?,?,?,?,?,?,?)',
+                (1, "801", "R:777", "2001", 1700000500, 2, "正常消息正文", ""),
+            )
+            mcon.commit()
+            mcon.close()
+
+            with wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db) as b:
+                st = b.run()
+                self.assertEqual(b.warnings, [])
+            self.assertEqual(st["new"], 1)
+
+            acon = sqlite3.connect(archive_db)
+            contacts = dict(acon.execute("SELECT username, name FROM contacts").fetchall())
+            msgs = acon.execute("SELECT talker, talker_name, text FROM messages").fetchall()
+            acon.close()
+            self.assertEqual(contacts.get("2001"), "别名A")
+            self.assertEqual(contacts.get("2002"), "正常用户")
+            self.assertNotIn("pwn_id", contacts)
+            self.assertNotIn("x", contacts)
+            self.assertEqual(msgs, [("R:777", "安全群名", "正常消息正文")])
+
+    def test_i43_record_submedia_preserve_safe_media_root_and_timestamps(self):
+        """验收 3：嵌套 record 升级/自愈保留子图、非法/越界/软链旧媒体拦截、多精度时间戳归一化与 export_markdown 零崩溃。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            acc = self._make_account(tmp)
+            dec_dir = os.path.join(tmp, "dec")
+            out_dir = os.path.join(tmp, "out")
+            media_dir = os.path.join(out_dir, "media")
+            os.makedirs(media_dir, exist_ok=True)
+            data_msg, prof_msg, _ = self._init_dec_dirs(dec_dir)
+            archive_db = os.path.join(out_dir, "archive.db")
+
+            # 准备合法已落盘子图 + 越界敏感文件 + 指向外部的软链
+            outer_img = os.path.join("media", "outer_sub.jpg")
+            inner_img = os.path.join("media", "inner_sub.jpg")
+            Path(os.path.join(out_dir, outer_img)).write_bytes(b"\xff\xd8\xff\xe0OUTER")
+            Path(os.path.join(out_dir, inner_img)).write_bytes(b"\xff\xd8\xff\xe0INNER")
+
+            keys_parent = os.path.join(tmp, "keys.json")
+            Path(keys_parent).write_text('{"secret":"parent"}', encoding="utf-8")
+            keys_sibling = os.path.join(out_dir, "keys.json")
+            Path(keys_sibling).write_text('{"secret":"sibling"}', encoding="utf-8")
+            sym_in_media = os.path.join(media_dir, "evil_link.jpg")
+            os.symlink(keys_parent, sym_in_media)
+
+            # 预置存量 archive.db：
+            # A) 1 条 prof 嵌套 record（已落盘外层+内层子图 + 1 个越界软链子项）等待 prof->svr 升级
+            rec_old_upgrade = {
+                "title": "嵌套转发A",
+                "items": [
+                    {"kind": "image", "text": "[图片]", "media_path": outer_img},
+                    {"kind": "image", "text": "[图片]", "media_path": "media/evil_link.jpg"},
+                    {
+                        "kind": "record",
+                        "record": {
+                            "title": "内层A",
+                            "items": [{"kind": "image", "text": "[图片]", "media_path": inner_img}],
+                        },
+                    },
+                ],
+            }
+            rec_new_missing = {
+                "title": "嵌套转发A",
+                "items": [
+                    {"kind": "image", "text": "[图片]"},
+                    {"kind": "image", "text": "[图片]"},
+                    {
+                        "kind": "record",
+                        "record": {"title": "内层A", "items": [{"kind": "image", "text": "[图片]"}]},
+                    },
+                ],
+            }
+            # B) 1 对待自愈的嵌套 record（prof 持子图，svr 缺失子图）
+            rec_heal_prof = {
+                "title": "自愈转发B",
+                "items": [
+                    {"kind": "image", "text": "[图片]", "media_path": outer_img},
+                    {
+                        "kind": "record",
+                        "record": {
+                            "title": "内层B",
+                            "items": [{"kind": "image", "text": "[图片]", "media_path": inner_img}],
+                        },
+                    },
+                ],
+            }
+            rec_heal_svr = {
+                "title": "自愈转发B",
+                "items": [
+                    {"kind": "image", "text": "[图片]"},
+                    {
+                        "kind": "record",
+                        "record": {"title": "内层B", "items": [{"kind": "image", "text": "[图片]"}]},
+                    },
+                ],
+            }
+
+            with wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db) as b_init:
+                # 1) prof->svr 升级的嵌套 record
+                b_init.cur.execute(
+                    "INSERT INTO messages(uid, talker, talker_name, sender, sender_name,"
+                    " is_self, ts, local_type, kind, text, url, quoted, media_path, media_kind, src_table, extra)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        "wecom:prof:R:1:1", "R:1", "R:1", "2001", "2001", 0, 1700000100, 4,
+                        "record", "[聊天记录] 嵌套转发A", "", "", "", "", "prof:message_table",
+                        json.dumps(rec_old_upgrade, ensure_ascii=False),
+                    ),
+                )
+                b_init.cur.execute(
+                    "INSERT INTO msg_fts(rowid, text, talker_name, uid) VALUES(1, '[聊天记录] 嵌套转发A', 'R:1', 'wecom:prof:R:1:1')"
+                )
+                # 2) prof->svr 升级的越界顶层 media_path（../keys.json 与 media/evil_link.jpg 与 keys.json）
+                for ridx, (puid, bad_mp, txt) in enumerate(
+                    [
+                        ("wecom:prof:R:1:2", "../keys.json", "越界图1"),
+                        ("wecom:prof:R:1:3", "media/evil_link.jpg", "软链图2"),
+                        ("wecom:prof:R:1:4", "keys.json", "同级图3"),
+                    ],
+                    start=2,
+                ):
+                    b_init.cur.execute(
+                        "INSERT INTO messages(uid, talker, talker_name, sender, sender_name,"
+                        " is_self, ts, local_type, kind, text, url, quoted, media_path, media_kind, src_table, extra)"
+                        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (puid, "R:1", "R:1", "2001", "2001", 0, 1700000100 + ridx, 14, "image", txt, "", "", bad_mp, "image", "prof:message_table", ""),
+                    )
+                    b_init.cur.execute(
+                        "INSERT INTO msg_fts(rowid, text, talker_name, uid) VALUES(?, ?, 'R:1', ?)",
+                        (ridx, txt, puid),
+                    )
+                # 3) 自愈路径：嵌套 record（prof 有子图 + svr 缺子图）与越界顶层媒体自愈
+                b_init.cur.execute(
+                    "INSERT INTO messages(uid, talker, talker_name, sender, sender_name,"
+                    " is_self, ts, local_type, kind, text, url, quoted, media_path, media_kind, src_table, extra)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        "wecom:prof:R:1:5", "R:1", "R:1", "2001", "2001", 0, 1700000200, 4,
+                        "record", "[聊天记录] 自愈转发B", "", "", "", "", "prof:message_table",
+                        json.dumps(rec_heal_prof, ensure_ascii=False),
+                    ),
+                )
+                b_init.cur.execute(
+                    "INSERT INTO msg_fts(rowid, text, talker_name, uid) VALUES(5, '[聊天记录] 自愈转发B', 'R:1', 'wecom:prof:R:1:5')"
+                )
+                b_init.cur.execute(
+                    "INSERT INTO messages(uid, talker, talker_name, sender, sender_name,"
+                    " is_self, ts, local_type, kind, text, url, quoted, media_path, media_kind, src_table, extra)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        "wecom:R:1:svr:505", "R:1", "R:1", "2001", "2001", 0, 1700000200, 4,
+                        "record", "[聊天记录] 自愈转发B", "", "", "", "", "data:message_table",
+                        json.dumps(rec_heal_svr, ensure_ascii=False),
+                    ),
+                )
+                b_init.cur.execute(
+                    "INSERT INTO msg_fts(rowid, text, talker_name, uid) VALUES(6, '[聊天记录] 自愈转发B', 'R:1', 'wecom:R:1:svr:505')"
+                )
+                b_init.cur.execute(
+                    "INSERT INTO messages(uid, talker, talker_name, sender, sender_name,"
+                    " is_self, ts, local_type, kind, text, url, quoted, media_path, media_kind, src_table, extra)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    ("wecom:prof:R:1:6", "R:1", "R:1", "2001", "2001", 0, 1700000210, 14, "image", "自愈越界", "", "", "../keys.json", "image", "prof:message_table", ""),
+                )
+                b_init.cur.execute(
+                    "INSERT INTO msg_fts(rowid, text, talker_name, uid) VALUES(7, '自愈越界', 'R:1', 'wecom:prof:R:1:6')"
+                )
+                b_init.cur.execute(
+                    "INSERT INTO messages(uid, talker, talker_name, sender, sender_name,"
+                    " is_self, ts, local_type, kind, text, url, quoted, media_path, media_kind, src_table, extra)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    ("wecom:R:1:svr:506", "R:1", "R:1", "2001", "2001", 0, 1700000210, 14, "image", "自愈越界", "", "", "", "image", "data:message_table", ""),
+                )
+                b_init.cur.execute(
+                    "INSERT INTO msg_fts(rowid, text, talker_name, uid) VALUES(8, '自愈越界', 'R:1', 'wecom:R:1:svr:506')"
+                )
+                # 4) 历史超界时间戳行（供测试 export_markdown 零崩溃与 _rebuild_sessions 过滤 ts > 0）
+                b_init.cur.execute(
+                    "INSERT INTO messages(uid, talker, talker_name, sender, sender_name,"
+                    " is_self, ts, local_type, kind, text, url, quoted, media_path, media_kind, src_table, extra)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    ("wecom:legacy:badts:1", "R:BADTS", "异常时间群", "2001", "2001", 0, 99999999999999999, 2, "text", "超界历史消息", "", "", "", "", "legacy", ""),
+                )
+                b_init.cur.execute(
+                    "INSERT INTO msg_fts(rowid, text, talker_name, uid) VALUES(9, '超界历史消息', 'R:BADTS', 'wecom:legacy:badts:1')"
+                )
+                b_init.cur.execute(
+                    "INSERT INTO messages(uid, talker, talker_name, sender, sender_name,"
+                    " is_self, ts, local_type, kind, text, url, quoted, media_path, media_kind, src_table, extra)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    ("wecom:legacy:badts:0", "R:ZERO", "零时间群", "2001", "2001", 0, 0, 2, "text", "零时间历史消息", "", "", "", "", "legacy", ""),
+                )
+                b_init.cur.execute(
+                    "INSERT INTO msg_fts(rowid, text, talker_name, uid) VALUES(10, '零时间历史消息', 'R:ZERO', 'wecom:legacy:badts:0')"
+                )
+                b_init.con.commit()
+
+            # 源库 data/message.db：触发 prof->svr 升级 + 毫秒/微秒/纳秒/超界时间戳
+            dcon = self._create_msg_table(data_msg)
+            dcon.execute("INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)", (1, "501", "R:1", "2001", 1700000100, 4, "MOCK_REC_A", ""))
+            dcon.execute("INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)", (2, "502", "R:1", "2001", 1700000102, 14, "MOCK_IMG_1", ""))
+            dcon.execute("INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)", (3, "503", "R:1", "2001", 1700000103, 14, "MOCK_IMG_2", ""))
+            dcon.execute("INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)", (4, "504", "R:1", "2001", 1700000104, 14, "MOCK_IMG_3", ""))
+            # 毫秒 / 微秒 / 纳秒 / 超界时间戳
+            dcon.execute("INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)", (10, "601", "R:TS", "2001", 1700000301123, 2, "毫秒消息", ""))
+            dcon.execute("INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)", (11, "602", "R:TS", "2001", 1700000302123456, 2, "微秒消息", ""))
+            dcon.execute("INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)", (12, "603", "R:TS", "2001", 1700000303123456789, 2, "纳秒消息", ""))
+            dcon.execute("INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)", (13, "604", "R:TS", "2001", 9000000000000000000, 2, "超界消息", ""))
+            dcon.execute("INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)", (14, "605", "R:TS", "2001", 90000000000, 2, "超界秒消息", ""))
+            dcon.commit()
+            dcon.close()
+
+            # 源库 Info.db：触发自愈（存在与 svr:505、svr:506 相同的 svr 行）
+            pcon = self._create_msg_table(prof_msg)
+            pcon.execute("INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)", (5, "505", "R:1", "2001", 1700000200, 4, "MOCK_REC_B", ""))
+            pcon.execute("INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)", (6, "506", "R:1", "2001", 1700000210, 14, "MOCK_HEAL_IMG", ""))
+            pcon.commit()
+            pcon.close()
+
+            real_parse = wecom_builder.wecom_parser.parse_message
+
+            def fake_parse(ct, content, extra=None):
+                if content == "MOCK_REC_A":
+                    return {
+                        "kind": "record", "text": "[聊天记录] 嵌套转发A", "url": "", "title": "嵌套转发A",
+                        "quoted": "", "media_items": [], "record": json.loads(json.dumps(rec_new_missing)),
+                    }
+                if content == "MOCK_REC_B":
+                    return {
+                        "kind": "record", "text": "[聊天记录] 自愈转发B", "url": "", "title": "自愈转发B",
+                        "quoted": "", "media_items": [], "record": json.loads(json.dumps(rec_heal_svr)),
+                    }
+                if content in ("MOCK_IMG_1", "MOCK_IMG_2", "MOCK_IMG_3", "MOCK_HEAL_IMG"):
+                    txt_map = {
+                        "MOCK_IMG_1": "越界图1", "MOCK_IMG_2": "软链图2",
+                        "MOCK_IMG_3": "同级图3", "MOCK_HEAL_IMG": "自愈越界",
+                    }
+                    return {
+                        "kind": "image", "text": txt_map[content], "url": "", "title": "",
+                        "quoted": "", "media_items": [{"kind": "image", "hashes": ["0" * 32], "size": 0, "name": ""}],
+                        "record": None,
+                    }
+                return real_parse(ct, content, extra)
+
+            md_path = os.path.join(out_dir, "out.md")
+            with mock.patch.object(wecom_builder.wecom_parser, "parse_message", side_effect=fake_parse):
+                with wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db) as b:
+                    b.run()
+                    b.export_markdown(md_path)
+
+            # 校验时间戳归一化辅助函数边界
+            self.assertEqual(wecom_builder._normalize_wecom_ts(True), 0)
+            self.assertEqual(wecom_builder._normalize_wecom_ts(False), 0)
+            self.assertEqual(wecom_builder._normalize_wecom_ts(float("nan")), 0)
+            self.assertEqual(wecom_builder._normalize_wecom_ts(float("inf")), 0)
+            self.assertEqual(wecom_builder._normalize_wecom_ts(-5), 0)
+            self.assertEqual(wecom_builder._normalize_wecom_ts(1700000303123456789), 1700000303)
+            self.assertEqual(wecom_builder._normalize_wecom_ts(10 ** 25), 0)
+
+            acon = sqlite3.connect(archive_db)
+            rows = {r[0]: (r[1], r[2], r[3]) for r in acon.execute("SELECT uid, media_path, extra, ts FROM messages").fetchall()}
+            zero_sess = acon.execute("SELECT first_ts, last_ts FROM sessions WHERE talker='R:ZERO'").fetchone()
+            acon.close()
+
+            # 1) 升级后的嵌套 record 保留合法外层与内层子图，但拒绝软链子项
+            rec_a = json.loads(rows["wecom:R:1:svr:501"][1])
+            self.assertEqual(rec_a["items"][0].get("media_path"), outer_img)
+            self.assertFalse(rec_a["items"][1].get("media_path"))
+            self.assertEqual(rec_a["items"][2]["record"]["items"][0].get("media_path"), inner_img)
+
+            # 2) 自愈后的嵌套 record 完整保留外层与内层子图，且旧 prof 已清理
+            self.assertNotIn("wecom:prof:R:1:5", rows)
+            rec_b = json.loads(rows["wecom:R:1:svr:505"][1])
+            self.assertEqual(rec_b["items"][0].get("media_path"), outer_img)
+            self.assertEqual(rec_b["items"][1]["record"]["items"][0].get("media_path"), inner_img)
+
+            # 3) 越界与软链顶层 media_path 在升级和自愈路径均被拦截
+            for uid in ("wecom:R:1:svr:502", "wecom:R:1:svr:503", "wecom:R:1:svr:504", "wecom:R:1:svr:506"):
+                self.assertEqual(rows[uid][0], "", f"{uid} 不应继承非法 media_path")
+
+            # 4) 毫秒/微秒/纳秒归一化入库，超界跳过
+            self.assertEqual(rows["wecom:R:TS:svr:601"][2], 1700000301)
+            self.assertEqual(rows["wecom:R:TS:svr:602"][2], 1700000302)
+            self.assertEqual(rows["wecom:R:TS:svr:603"][2], 1700000303)
+            self.assertNotIn("wecom:R:TS:svr:604", rows)
+            self.assertNotIn("wecom:R:TS:svr:605", rows)
+            self.assertEqual(zero_sess, (0, 0))
+
+            # 5) export_markdown 对历史超界/零时间零崩溃
+            md_txt = Path(md_path).read_text(encoding="utf-8")
+            self.assertIn("超界历史消息", md_txt)
+            self.assertIn("未知", md_txt)
+
+    def test_i43_warnings_corrupt_table_cache_race_voice_emoji_and_deep_record(self):
+        """验收 4：4 处 sqlite3.Error 告警、单表损坏隔离、缓存竞态容错、voice/emoji 增量回填、深嵌套与环检测。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            acc = self._make_account(tmp)
+            dec_dir = os.path.join(tmp, "dec")
+            out_dir = os.path.join(tmp, "out")
+            os.makedirs(out_dir, exist_ok=True)
+            data_msg, prof_msg, prof_sess = self._init_dec_dirs(dec_dir)
+            archive_db = os.path.join(out_dir, "archive.db")
+
+            # 1) 构造 4 个损坏的联系人/会话库（覆盖 load_contacts x2 + load_sessions x2）
+            Path(prof_sess).write_bytes(b"CORRUPT_SESSION_DB" * 20)
+            Path(os.path.join(dec_dir, "data", "user.db")).write_bytes(b"CORRUPT_USER_DB" * 20)
+            Path(os.path.join(dec_dir, "data", "session.db")).write_bytes(b"CORRUPT_DATA_SESS" * 20)
+            Path(prof_msg).write_bytes(b"CORRUPT_INFO_DB" * 20)
+
+            # 2) data/message.db：含正常消息表（voice ct=16 + emoji ct=29 + 正常图片）与一张读取报错的坏表
+            voice_bytes = b"#!AMR\n" + b"V" * 100
+            voice_md5 = hashlib.md5(voice_bytes).hexdigest()
+            emoji_bytes = b"GIF89a" + b"E" * 100
+            emoji_md5 = hashlib.md5(emoji_bytes).hexdigest()
+            race_bytes = b"\xff\xd8\xff\xe0" + b"R" * 100
+            race_md5 = hashlib.md5(race_bytes).hexdigest()
+
+            img_dir = os.path.join(acc.profile_dir, "Caches", "Images", "2023-11")
+            os.makedirs(img_dir, exist_ok=True)
+            race_path = os.path.join(img_dir, race_md5 + ".jpg")
+            Path(race_path).write_bytes(race_bytes)
+
+            dcon = self._create_msg_table(data_msg)
+            dcon.execute(
+                "INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)",
+                (1, "901", "R:VE", "2001", 1700000100, 16, b"\x00\x01" + voice_md5.encode("ascii"), ""),
+            )
+            dcon.execute(
+                "INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)",
+                (2, "902", "R:VE", "2001", 1700000110, 29, b"\x00\x01" + emoji_md5.encode("ascii"), ""),
+            )
+            dcon.execute(
+                "INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)",
+                (3, "903", "R:VE", "2001", 1700000120, 14, b"\x00\x01" + race_md5.encode("ascii"), ""),
+            )
+            # 再建一张结构合法的表 message_bad，测试单表查询失败时跳过坏表并记告警
+            dcon.execute(
+                "CREATE TABLE message_bad("
+                "message_id INTEGER, server_id TEXT, conversation_id TEXT,"
+                " sender_id TEXT, send_time INTEGER, content_type INTEGER, content TEXT, extra_content TEXT)"
+            )
+            dcon.commit()
+            dcon.close()
+
+            # 先单独测试 4 处 load_contacts / load_sessions sqlite3.Error 全部产生告警
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                with wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db) as b_warn:
+                    b_warn.load_contacts()
+                    b_warn.load_sessions()
+                    self.assertEqual(len(b_warn.warnings), 4)
+                    self.assertGreaterEqual(len(caught), 4)
+
+            # 移除损坏的 Info.db，测试 _ingest_db 单表损坏隔离 + 缓存竞态 OSError/ValueError 降级 + voice/emoji 首轮 missing
+            os.unlink(prof_msg)
+            real_cols = wecom_builder._cols
+
+            def flaky_cols(con, tbl):
+                if tbl == "message_bad":
+                    raise sqlite3.DatabaseError("malformed table")
+                return real_cols(con, tbl)
+
+            with warnings.catch_warnings(record=True):
+                warnings.simplefilter("always")
+                with mock.patch.object(wecom_builder, "_cols", side_effect=flaky_cols), \
+                     mock.patch.object(wecom_media, "copy_media_file", side_effect=OSError("vanished")):
+                    with wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db) as b1:
+                        st1 = b1.run()
+                        self.assertTrue(any("message_bad" in w for w in b1.warnings))
+                        self.assertTrue(any("复制企业微信媒体失败" in w for w in b1.warnings))
+            self.assertEqual(st1["new"], 3)
+            self.assertEqual(st1["media_ok"], 0)
+            self.assertEqual(st1["media_miss"], 3)
+
+            # ValueError 同样安全降级不中断归档
+            with warnings.catch_warnings(record=True):
+                warnings.simplefilter("always")
+                with mock.patch.object(wecom_media, "copy_media_file", side_effect=ValueError("bad name")):
+                    with wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db) as b_val:
+                        rel_p, src_p = b_val._save_media_meta(
+                            "t", {"hashes": [race_md5], "size": 0, "name": "", "kind": "image"}, 1700000120
+                        )
+                        self.assertEqual((rel_p, src_p), ("", ""))
+                        self.assertTrue(any("bad name" in w for w in b_val.warnings))
+
+            # _safe_file_size 对不存在文件返回 0 不抛异常
+            self.assertEqual(wecom_builder._safe_file_size(os.path.join(tmp, "gone.bin")), 0)
+
+            acon = sqlite3.connect(archive_db)
+            st_map1 = dict(acon.execute("SELECT uid, status FROM media").fetchall())
+            acon.close()
+            self.assertEqual(st_map1["wecom:R:VE:svr:901"], "missing")
+            self.assertEqual(st_map1["wecom:R:VE:svr:902"], "missing")
+            self.assertEqual(st_map1["wecom:R:VE:svr:903"], "missing")
+
+            # 次轮：voice 与 emoji 缓存落盘，增量回填为 ok
+            voice_dir = os.path.join(acc.profile_dir, "Caches", "Voices", "2023-11")
+            os.makedirs(voice_dir, exist_ok=True)
+            Path(os.path.join(voice_dir, voice_md5 + ".amr")).write_bytes(voice_bytes)
+            Path(os.path.join(img_dir, emoji_md5 + ".gif")).write_bytes(emoji_bytes)
+
+            with warnings.catch_warnings(record=True):
+                warnings.simplefilter("always")
+                with wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db) as b2:
+                    st2 = b2.run()
+            self.assertEqual(st2["new"], 0)
+            self.assertEqual(st2["media_ok"], 3)
+
+            acon = sqlite3.connect(archive_db)
+            st_map2 = dict(acon.execute("SELECT uid, status FROM media").fetchall())
+            mpaths2 = dict(acon.execute("SELECT uid, media_path FROM messages").fetchall())
+            acon.close()
+            for uid in ("wecom:R:VE:svr:901", "wecom:R:VE:svr:902", "wecom:R:VE:svr:903"):
+                self.assertEqual(st_map2[uid], "ok")
+                self.assertTrue(os.path.isfile(os.path.join(out_dir, mpaths2[uid])))
+
+            # 3) 1200 层深嵌套 record 与循环引用 record 安全截断、不抛 RecursionError
+            deep_new: dict = {"title": "leaf", "items": [{"kind": "image", "text": "[图片]"}]}
+            deep_old: dict = {"title": "leaf", "items": [{"kind": "image", "text": "[图片]", "media_path": "media/x.jpg"}]}
+            for _ in range(1200):
+                deep_new = {"title": "n", "items": [{"kind": "record", "record": deep_new}]}
+                deep_old = {"title": "n", "items": [{"kind": "record", "record": deep_old}]}
+
+            cyc_a: dict = {"title": "cyc", "items": ["not_a_dict"]}
+            cyc_a["items"].append({"kind": "record", "record": cyc_a})
+            cyc_b: dict = {"title": "cyc", "items": ["not_a_dict"]}
+            cyc_b["items"].append({"kind": "record", "record": cyc_b})
+
+            with wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db) as b_rec:
+                b_rec._resolve_record_tree_media("u1", 1700000100, deep_new)
+                b_rec._resolve_record_tree_media("u2", 1700000100, cyc_a)
+                b_rec._resolve_record_tree_media("u3", 1700000100, "not_a_dict")
+                self.assertFalse(b_rec._merge_record_media(deep_new, deep_old))
+                self.assertFalse(b_rec._merge_record_media(cyc_a, cyc_b))
+                self.assertFalse(b_rec._merge_record_media("bad", cyc_b))
