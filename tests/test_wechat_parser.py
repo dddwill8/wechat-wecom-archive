@@ -422,6 +422,130 @@ class WechatParserFidelityAndSafetyTest(unittest.TestCase):
         # ASCII 数字 &#123; 保留
         self.assertEqual(parser.BAD_AMP_RE.sub("&amp;", "&#123;"), "&#123;")
 
+    def test_strip_sender_prefix_and_refermsg_zero_false_positives(self) -> None:
+        # 1) 精准剥离微信内部账号、精确匹配 sender 与群聊 known_users 中的自定义微信号
+        self.assertEqual(
+            parser.strip_sender_prefix("wxid_5405004045811:\n有", is_group=True),
+            ("wxid_5405004045811", "有"),
+        )
+        self.assertEqual(
+            parser.strip_sender_prefix("gh_123456:\r\n通知", is_group=True),
+            ("gh_123456", "通知"),
+        )
+        self.assertEqual(
+            parser.strip_sender_prefix("user@openim:\n你好", is_group=True),
+            ("user@openim", "你好"),
+        )
+        self.assertEqual(
+            parser.strip_sender_prefix("custom_alias:\n正文", sender="custom_alias", is_group=False),
+            ("custom_alias", "正文"),
+        )
+        self.assertEqual(
+            parser.strip_sender_prefix(
+                "custom_member:\n群内消息",
+                is_group=True,
+                known_users={"custom_member"},
+            ),
+            ("custom_member", "群内消息"),
+        )
+
+        # 2) 零误伤边界：普通手打文本、@chatroom、URL 及非群聊未知自定义前缀 100% 原样保留
+        untouched_cases = (
+            ("TODO:\n1. 检查", "", True, {"custom_member"}),
+            ("注意:\n明天开会", "", True, {"custom_member"}),
+            ("Alice:\n不在通讯录", "", True, {"custom_member"}),
+            ("12345@chatroom:\n标题", "12345@chatroom", True, {"12345@chatroom"}),
+            ("https://example.com\n链接", "", True, {"custom_member"}),
+            ("custom_member:\n非群聊不剥离", "", False, {"custom_member"}),
+            ("wxid_5405004045811:\n非群聊未知sender", "", False, None),
+        )
+        for text, sender, is_group, known in untouched_cases:
+            with self.subTest(text=text):
+                self.assertEqual(
+                    parser.strip_sender_prefix(text, sender=sender, is_group=is_group, known_users=known),
+                    ("", text),
+                )
+
+        # 3) <refermsg> 剥离被引用正文中的 wxid_ 前缀
+        quote_xml = (
+            "<msg><appmsg><type>57</type><title>收到</title>"
+            "<refermsg><type>1</type><displayname>陈艳</displayname>"
+            "<chatusr>wxid_5405004045811</chatusr><fromusr>12345@chatroom</fromusr>"
+            "<content>wxid_5405004045811:\n有</content>"
+            "</refermsg></appmsg></msg>"
+        )
+        res_q = parser.parse(49, quote_xml)
+        self.assertEqual(res_q["kind"], "quote")
+        self.assertEqual(res_q["text"], "收到")
+        self.assertEqual(res_q["quoted"], "陈艳：有")
+        self.assertNotIn("wxid_", res_q["quoted"])
+
+        # 4) 合并转发 <refermsgitem> 剥离被引用正文中的 wxid_ 前缀
+        rec_ref_xml = (
+            "<msg><appmsg><type>19</type><title>群聊的聊天记录</title>"
+            "<recorditem><![CDATA[<recordinfo><title>群聊的聊天记录</title><datalist>"
+            '<dataitem datatype="1"><sourcename>张三</sourcename><datadesc>好的</datadesc>'
+            "<refermsgitem><displayname>陈艳</displayname>"
+            "<chatusr>wxid_5405004045811</chatusr><fromusr>12345@chatroom</fromusr>"
+            "<content>wxid_5405004045811:\n有</content></refermsgitem>"
+            "</dataitem></datalist></recordinfo>]]></recorditem></appmsg></msg>"
+        )
+        res_rec = parser.parse(49, rec_ref_xml)
+        self.assertEqual(res_rec["kind"], "record")
+        self.assertEqual(res_rec["record"]["items"][0]["quoted"], "陈艳：有")
+        self.assertNotIn("wxid_", res_rec["record"]["items"][0]["quoted"])
+
+    def test_sysmsg_revoke_and_template_denoising(self) -> None:
+        # 1) 真实形态 revokemsg（正常 XML）：仅提取 <replacemsg>，彻底剔除 <session>/<msgid>/<announcement_id>0
+        revoke_real = (
+            '<sysmsg type="revokemsg"><revokemsg>'
+            "<session>12345@chatroom</session>"
+            "<msgid>10001</msgid>"
+            "<newmsgid>900000001</newmsgid>"
+            '<replacemsg><![CDATA["陈艳" 撤回了一条消息]]></replacemsg>'
+            "<announcement_id>0</announcement_id>"
+            "</revokemsg></sysmsg>"
+        )
+        res_rev = parser.parse(10000, revoke_real)
+        self.assertEqual(res_rev["kind"], "system")
+        self.assertEqual(res_rev["text"], '"陈艳" 撤回了一条消息')
+
+        # 2) 损坏未闭合 XML 的 revokemsg 走线性兜底，同样精确无噪声
+        revoke_broken = (
+            '<sysmsg type="revokemsg"><revokemsg><unclosed>'
+            "<session>12345@chatroom</session>"
+            '<replacemsg><![CDATA["陈艳" 撤回了一条消息]]></replacemsg>'
+            "<announcement_id>0</announcement_id>"
+        )
+        res_rev_broken = parser.parse(10000, revoke_broken)
+        self.assertEqual(res_rev_broken["kind"], "system")
+        self.assertEqual(res_rev_broken["text"], '"陈艳" 撤回了一条消息')
+
+        # 3) <sysmsg type="sysmsgtemplate"> 渲染 $username$、$names$（多成员 + separator）及隐藏动作链接
+        tmpl_xml = (
+            '<sysmsg type="sysmsgtemplate"><sysmsgtemplate>'
+            '<content_template type="tmpl_type_profile">'
+            "<plain><![CDATA[]]></plain>"
+            '<template><![CDATA["$username$"邀请"$names$"加入了群聊$revoke$]]></template>'
+            "<link_list>"
+            '<link name="username" type="link_profile"><memberlist>'
+            "<member><username>wxid_zs</username><nickname><![CDATA[张三]]></nickname></member>"
+            "</memberlist></link>"
+            '<link name="names" type="link_profile">'
+            "<memberlist>"
+            "<member><username>wxid_ls</username><nickname><![CDATA[李四]]></nickname></member>"
+            "<member><username>wxid_ww</username><nickname><![CDATA[王五]]></nickname></member>"
+            "</memberlist>"
+            "<separator><![CDATA[、]]></separator>"
+            "</link>"
+            '<link name="revoke" type="link_revoke_qrcode" hidden="1"><title><![CDATA[撤销]]></title></link>'
+            "</link_list>"
+            "</content_template></sysmsgtemplate></sysmsg>"
+        )
+        res_tmpl = parser.parse(10000, tmpl_xml)
+        self.assertEqual(res_tmpl["kind"], "system")
+        self.assertEqual(res_tmpl["text"], '"张三"邀请"李四、王五"加入了群聊')
+
 
 if __name__ == "__main__":
     unittest.main()

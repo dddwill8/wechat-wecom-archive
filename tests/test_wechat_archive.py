@@ -2667,6 +2667,166 @@ class WechatArchiveTest(unittest.TestCase):
             self.assertEqual(stats2["media_ok"], 0)
             self.assertEqual(stats2["media_miss"], 0)
 
+    def test_group_sender_prefix_backfill_and_incremental_archive_self_heal(self) -> None:
+        """Issue #65: 群聊前缀剥离、历史迁移发言人反补及存量 archive.db 增量原地清洗与 FTS 对齐。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            acc_root = base / "xwechat_files" / "wxid_me"
+            dec_dir = base / "decrypted"
+            out_dir = base / "out"
+            archive_db = out_dir / "archive.db"
+            out_dir.mkdir(parents=True)
+
+            acc = Account(root=str(acc_root), container=tmp, wxid="wxid_me")
+            group_id = "123456@chatroom"
+            tbl = "Msg_" + acc.md5(group_id)
+            ts0 = 1767225600
+
+            _init_contact_db(
+                dec_dir / "contact" / "contact.db",
+                [
+                    ("wxid_me", "", "我本人"),
+                    (group_id, "研发群", "研发群"),
+                    ("wxid_5405004045811", "陈艳", "CY"),
+                    ("custom_member", "王小明", "XM"),
+                ],
+            )
+            _init_session_db(dec_dir / "session" / "session.db", [group_id])
+
+            img_xml = 'wxid_5405004045811:\n<msg><img md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" /></msg>'
+            quote_xml = (
+                "wxid_5405004045811:\n"
+                "<msg><appmsg><type>57</type><title>收到确认</title>"
+                "<refermsg><type>1</type><displayname>陈艳</displayname>"
+                "<chatusr>wxid_5405004045811</chatusr><fromusr>123456@chatroom</fromusr>"
+                "<content>wxid_5405004045811:\n有</content>"
+                "</refermsg></appmsg></msg>"
+            )
+            revoke_xml = (
+                '<sysmsg type="revokemsg"><revokemsg>'
+                "<session>123456@chatroom</session>"
+                "<msgid>1001</msgid><newmsgid>2002</newmsgid>"
+                '<replacemsg><![CDATA["陈艳" 撤回了一条消息]]></replacemsg>'
+                "<announcement_id>0</announcement_id>"
+                "</revokemsg></sysmsg>"
+            )
+
+            # 第一阶段：全新入库（含 real_sender_id == 0 的历史迁移群文本与群图片、自定义微信号前缀与普通手打 TODO:）
+            _init_msg_db(
+                dec_dir / "message" / "message_0.db",
+                [(1, "wxid_me"), (2, "wxid_5405004045811"), (3, "custom_member")],
+                tbl,
+                [
+                    (1, 101, 1, ts0 + 1, "wxid_5405004045811:\n有", b"", 0, 0),
+                    (2, 102, 3, ts0 + 2, img_xml, b"", 0, 0),
+                    (3, 103, 1, ts0 + 3, "custom_member:\n自定义账号发言", b"", 0, 0),
+                    (4, 104, 1, ts0 + 4, "TODO:\n1. 检查", b"", 0, 1),
+                    (5, 105, 49, ts0 + 5, quote_xml, b"", 0, 2),
+                    (6, 106, 10000, ts0 + 6, revoke_xml, b"", 0, 0),
+                ],
+            )
+
+            with Builder(acc, str(dec_dir), str(out_dir), str(archive_db)) as b:
+                stats = b.run(verbose=False)
+            self.assertEqual(stats["new"], 6)
+
+            con = sqlite3.connect(str(archive_db))
+            rows = {
+                r[0]: r[1:]
+                for r in con.execute(
+                    "SELECT uid, sender, sender_name, kind, text, quoted FROM messages"
+                )
+            }
+            # 1) real_sender_id == 0 的历史迁移群文本：剥离前缀且反补 sender / sender_name
+            self.assertEqual(rows[f"{tbl}:1"], ("wxid_5405004045811", "陈艳", "text", "有", ""))
+            # 2) real_sender_id == 0 的历史迁移群图片：反补 sender / sender_name
+            self.assertEqual(rows[f"{tbl}:2"][:3], ("wxid_5405004045811", "陈艳", "image"))
+            # 3) 群聊 known_users 中的自定义微信号前缀剥离与反补
+            self.assertEqual(rows[f"{tbl}:3"], ("custom_member", "王小明", "text", "自定义账号发言", ""))
+            # 4) 手打 TODO:\n1. 检查 100% 原样保留
+            self.assertEqual(rows[f"{tbl}:4"][3], "TODO:\n1. 检查")
+            # 5) 引用回复干净无 wxid_ 前缀
+            self.assertEqual(rows[f"{tbl}:5"][3:], ("收到确认", "陈艳：有"))
+            # 6) 撤回系统消息无尾部 0 噪声
+            self.assertEqual(rows[f"{tbl}:6"][2:4], ("system", '"陈艳" 撤回了一条消息'))
+
+            # 第二阶段：模拟存量已污染 archive.db（注入未剥离正文、污染引用、尾部 0 撤回、空 sender 与手工 quoted）
+            con.execute(
+                "UPDATE messages SET sender='', sender_name='', text='wxid_5405004045811:\n有' WHERE uid=?",
+                (f"{tbl}:1",),
+            )
+            con.execute(
+                "UPDATE messages SET sender='', sender_name='' WHERE uid=?",
+                (f"{tbl}:2",),
+            )
+            con.execute(
+                "UPDATE messages SET quoted='手工历史引用保留' WHERE uid=?",
+                (f"{tbl}:4",),
+            )
+            con.execute(
+                "UPDATE messages SET quoted='陈艳：wxid_5405004045811:\n有' WHERE uid=?",
+                (f"{tbl}:5",),
+            )
+            con.execute(
+                "UPDATE messages SET text='\"陈艳\" 撤回了一条消息0' WHERE uid=?",
+                (f"{tbl}:6",),
+            )
+            con.execute("DELETE FROM msg_fts")
+            con.execute(
+                "INSERT INTO msg_fts(rowid, text, talker_name, uid)"
+                " SELECT rowid,"
+                "  coalesce(text, '') || CASE WHEN quoted IS NOT NULL AND quoted != '' THEN char(10) || quoted ELSE '' END,"
+                "  coalesce(talker_name, ''), uid FROM messages"
+            )
+            con.commit()
+            # 确认清洗前 FTS 确实存在 wxid_5405004045811 污染命中
+            dirty_hits = con.execute(
+                "SELECT uid FROM msg_fts WHERE msg_fts MATCH 'wxid_5405004045811'"
+            ).fetchall()
+            self.assertEqual(sorted(r[0] for r in dirty_hits), [f"{tbl}:1", f"{tbl}:5"])
+            con.close()
+
+            # 执行一次增量 Builder.run() 原地自愈
+            with Builder(acc, str(dec_dir), str(out_dir), str(archive_db)) as b2:
+                stats2 = b2.run(verbose=False)
+            self.assertEqual(stats2["new"], 0)
+            self.assertEqual(stats2["dup"], 6)
+
+            con = sqlite3.connect(str(archive_db))
+            healed = {
+                r[0]: r[1:]
+                for r in con.execute(
+                    "SELECT uid, sender, sender_name, kind, text, quoted FROM messages"
+                )
+            }
+            self.assertEqual(healed[f"{tbl}:1"], ("wxid_5405004045811", "陈艳", "text", "有", ""))
+            self.assertEqual(healed[f"{tbl}:2"][:3], ("wxid_5405004045811", "陈艳", "image"))
+            # 无 <refermsg> 的存量手工 quoted 不被清空
+            self.assertEqual(healed[f"{tbl}:4"][4], "手工历史引用保留")
+            self.assertEqual(healed[f"{tbl}:5"][3:], ("收到确认", "陈艳：有"))
+            self.assertEqual(healed[f"{tbl}:6"][2:4], ("system", '"陈艳" 撤回了一条消息'))
+
+            # FTS 原地清洗对齐：已剥离的 wxid_5405004045811 不再误命中，新文本正常命中
+            self.assertEqual(
+                con.execute(
+                    "SELECT uid FROM msg_fts WHERE msg_fts MATCH 'wxid_5405004045811'"
+                ).fetchall(),
+                [],
+            )
+            self.assertEqual(
+                [r[0] for r in con.execute("SELECT uid FROM msg_fts WHERE msg_fts MATCH '撤回了一条消息'").fetchall()],
+                [f"{tbl}:6"],
+            )
+            self.assertEqual(
+                [r[0] for r in con.execute("SELECT uid FROM msg_fts WHERE msg_fts MATCH '收到确认'").fetchall()],
+                [f"{tbl}:5"],
+            )
+            misaligned = con.execute(
+                "SELECT COUNT(*) FROM messages m JOIN msg_fts f ON m.uid = f.uid WHERE m.rowid != f.rowid"
+            ).fetchone()[0]
+            self.assertEqual(misaligned, 0)
+            con.close()
+
 
 if __name__ == "__main__":
     unittest.main()
