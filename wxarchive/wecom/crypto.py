@@ -142,6 +142,16 @@ def test_key(db_path: str, raw_key: bytes) -> bool:
     return verify_key_bytes(raw_key, page1)
 
 
+def _wal_checksum(data: bytes, big_endian_words: bool,
+                  s1: int = 0, s2: int = 0) -> Tuple[int, int]:
+    """按 SQLite wal.c 规范计算 8 字节对齐数据的累积校验和。"""
+    fmt = ">II" if big_endian_words else "<II"
+    for x0, x1 in struct.iter_unpack(fmt, data):
+        s1 = (s1 + x0 + s2) & 0xFFFFFFFF
+        s2 = (s2 + x1 + s1) & 0xFFFFFFFF
+    return s1, s2
+
+
 def _wal_committed_frames(wal: bytes) -> List[Tuple[int, int, bytes]]:
     """解析 WAL 日志，仅返回截至最后一次已提交事务（commit > 0）的全部有效帧。"""
     if len(wal) < 32:
@@ -149,11 +159,17 @@ def _wal_committed_frames(wal: bytes) -> List[Tuple[int, int, bytes]]:
     magic = int.from_bytes(wal[:4], "big")
     if magic not in (0x377F0682, 0x377F0683):
         return []
+    big_endian_words = magic == 0x377F0683
     ps = int.from_bytes(wal[8:12], "big")
     if ps == 1:
         ps = 65536
     if ps != PAGE_SIZE:
         return []
+
+    s1, s2 = _wal_checksum(wal[:24], big_endian_words)
+    if (s1, s2) != struct.unpack(">II", wal[24:32]):
+        return []
+
     salt = wal[16:24]
     frame_sz = 24 + PAGE_SIZE
     frames: List[Tuple[int, int, bytes]] = []
@@ -165,7 +181,12 @@ def _wal_committed_frames(wal: bytes) -> List[Tuple[int, int, bytes]]:
         commit = int.from_bytes(hdr[4:8], "big")
         if pgno < 1 or hdr[8:16] != salt:
             break
-        frames.append((pgno, commit, wal[off + 24:off + frame_sz]))
+        frame_page = wal[off + 24:off + frame_sz]
+        s1, s2 = _wal_checksum(hdr[:8], big_endian_words, s1, s2)
+        s1, s2 = _wal_checksum(frame_page, big_endian_words, s1, s2)
+        if (s1, s2) != struct.unpack(">II", hdr[16:24]):
+            break
+        frames.append((pgno, commit, frame_page))
         off += frame_sz
 
     last_commit_idx = -1
@@ -177,68 +198,75 @@ def _wal_committed_frames(wal: bytes) -> List[Tuple[int, int, bytes]]:
 
 def decrypt_file(src: str, dst: str, raw_key: Optional[bytes],
                  apply_wal: bool = True) -> Tuple[str, int]:
-    """解密（或原样合并明文库 WAL）单个 .db 文件到 dst。
+    """按页流式解密（或原样合并明文库 WAL）单个 .db 文件到 dst。
 
     返回 ``(状态码, 合并的 WAL 帧数)``，状态码为 ``ok`` / ``plain`` / ``skip`` / ``badkey`` / ``err:*``。
     """
     try:
-        with open(src, "rb") as f:
-            blob = f.read()
+        src_f = open(src, "rb")
     except OSError as exc:
         return "err:%s" % exc, 0
 
-    if len(blob) < PAGE_SIZE:
-        return "skip", 0
-
-    fmt = database_format(blob[:PAGE_SIZE])
-    if fmt == "unknown":
-        return "skip", 0
-    if fmt == "wecom-aes128":
-        if not raw_key or len(raw_key) != 16 or not verify_key_bytes(raw_key, blob[:PAGE_SIZE]):
-            return "badkey", 0
-
-    npages = (len(blob) + PAGE_SIZE - 1) // PAGE_SIZE
-    out = bytearray(npages * PAGE_SIZE)
-    for idx in range(npages):
-        chunk = blob[idx * PAGE_SIZE:(idx + 1) * PAGE_SIZE]
-        if len(chunk) < PAGE_SIZE:
-            chunk = chunk + b"\x00" * (PAGE_SIZE - len(chunk))
-        plain = chunk if fmt == "sqlite" else decrypt_page(raw_key, chunk, idx + 1)  # type: ignore[arg-type]
-        out[idx * PAGE_SIZE:(idx + 1) * PAGE_SIZE] = plain
-
-    wal_applied = 0
-    wal_path = src + "-wal"
-    if apply_wal and os.path.isfile(wal_path):
-        try:
-            with open(wal_path, "rb") as wf:
-                wal_bytes = wf.read()
-        except OSError:
-            wal_bytes = b""
-        final_pages: Optional[int] = None
-        for pgno, commit, frame_page in _wal_committed_frames(wal_bytes):
-            try:
-                plain = frame_page if fmt == "sqlite" else decrypt_page(raw_key, frame_page, pgno)  # type: ignore[arg-type]
-            except ValueError:
-                break
-            start = (pgno - 1) * PAGE_SIZE
-            end = start + PAGE_SIZE
-            if len(out) < end:
-                out.extend(b"\x00" * (end - len(out)))
-            out[start:end] = plain
-            wal_applied += 1
-            if commit > 0:
-                final_pages = commit
-        if final_pages is not None and final_pages > 0:
-            target_len = final_pages * PAGE_SIZE
-            if len(out) > target_len:
-                del out[target_len:]
-
-    os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
     tmp_dst = dst + ".tmp"
-    with open(tmp_dst, "wb") as f:
-        f.write(out)
-    os.replace(tmp_dst, dst)
-    return ("plain" if fmt == "sqlite" else "ok"), wal_applied
+    wal_applied = 0
+    try:
+        with src_f:
+            first_page = src_f.read(PAGE_SIZE)
+            if len(first_page) < PAGE_SIZE:
+                return "skip", 0
+
+            fmt = database_format(first_page)
+            if fmt == "unknown":
+                return "skip", 0
+            if fmt == "wecom-aes128":
+                if not raw_key or len(raw_key) != 16 or not verify_key_bytes(raw_key, first_page):
+                    return "badkey", 0
+
+            os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
+            with open(tmp_dst, "w+b") as out_f:
+                plain1 = first_page if fmt == "sqlite" else decrypt_page(raw_key, first_page, 1)  # type: ignore[arg-type]
+                out_f.write(plain1)
+                page_no = 2
+                while True:
+                    chunk = src_f.read(PAGE_SIZE)
+                    if not chunk:
+                        break
+                    if len(chunk) < PAGE_SIZE:
+                        chunk = chunk + b"\x00" * (PAGE_SIZE - len(chunk))
+                    plain = chunk if fmt == "sqlite" else decrypt_page(raw_key, chunk, page_no)  # type: ignore[arg-type]
+                    out_f.write(plain)
+                    page_no += 1
+
+                wal_path = src + "-wal"
+                if apply_wal and os.path.isfile(wal_path):
+                    try:
+                        with open(wal_path, "rb") as wf:
+                            wal_bytes = wf.read()
+                    except OSError:
+                        wal_bytes = b""
+                    final_pages: Optional[int] = None
+                    for pgno, commit, frame_page in _wal_committed_frames(wal_bytes):
+                        try:
+                            plain = frame_page if fmt == "sqlite" else decrypt_page(raw_key, frame_page, pgno)  # type: ignore[arg-type]
+                        except ValueError:
+                            break
+                        out_f.seek((pgno - 1) * PAGE_SIZE)
+                        out_f.write(plain)
+                        wal_applied += 1
+                        if commit > 0:
+                            final_pages = commit
+                    if final_pages is not None and final_pages > 0:
+                        out_f.truncate(final_pages * PAGE_SIZE)
+
+        os.replace(tmp_dst, dst)
+        return ("plain" if fmt == "sqlite" else "ok"), wal_applied
+    except Exception:
+        if os.path.exists(tmp_dst):
+            try:
+                os.unlink(tmp_dst)
+            except OSError:
+                pass
+        raise
 
 
 def extract_candidate_keys(rec: Optional[Dict]) -> List[bytes]:
