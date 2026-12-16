@@ -23,6 +23,7 @@ import warnings
 
 from .. import archive as archive_mod
 from .. import media as media_mod
+from ..markdown import md_inline_code, md_safe_url, md_single_line
 from . import media as wecom_media
 from . import parser as wecom_parser
 
@@ -445,19 +446,7 @@ class WeComBuilder:
 
     # ---------------------------------------------------------------- 媒体保存
     def _is_safe_archive_media(self, rel_path: Any) -> bool:
-        if not isinstance(rel_path, str):
-            return False
-        rp = rel_path.strip()
-        if not rp or "\x00" in rp or os.path.isabs(rp):
-            return False
-        norm = rp.replace("\\", "/")
-        if ".." in norm.split("/"):
-            return False
-        full_path = os.path.join(self.out_dir, rp)
-        return (
-            media_mod._is_safe_regular_file(full_path, self.media_dir)
-            and media_mod._is_safe_regular_file(full_path, self.out_dir)
-        )
+        return archive_mod._is_safe_archive_media(rel_path, self.out_dir)
 
     def _save_media_meta(self, uid_tag: str, meta: Dict[str, Any], ts: int) -> Tuple[str, str]:
         src = self.media_index.resolve(
@@ -1199,7 +1188,7 @@ class WeComBuilder:
             f.write("# 企业微信聊天归档（账号 %s）\n\n" % self.account.vid)
             f.write("导出时间：%s\n\n" % datetime.datetime.now().strftime("%Y-%m-%d %H:%M"))
             for talker, name, cnt, first, last in sessions:
-                f.write("\n## %s（%d 条）\n\n" % (name or talker, cnt))
+                f.write("\n## %s（%d 条）\n\n" % (md_single_line(name or talker), cnt))
                 f.write("时间范围：%s ~ %s\n\n" % (
                     archive_mod._safe_fmt_ts(first, "%Y-%m-%d", fallback="未知"),
                     archive_mod._safe_fmt_ts(last, "%Y-%m-%d", fallback="未知"),
@@ -1213,15 +1202,16 @@ class WeComBuilder:
                         f.write("\n### %s\n\n" % day)
                         prev_day = day
                     when = archive_mod._safe_fmt_ts(ts, "%H:%M", fallback="未知")
-                    who = "我" if is_self else (sender or "对方")
-                    text_safe = text or ""
-                    line = "- `%s` **%s**：%s" % (when, who, text_safe.replace("\n", " "))
+                    who = md_single_line("我" if is_self else (sender or "对方"))
+                    text_safe = md_single_line(text)
+                    line = "- `%s` **%s**：%s" % (when, who, text_safe)
                     if quoted:
-                        line += "（引用：%s）" % quoted.replace("\n", " ")
-                    if url and url not in text_safe:
-                        line += " <%s>" % url
-                    if mpath:
-                        line += " → `%s`" % mpath
+                        line += "（引用：%s）" % md_single_line(quoted)
+                    safe_url = md_safe_url(url)
+                    if safe_url and safe_url not in text_safe:
+                        line += " <%s>" % safe_url
+                    if mpath and archive_mod._is_safe_archive_media(mpath, self.out_dir):
+                        line += " → %s" % md_inline_code(mpath)
                     f.write(line + "\n")
         return len(sessions)
 
