@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -10,6 +11,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from wxarchive import cli as wx_cli
 from wxarchive import parser as wx_parser
 from wxarchive import viewer
 from wxarchive.archive import SCHEMA
@@ -404,7 +406,7 @@ const modalHtml = makeEl('recBody').innerHTML;
 assert(!modalHtml.includes('href="javascript:'), modalHtml);
 assert(modalHtml.includes('javascript:alert(1)'), modalHtml);
 
-// 6) openExportModal 命令前缀、-w 父目录裁剪与 shQuote 参数
+// 6) openExportModal 命令前缀、--workdir= 父目录裁剪与 shQuote 参数
 cur = 't1';
 dateFrom = '2026-01-01';
 dateTo = '2026-01-31';
@@ -412,10 +414,11 @@ kw = "bad$(id)'quote";
 openExportModal([{uid: 'u1', talker: 't1', time: '2026-01-02 10:00', text: 'hi'}]);
 const cmd = makeEl('expCliCmd').textContent;
 assert(cmd.startsWith('python3 -m wxarchive '), cmd);
-assert(cmd.includes("-w '/tmp/wecom_data'"), cmd);
-assert(cmd.includes("--vid '1688850012345678'"), cmd);
-assert(cmd.includes("--talker 'room$(whoami)`id`'\\''x'\\''$500'"), cmd);
-assert(cmd.includes("--keyword 'bad$(id)'\\''quote'"), cmd);
+assert(cmd.includes("--workdir='/tmp/wecom_data'"), cmd);
+assert(cmd.includes("--platform=wecom"), cmd);
+assert(cmd.includes("--vid='1688850012345678'"), cmd);
+assert(cmd.includes("--talker='room$(whoami)`id`'\\''x'\\''$500'"), cmd);
+assert(cmd.includes("--keyword='bad$(id)'\\''quote'"), cmd);
 assert(!cmd.includes('"'), cmd);
 
 // 7) buildRowsMarkdown 本地时间格式 + 过滤非法 url
@@ -520,20 +523,20 @@ makeEl('payload').textContent = JSON.stringify({
   generated: '2026-01-01 00:00',
 });
 """ + defs_js + r"""
-// 1) 唯一会话名输出 --talker '唯一好友'
+// 1) 唯一会话名输出 --talker='唯一好友'
 cur = 'wxid_unique';
 openExportModal([{uid: 'u1', talker: 'wxid_unique', time: '2026-01-02 10:00', text: 'hi'}]);
-assert(makeEl('expCliCmd').textContent.includes("--talker '唯一好友'"), makeEl('expCliCmd').textContent);
+assert(makeEl('expCliCmd').textContent.includes("--talker='唯一好友'"), makeEl('expCliCmd').textContent);
 
-// 2) 重名会话自动回退输出 --talker '<talker_id>'
+// 2) 重名会话自动回退输出 --talker='<talker_id>'
 cur = '111@chatroom';
 openExportModal([{uid: 'u2', talker: '111@chatroom', time: '2026-01-02 10:00', text: 'hi'}]);
-assert(makeEl('expCliCmd').textContent.includes("--talker '111@chatroom'"), makeEl('expCliCmd').textContent);
+assert(makeEl('expCliCmd').textContent.includes("--talker='111@chatroom'"), makeEl('expCliCmd').textContent);
 
-// 3) s.name 与另一会话 s.talker 碰撞时自动回退输出 --talker '<talker_id>'
+// 3) s.name 与另一会话 s.talker 碰撞时自动回退输出 --talker='<talker_id>'
 cur = 'wxid_a';
 openExportModal([{uid: 'u3', talker: 'wxid_a', time: '2026-01-02 10:00', text: 'hi'}]);
-assert(makeEl('expCliCmd').textContent.includes("--talker 'wxid_a'"), makeEl('expCliCmd').textContent);
+assert(makeEl('expCliCmd').textContent.includes("--talker='wxid_a'"), makeEl('expCliCmd').textContent);
 console.log('COLLISION_OK');
 """
             proc = subprocess.run(
@@ -544,6 +547,326 @@ console.log('COLLISION_OK');
             )
             self.assertEqual(proc.returncode, 0, msg=proc.stderr + "\n" + proc.stdout)
             self.assertIn("COLLISION_OK", proc.stdout)
+
+    def test_collect_readonly_and_non_dict_extra(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            missing_db = tmp_dir / "does_not_exist.db"
+            with self.assertRaises(sqlite3.OperationalError):
+                viewer.collect(str(missing_db))
+            self.assertFalse(missing_db.exists(), "只读模式打开不存在的 DB 不得创建空文件")
+
+            db_path = tmp_dir / "archive #1?v=2.db"
+            _create_archive_db(db_path, with_media_status=True)
+            con = sqlite3.connect(str(db_path))
+            con.execute("INSERT INTO sessions(talker,name,msg_count,first_ts,last_ts) VALUES('t1','A',4,1700000000,1700000300)")
+            con.executemany(
+                "INSERT INTO messages(uid,talker,talker_name,sender_name,is_self,ts,kind,text,url,media_path,quoted,extra) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                [
+                    ("u1", "t1", "A", "张三", 0, 1700000000, "record", "[聊天记录]", "", "", "", "[1, 2, 3]"),
+                    ("u2", "t1", "A", "张三", 0, 1700000100, "record", "[聊天记录]", "", "", "", '"just a string"'),
+                    ("u3", "t1", "A", "张三", 0, 1700000200, "record", "[聊天记录]", "", "", "", "12345"),
+                    ("u4", "t1", "A", "张三", 0, 1700000300, "record", "[聊天记录]", "", "", "", '{"title":"合法","items":[]}'),
+                ],
+            )
+            con.commit()
+            con.close()
+
+            data = viewer.collect(str(db_path), base_dir=str(tmp_dir))
+            by_uid = {m["uid"]: m for m in data["messages"]}
+            self.assertNotIn("record", by_uid["u1"])
+            self.assertNotIn("record", by_uid["u2"])
+            self.assertNotIn("record", by_uid["u3"])
+            self.assertEqual(by_uid["u4"]["record"], {"title": "合法", "items": []})
+
+    def test_viewer_hardening_media_url_md_runtime_recursion_search_and_cli_roundtrip(self) -> None:
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node runtime not available")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "archive.db"
+            out_html = Path(tmp) / "index.html"
+            _create_archive_db(db_path, with_media_status=True)
+            viewer.build(str(db_path), str(out_html))
+            html_text = out_html.read_text(encoding="utf-8")
+
+            scripts = re.findall(r"<script>(.*?)</script>", html_text, re.S)
+            self.assertTrue(scripts)
+            main_js = scripts[-1]
+            init_idx = main_js.index("// ---------------- 事件绑定 ----------------")
+            defs_js = main_js[:init_idx]
+
+            js_test = r"""
+const assert = require('assert');
+const elements = {};
+function makeEl(id){
+  if (!elements[id]) elements[id] = {
+    id, textContent: '', innerHTML: '', value: '', style: {}, src: '',
+    attrs: {},
+    setAttribute(k, v){ this.attrs[k] = v; if (k === 'src') this.src = v; },
+    removeAttribute(k){ delete this.attrs[k]; if (k === 'src') this.src = ''; },
+    classList: { _s: new Set(), add(c){this._s.add(c)}, remove(c){this._s.delete(c)}, contains(c){return this._s.has(c)}, toggle(c, v){ if (v) this._s.add(c); else this._s.delete(c); } },
+    scrollTop: 0,
+    children: [],
+    appendChild(ch){ this.children.push(ch); },
+    addEventListener(){},
+  };
+  return elements[id];
+}
+const document = {
+  getElementById(id){ return makeEl(id); },
+  createElement(tag){ return makeEl('_dyn_' + tag + '_' + Math.random()); },
+  querySelector(){ return null; },
+  querySelectorAll(){ return []; },
+  addEventListener(){},
+};
+makeEl('payload').textContent = JSON.stringify({
+  platform: 'wecom',
+  wxid: '1688850012345678',
+  base_dir: '/tmp/dir>bad/wecom_data/1688850012345678',
+  sessions: [
+    {talker: 't_dash', name: '-h', msg_count: '<img src=x>'},
+    {talker: 't_out', name: '--out=foo', msg_count: 2},
+    {talker: 't_nocopy', name: '--no-copy-media', msg_count: 1},
+    {talker: 't_ctrl', name: "bad\nname\x01", msg_count: 1},
+    {talker: 't_quote', name: "中文 群'名", msg_count: 1},
+  ],
+  messages: [],
+  generated: '2026-01-01 00:00',
+});
+""" + defs_js + r"""
+// 1) HIGH-2: safeMediaHref & normalizeSafeMediaPath & renderMedia & closeLightbox
+for (const bad of [
+  null, undefined, 123, '',
+  'media/\tfoo.png', '\nmedia/a.png', 'media/a.png\r', 'media/a\x01b.png', 'media/a\x7fb.png',
+  'media\\a.png', 'media/sub\\a.png',
+  '/etc/passwd', '/media/a.png', 'keys.json', '../keys.json',
+  'media/../../etc/passwd', 'media/./x.png', 'media/', 'media//a.png',
+  'javascript:alert(1)', 'data:text/html,1', 'https://evil.com/a.png', '//evil.com/a.png'
+]) {
+  assert.strictEqual(safeMediaHref(bad), '', 'should reject: ' + JSON.stringify(bad));
+}
+const complexMedia = 'media/子目录/中文 报告 #1?v=2%20(final).pdf';
+const encodedMedia = safeMediaHref(complexMedia);
+assert.strictEqual(
+  encodedMedia,
+  'media/' + encodeURIComponent('子目录') + '/' + encodeURIComponent('中文 报告 #1?v=2%20(final).pdf')
+);
+const renderedAttach = renderMedia(complexMedia);
+assert(renderedAttach.includes('href="' + encodedMedia + '"'), renderedAttach);
+assert(renderedAttach.includes('📎 中文 报告 #1?v=2%20(final).pdf'), renderedAttach);
+assert(!renderedAttach.includes('📎 %E4%B8%AD'), renderedAttach);
+
+const complexImg = 'media/图 #1?x=1%20(a).png';
+const renderedImg = renderMedia(complexImg);
+assert(renderedImg.includes('src="media/' + encodeURIComponent('图 #1?x=1%20(a).png') + '"'), renderedImg);
+assert(renderedImg.includes('data-zoom="media/' + encodeURIComponent('图 #1?x=1%20(a).png') + '"'), renderedImg);
+
+makeEl('lightboxImg').setAttribute('src', 'media/a.png');
+makeEl('lightbox').classList.add('open');
+closeLightbox();
+assert.strictEqual(makeEl('lightboxImg').src, '');
+assert(!makeEl('lightbox').classList.contains('open'));
+
+// 2) HIGH-3: safeHttpUrl & linkify
+for (const badUrl of [
+  null, 123, '', '   ',
+  'javascript:alert(1)', 'data:text/html,1', 'file:///etc/passwd',
+  'https://example.com/<x>', 'https://example.com/a>b',
+  'https://example.com/a b', 'https://example.com/a\tb', 'https://example.com/a\nb',
+  'https://example.com/a\x01b', 'https://example.com/a"b', "https://example.com/a'b",
+  'https://example.com/a`b', 'https://example.com/a\\b',
+  'https://', 'http://', 'http:///no-host', 'http://:80/no-host', 'http://example.com:0/bad'
+]) {
+  assert.strictEqual(safeHttpUrl(badUrl), '', 'safeHttpUrl should reject: ' + JSON.stringify(badUrl));
+}
+assert.strictEqual(safeHttpUrl(' https://Example.com/中文?a=1#b '), 'https://Example.com/中文?a=1#b');
+assert.strictEqual(safeHttpUrl('http://[::1]:8080/x'), 'http://[::1]:8080/x');
+
+const badLinkified = linkify('空链接 https:// 和 https://) 以及反斜杠 https://example.com\\evil');
+assert(!badLinkified.includes('href="https://"'), badLinkified);
+assert(!badLinkified.includes('\\evil"'), badLinkified);
+assert(badLinkified.includes('href="https://example.com"'), badLinkified);
+
+// 3) MED-4: JS Markdown export escaping & path boundary & inline code
+assert.strictEqual(mdInlineCode('plain'), '`plain`');
+assert.strictEqual(mdInlineCode('a`b'), '``a`b``');
+assert.strictEqual(mdInlineCode('`a`'), '`` `a` ``');
+assert.strictEqual(mdInlineCode('``a``'), '``` ``a`` ```');
+assert.strictEqual(mdInlineCode(' a '), '`  a  `');
+assert.strictEqual(mdInlineCode('   '), '`   `');
+assert.strictEqual(mdInlineCode(0), '`0`');
+
+assert.strictEqual(mdEscapeLabel('a\\b[c]d\ne\x01f'), 'a\\\\b\\[c\\]d ef');
+assert.strictEqual(mdEscapeDest('media/a%b<c>d\\e#f?g\x01h (中文).png'), 'media/a%25b%3Cc%3Ed%5Ce%23f%3Fg%01h (中文).png');
+assert.strictEqual(mdMediaLine('keys.json', 'rel'), '');
+assert.strictEqual(mdMediaLine('media/../keys.json', 'rel'), '');
+const absMdLine = mdMediaLine('media/图 #1?v=2%20(1).png', 'abs', 'a[b]\\c\nd');
+assert.strictEqual(
+  absMdLine,
+  '![a\\[b\\]\\\\c d](</tmp/dir%3Ebad/wecom_data/1688850012345678/media/图 %231%3Fv=2%2520(1).png>)'
+);
+
+// 非法 media_path 时不得隐藏 [图片] 占位文案；空时间消息不输出空 ## 标题
+kw = 'a`b';
+const mdEdge = buildRowsMarkdown([
+  {uid: 1, talker: 't1', talker_name: '群`名', sender_name: 'A', is_self: 0, time: '', kind: 'image', text: '[图片]', url: '', media_path: '../evil.png'},
+  {uid: 2, talker: 't1', talker_name: '群`名', sender_name: 'B', is_self: 0, time: '2026-01-02 10:00', kind: 'image', text: '[图片]', url: '', media_path: 'media/ok.png'},
+], 'rel');
+assert(mdEdge.includes('``a`b``'), mdEdge);
+assert(mdEdge.includes('[图片]'), mdEdge);
+assert(!mdEdge.includes('\n## \n'), mdEdge);
+assert(mdEdge.includes('\n## 2026-01-02\n'), mdEdge);
+kw = '';
+
+// 4) MED-5: esc(0), non-string fields, non-array items, applyQuickRange & date filtering
+assert.strictEqual(esc(0), '0');
+assert.strictEqual(esc(123), '123');
+assert.strictEqual(esc(null), '');
+assert.strictEqual(esc(undefined), '');
+
+const weirdMsg = {
+  uid: 0, talker: 123, talker_name: 456, sender_name: 789, is_self: 0,
+  time: null, kind: 'record', text: 0, url: 999, quoted: 0,
+  record: { title: 42, items: 'not-an-array' },
+};
+assert.strictEqual(typeof renderBody(weirdMsg), 'string');
+assert.strictEqual(typeof renderRecordCard(weirdMsg.record), 'string');
+assert.strictEqual(typeof buildRowsMarkdown([weirdMsg], 'rel'), 'string');
+recordStack = [weirdMsg.record];
+renderModal();
+assert(makeEl('recBody').innerHTML.includes('该组记录为空'));
+recordStack = [];
+
+DATA.messages = [
+  {uid: 1, talker: 't_dash', time: '2026-01-10 09:00', text: 'early'},
+  {uid: 2, talker: 't_dash', time: '2026-01-15 10:00', text: 'mid'},
+  {uid: 3, talker: 't_dash', time: '', text: 'empty time at tail'},
+];
+cur = 't_dash';
+applyQuickRange('7');
+assert.strictEqual(dateTo, '2026-01-15');
+assert.strictEqual(dateFrom, '2026-01-09');
+assert(!dateFrom.includes('NaN') && !dateTo.includes('NaN'));
+const filteredWithDate = getFilteredRows();
+assert.strictEqual(filteredWithDate.length, 2);
+assert(filteredWithDate.every(r => r.time !== ''));
+
+// 全为空时间时回退本地当天日期，不出 NaN
+DATA.messages = [{uid: 10, talker: 't_dash', time: '', text: 'only empty'}];
+applyQuickRange('7');
+assert(/^\d{4}-\d{2}-\d{2}$/.test(dateTo), dateTo);
+assert(/^\d{4}-\d{2}-\d{2}$/.test(dateFrom), dateFrom);
+applyQuickRange('all');
+
+// 5) MED-6: 深层嵌套 (>16) 与环引用截断不抛 RangeError
+let deepRec = { title: 'leaf', items: [{ sender: 'A', kind: 'text', text: 'bottom', media_path: 'media/a.png' }] };
+for (let i = 0; i < 25; i++){
+  deepRec = { title: 'L' + i, items: [{ sender: 'A', kind: 'record', record: deepRec }] };
+}
+assert(countNested(deepRec) <= MAX_RECORD_DEPTH);
+assert.strictEqual(countRecordMedia(deepRec), 0);
+const deepMd = renderRecordMdLines(deepRec, 'rel', 1).join('\n');
+assert(deepMd.includes('已省略'), deepMd);
+
+const cycA = { title: 'cycA', items: [] };
+const cycB = { title: 'cycB', items: [{ sender: 'B', kind: 'record', record: cycA, media_path: 'media/c.png' }] };
+cycA.items.push({ sender: 'A', kind: 'record', record: cycB, text: 'needle_in_cycle' });
+assert.strictEqual(typeof countNested(cycA), 'number');
+assert.strictEqual(typeof countRecordMedia(cycA), 'number');
+const cycMd = renderRecordMdLines(cycA, 'rel', 1).join('\n');
+assert(cycMd.includes('已省略'), cycMd);
+
+// 6) LOW-2: renderBody m.url, prototype chips, esc(msg_count) & esc(d), empty day, recursive search
+const bUrlNew = renderBody({ kind: 'link', text: '看看这个', url: 'https://example.com/only-in-url' });
+assert(bUrlNew.includes('href="https://example.com/only-in-url"'), bUrlNew);
+const bUrlDup = renderBody({ kind: 'link', text: '见 https://example.com/dup', url: '  https://example.com/dup  ' });
+assert.strictEqual((bUrlDup.match(/href="https:\/\/example\.com\/dup"/g) || []).length, 1, bUrlDup);
+
+for (const protoKind of ['toString', 'constructor', '__proto__']) {
+  const protoHtml = renderBody({ kind: protoKind, text: 'hi' });
+  assert(!protoHtml.includes('class="chip"'), protoHtml);
+  assert(!protoHtml.includes('function'), protoHtml);
+}
+
+renderSessions();
+const sessHtml = makeEl('sessions').children.map(c => c.innerHTML).join('');
+assert(sessHtml.includes('&lt;img src=x&gt;'), sessHtml);
+assert(!sessHtml.includes('<img src=x>'), sessHtml);
+
+DATA.messages = [
+  {uid: 'm1', talker: 't_dash', time: '', text: 'no time'},
+  {uid: 'm2', talker: 't_dash', time: '2026-01-02 10:00', text: 'normal'},
+  {
+    uid: 'm3', talker: 't_dash', time: '2026-01-02 11:00', kind: 'record', text: '[聊天记录]',
+    record: {
+      title: '外层标题',
+      items: [
+        { sender: 'A', kind: 'text', text: '子项正文alpha', quoted: '子项引用beta', title: '子项标题gamma', url: 'https://example.com/delta' },
+        { sender: 'B', kind: 'record', record: cycA },
+      ],
+    },
+  },
+];
+cur = 't_dash';
+kw = '';
+renderStream();
+const streamHtml = makeEl('stream').innerHTML;
+assert(!streamHtml.includes('<div class="day"></div>'), streamHtml);
+assert(streamHtml.includes('<div class="day">2026-01-02</div>'), streamHtml);
+
+for (const needle of ['外层标题', '子项正文alpha', '子项引用beta', '子项标题gamma', 'example.com/delta', 'needle_in_cycle']) {
+  kw = needle;
+  const hits = getFilteredRows();
+  assert.strictEqual(hits.length, 1, 'search failed for: ' + needle);
+  assert.strictEqual(hits[0].uid, 'm3');
+}
+kw = '';
+
+// 7) 导出多种危险 CLI 参数供 Python shlex + argparse 往返联合验证
+const cliSamples = [];
+const cases = [
+  { cur: 't_dash', from: '2026-01-01', to: '2026-01-31', kw: '-h', expectedTalker: '-h' },
+  { cur: 't_out', from: '', to: '', kw: '--out=foo', expectedTalker: '--out=foo' },
+  { cur: 't_nocopy', from: '', to: '', kw: '--no-copy-media', expectedTalker: '--no-copy-media' },
+  { cur: 't_ctrl', from: '', to: '', kw: "a\nb\x00c", expectedTalker: 't_ctrl' },
+  { cur: 't_quote', from: '2026-02-01', to: '2026-02-28', kw: "中文 '单引号' -k", expectedTalker: "中文 群'名" },
+];
+for (const c of cases) {
+  cur = c.cur;
+  dateFrom = c.from;
+  dateTo = c.to;
+  kw = c.kw;
+  openExportModal([{uid: 'u1', talker: c.cur, time: '2026-01-02 10:00', text: 'hi'}]);
+  cliSamples.push({ cmd: makeEl('expCliCmd').textContent, expectedTalker: c.expectedTalker, from: c.from, to: c.to, kw: c.kw.replace(/[\x00-\x1f\x7f]/g, '') });
+}
+console.log('HARDEN_JSON:' + JSON.stringify(cliSamples));
+"""
+            proc = subprocess.run(
+                [node_bin, "-e", js_test],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr + "\n" + proc.stdout)
+            m = re.search(r"HARDEN_JSON:(\[.*\])", proc.stdout)
+            self.assertIsNotNone(m, msg=proc.stdout)
+            cli_samples = json.loads(m.group(1))
+            parser = wx_cli.build_parser()
+            for sample in cli_samples:
+                tokens = shlex.split(sample["cmd"])
+                self.assertEqual(tokens[:3], ["python3", "-m", "wxarchive"])
+                args = parser.parse_args(tokens[3:])
+                self.assertEqual(args.cmd, "md")
+                self.assertEqual(args.platform, "wecom")
+                self.assertEqual(args.workdir, "/tmp/dir>bad/wecom_data")
+                self.assertEqual(args.wxid, "1688850012345678")
+                self.assertEqual(args.talker, sample["expectedTalker"])
+                self.assertEqual(args.date_from or "", sample["from"])
+                self.assertEqual(args.date_to or "", sample["to"])
+                self.assertEqual(args.keyword or "", sample["kw"])
 
 
 if __name__ == "__main__":
