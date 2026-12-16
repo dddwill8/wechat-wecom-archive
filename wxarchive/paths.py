@@ -18,7 +18,7 @@ import hashlib
 import os
 import re
 from dataclasses import dataclass, field
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 # 4.x 容器路径（第一个是最常见的）
 CONTAINER_CANDIDATES = [
@@ -68,6 +68,21 @@ def find_app() -> Optional[str]:
     return None
 
 
+def find_message_shards(msg_dir: str) -> List[Tuple[int, str]]:
+    """扫描 msg_dir 下匹配 ^message_(\\d+)\\.db$ 的常规文件，按分片整数序号升序返回 (shard_idx, fpath)。"""
+    if not os.path.isdir(msg_dir):
+        return []
+    shards: List[Tuple[int, str]] = []
+    for fname in os.listdir(msg_dir):
+        m = re.match(r"^message_(\d+)\.db$", fname)
+        if m:
+            fpath = os.path.join(msg_dir, fname)
+            if os.path.isfile(fpath):
+                shards.append((int(m.group(1)), fpath))
+    shards.sort(key=lambda x: x[0])
+    return shards
+
+
 @dataclass
 class Account:
     """一个微信账号在磁盘上的全部入口。"""
@@ -103,17 +118,17 @@ class Account:
     def message_dbs(self) -> List[str]:
         """按分片整数序号升序返回全部主消息库 message_<k>.db。"""
         msg_dir = os.path.join(self.db_storage, "message")
-        if not os.path.isdir(msg_dir):
-            return []
-        shards = []
-        for fname in os.listdir(msg_dir):
-            m = re.match(r"^message_(\d+)\.db$", fname)
-            if m:
-                fpath = os.path.join(msg_dir, fname)
-                if os.path.isfile(fpath):
-                    shards.append((int(m.group(1)), fpath))
-        shards.sort(key=lambda x: x[0])
-        return [p for _, p in shards]
+        return [p for _, p in find_message_shards(msg_dir)]
+
+    def msg_storage_size(self) -> int:
+        """汇总所有现存消息库分片的字节总大小。"""
+        total = 0
+        for p in self.message_dbs():
+            try:
+                total += os.path.getsize(p)
+            except OSError:
+                pass
+        return total
 
     @property
     def message_db(self) -> str:
@@ -220,6 +235,5 @@ def pick_account(wxid: Optional[str] = None, container: Optional[str] = None) ->
         raise SystemExit("找不到 wxid=%s，可选：%s" % (wxid, [a.wxid for a in accounts]))
     if len(accounts) == 1:
         return accounts[0]
-    # 多个账号时选消息库最大的那个
-    return max(accounts, key=lambda a: os.path.getsize(a.message_db)
-               if os.path.exists(a.message_db) else 0)
+    # 多个账号时选消息库总大小最大的那个
+    return max(accounts, key=lambda a: a.msg_storage_size())

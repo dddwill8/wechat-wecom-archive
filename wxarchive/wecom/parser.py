@@ -19,7 +19,10 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from . import pb
 from ..parser import sanitize_http_url
 
-URL_RE = re.compile(r"https?://[^\s\u4e00-\u9fff<>\"'`]+", re.I)
+URL_RE = re.compile(
+    r"https?://[^\s\u4e00-\u9fff\u3000-\u303f\uff00-\uffef\u2014\u2018-\u201d\u2026<>\"'`]+",
+    re.I,
+)
 HEX32_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 HEX32_FIND_RE = re.compile(r"[0-9a-fA-F]{32}")
 NAME_EXT_RE = re.compile(r"\.[A-Za-z0-9]{1,12}$")
@@ -46,7 +49,7 @@ def extract_urls(text: str, skip_cdn: bool = True) -> List[str]:
         return []
     out: List[str] = []
     for raw_u in URL_RE.findall(text):
-        u = raw_u.rstrip(").,;，。；）】]\"'")
+        u = raw_u.rstrip(").,;!?]\"'")
         if skip_cdn and any(x in u.lower() for x in ("wwcdn.weixin", "qlogo.cn", "qpic.cn")):
             continue
         if u and u not in out:

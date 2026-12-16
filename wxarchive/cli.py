@@ -146,7 +146,8 @@ def _wx_doctor(args) -> int:
         print("  %s" % a.wxid)
         print("      数据目录   %s" % a.root)
         print("      数据库     %d 个" % len(dbs))
-        print("      消息库     %s" % ("ok" if os.path.exists(a.message_db) else "缺失"))
+        shards = a.message_dbs()
+        print("      消息库     %s" % ("ok（%d 个分片）" % len(shards) if shards else "缺失"))
         print("      媒体 code  %s" % a.media_code())
 
     acc = paths.pick_account(args.wxid)
@@ -231,7 +232,7 @@ def _wx_export(args) -> int:
     base = workdir(args.workdir)
     acc = paths.pick_account(args.wxid)
     dec = os.path.join(base, "decrypted")
-    if not os.path.exists(os.path.join(dec, "message", "message_0.db")):
+    if not paths.find_message_shards(os.path.join(dec, "message")):
         print("还没有解密后的库，先运行：python3 -m wxarchive decrypt")
         return 1
     mk = media_mod.derive_media_key(acc)
@@ -631,10 +632,10 @@ def cmd_search(args) -> int:
     like_pat = "%%%s%%" % _escape_like(kw_stripped)
     like_sql = (
         "select datetime(ts,'unixepoch','localtime') time, talker_name,"
-        " sender_name, is_self, kind, text, media_path from messages"
+        " sender_name, is_self, kind, text, quoted, media_path from messages"
         " where (text like ? escape '\\' or quoted like ? escape '\\'"
         " or talker_name like ? escape '\\')"
-        " order by ts desc limit ?"
+        " order by ts desc, rowid desc limit ?"
     )
     try:
         if len(kw_stripped) < 3:
@@ -642,10 +643,10 @@ def cmd_search(args) -> int:
         else:
             kw = kw_stripped.replace('"', '""')
             fts_sql = (
-                "select m.time, m.talker_name, m.sender_name, m.is_self, m.kind, m.text, m.media_path"
-                " from msg_fts f join (select uid, datetime(ts,'unixepoch','localtime') time,"
-                " talker_name, sender_name, is_self, kind, text, media_path from messages) m"
-                " on m.uid = f.uid where msg_fts match ? order by m.uid limit ?"
+                "select datetime(m.ts,'unixepoch','localtime') time, m.talker_name,"
+                " m.sender_name, m.is_self, m.kind, m.text, m.quoted, m.media_path"
+                " from msg_fts f join messages m on m.uid = f.uid"
+                " where msg_fts match ? order by m.ts desc, m.rowid desc limit ?"
             )
             try:
                 rows = con.execute(fts_sql, ('"%s"' % kw, args.limit)).fetchall()
@@ -655,8 +656,12 @@ def cmd_search(args) -> int:
         con.close()
     for r in rows:
         who = "我" if r["is_self"] else (r["sender_name"] or "")
+        text_raw = (r["text"] or "").strip()
+        quoted_raw = (r["quoted"] or "").strip()
         print("[%s] %s · %s：%s" % (r["time"], r["talker_name"], who,
                                     (r["text"] or "").replace("\n", " ")[:160]))
+        if quoted_raw and quoted_raw != text_raw:
+            print("        ↳ 引用：%s" % quoted_raw.replace("\n", " ")[:160])
         if r["media_path"]:
             print("        → %s" % r["media_path"])
     print("\n共 %d 条" % len(rows))
