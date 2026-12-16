@@ -92,6 +92,35 @@ class WechatParserDosAndXmlSecurityTest(unittest.TestCase):
         self.assertEqual(parser._extract_voice_transcript(b"\x08" + b"\xff" * 100_000), "")
         self.assertLess(time.monotonic() - t0, 0.5)
 
+    def test_find_tag_span_linear_caches_gt_and_close_tag_in_linear_time(self) -> None:
+        # 1) 重复未闭合开始标签 + 末尾单 '>'（无缓存 gt 会退化为 O(N^2)）
+        t0 = time.monotonic()
+        self.assertIsNone(parser._find_tag_span_linear("<title " * 40000 + ">", "title"))
+        self.assertEqual(
+            parser._extract_tag_linear("<title " * 40000 + ">ok</title>", "title"),
+            "ok",
+        )
+        self.assertLess(time.monotonic() - t0, 0.5)
+
+        # 2) 大量空 CDATA + 末尾闭合标签（无缓存 c_idx 会退化为 O(N^2)）
+        payload = "<recorditem>" + "<![CDATA[]]>" * 40000 + "</recorditem>"
+        t0 = time.monotonic()
+        span = parser._find_tag_span_linear(payload, "recorditem")
+        self.assertLess(time.monotonic() - t0, 0.5)
+        self.assertIsNotNone(span)
+        assert span is not None
+        self.assertEqual(span[0], 0)
+        self.assertEqual(span[3], len(payload))
+
+        # 3) CDATA 内嵌伪闭合标签，跳过所有 CDATA 定位真实闭合标签且保持线性耗时
+        fake_close = "<recorditem>" + "<![CDATA[</recorditem>]]>" * 20000 + "</recorditem>"
+        t0 = time.monotonic()
+        span2 = parser._find_tag_span_linear(fake_close, "recorditem")
+        self.assertLess(time.monotonic() - t0, 0.5)
+        self.assertIsNotNone(span2)
+        assert span2 is not None
+        self.assertEqual(span2[3], len(fake_close))
+
 
 class WechatParserFidelityAndSafetyTest(unittest.TestCase):
     """HIGH-10 / MED-7 / LOW-7 / MED-6: 内容保真、异常安全、VoIP 与防递归。"""
@@ -231,6 +260,16 @@ class WechatParserFidelityAndSafetyTest(unittest.TestCase):
                 res = parser.parse(34, f'<msg><voicemsg voicelength="{raw_len}" /></msg>')
                 self.assertEqual(res["kind"], "voice")
                 self.assertEqual(res["text"], expected)
+
+        # 语音 packed_info_data 传入 memoryview 不抛 AttributeError 且正常提取转文字
+        transcript_bytes = "你好语音转文字".encode("utf-8")
+        sub_field_2 = bytes([0x12, len(transcript_bytes)]) + transcript_bytes
+        pb_field_5 = bytes([0x2A, len(sub_field_2)]) + sub_field_2
+        mv_packed = memoryview(pb_field_5)
+        self.assertEqual(parser._extract_voice_transcript(mv_packed), "你好语音转文字")
+        res_mv = parser.parse(34, '<msg><voicemsg voicelength="2000" /></msg>', packed=mv_packed)
+        self.assertEqual(res_mv["kind"], "voice")
+        self.assertEqual(res_mv["text"], "[语音 2″]\n你好语音转文字")
 
         # local_type 非整型不抛 TypeError
         for bad_type in (None, "not-an-int", True, []):

@@ -159,7 +159,9 @@ def parse(local_type: int, content: str, packed: bytes = b"") -> Dict:
     out: Dict = {"kind": "other", "text": "", "url": "", "title": "",
                  "md5": "", "quoted": "", "appmsg_type": ""}
     content = _sanitize_surrogates(content)
-    if not isinstance(packed, (bytes, bytearray, memoryview)):
+    if isinstance(packed, memoryview):
+        packed = packed.tobytes()
+    elif not isinstance(packed, (bytes, bytearray)):
         packed = b""
 
     if main == MAIN_TEXT:
@@ -472,6 +474,8 @@ def _extract_voice_transcript(packed: bytes) -> str:
     """从语音消息的 packed_info_data (Protobuf 字段 5.2) 提取微信自带转文字缓存。"""
     if not packed:
         return ""
+    if isinstance(packed, memoryview):
+        packed = packed.tobytes()
 
     def read_varint(buf: bytes, i: int):
         shift = 0
@@ -763,6 +767,7 @@ def _find_tag_span_linear(content: str, tag: str) -> Optional[Tuple[int, int, in
     clen = len(close_tag)
     n = len(content)
     pos = 0
+    gt = -1
     while pos < n:
         idx = content.find(open_prefix, pos)
         if idx == -1:
@@ -774,9 +779,10 @@ def _find_tag_span_linear(content: str, tag: str) -> Optional[Tuple[int, int, in
         if ch not in (">", "/", " ", "\t", "\r", "\n"):
             pos = after
             continue
-        gt = content.find(">", after)
-        if gt == -1:
-            return None
+        if gt < after:
+            gt = content.find(">", after)
+            if gt == -1:
+                return None
         next_lt = content.find("<", after, gt)
         if next_lt != -1:
             pos = next_lt
@@ -786,10 +792,12 @@ def _find_tag_span_linear(content: str, tag: str) -> Optional[Tuple[int, int, in
             continue
         scan = gt + 1
         end = -1
+        c_idx = -1
         while scan < n:
-            c_idx = content.find(close_tag, scan)
-            if c_idx == -1:
-                return None
+            if c_idx < scan:
+                c_idx = content.find(close_tag, scan)
+                if c_idx == -1:
+                    return None
             cd_idx = content.find("<![CDATA[", scan, c_idx)
             if cd_idx == -1:
                 end = c_idx
