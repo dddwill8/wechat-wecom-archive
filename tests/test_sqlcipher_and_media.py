@@ -1216,6 +1216,393 @@ class MediaTest(unittest.TestCase):
                 f.write(b"x")
             self.assertEqual(media.find_image_variants(acc, orphan_hex, ts, [h]), [orphan_img])
 
+    def test_is_safe_regular_file_hardening(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = os.path.join(d, "root")
+            sub = os.path.join(root, "sub")
+            outside_dir = os.path.join(d, "outside_dir")
+            os.makedirs(sub, exist_ok=True)
+            os.makedirs(outside_dir, exist_ok=True)
+
+            inside_ok = os.path.join(root, "inside.txt")
+            with open(inside_ok, "wb") as f:
+                f.write(b"ok")
+            # 同名诱饵 escape.txt（用于复现 abspath 词法折叠 sym/../escape.txt 绕过）
+            decoy_inside = os.path.join(root, "escape.txt")
+            with open(decoy_inside, "wb") as f:
+                f.write(b"decoy")
+            outside_escape = os.path.join(d, "escape.txt")
+            with open(outside_escape, "wb") as f:
+                f.write(b"secret")
+
+            os.symlink(outside_dir, os.path.join(root, "sym"))
+            rec_dir = os.path.join(root, "Rec")
+            os.makedirs(rec_dir, exist_ok=True)
+            rec_dat = os.path.join(rec_dir, "rec.dat")
+            with open(rec_dat, "wb") as f:
+                f.write(b"rec")
+            os.symlink(rec_dir, os.path.join(root, "link2rec"))
+
+            # FIFO 管道
+            fifo_p = os.path.join(root, "pipe.fifo")
+            os.mkfifo(fifo_p)
+
+            # POSIX 硬链接（st_nlink > 1）必须放行
+            hardlink_p = os.path.join(sub, "hardlink.txt")
+            os.link(inside_ok, hardlink_p)
+            self.assertGreater(os.stat(hardlink_p).st_nlink, 1)
+
+            # 1) 拦截 sym/../escape.txt、link2rec/../rec.dat、尾部斜杠、FIFO、中间软链
+            self.assertFalse(media._is_safe_regular_file(os.path.join(root, "sym", "..", "escape.txt"), root))
+            self.assertFalse(media._is_safe_regular_file(os.path.join(root, "link2rec", "..", "rec.dat"), root))
+            self.assertFalse(media._is_safe_regular_file(inside_ok + os.sep, root))
+            self.assertFalse(media._is_safe_regular_file(fifo_p, root))
+            self.assertFalse(media._is_safe_regular_file(os.path.join(root, "link2rec", "rec.dat"), root))
+
+            # 2) 放行合法常规文件与 POSIX 硬链接
+            self.assertTrue(media._is_safe_regular_file(inside_ok, root))
+            self.assertTrue(media._is_safe_regular_file(hardlink_p, root))
+
+            # 3) 双向兼容 /var <-> /private/var（或父级软链）
+            real_root = os.path.realpath(root)
+            real_inside = os.path.realpath(inside_ok)
+            self.assertTrue(media._is_safe_regular_file(real_inside, root))
+            self.assertTrue(media._is_safe_regular_file(inside_ok, real_root))
+            alias_parent = os.path.join(d, "alias_parent")
+            os.symlink(real_root, alias_parent)
+            self.assertTrue(media._is_safe_regular_file(os.path.join(alias_parent, "inside.txt"), real_root))
+            self.assertTrue(media._is_safe_regular_file(real_inside, alias_parent))
+
+            # 4) 相对路径兼容
+            orig_cwd = os.getcwd()
+            try:
+                os.chdir(d)
+                self.assertTrue(media._is_safe_regular_file(os.path.join("root", "inside.txt"), "root"))
+                self.assertTrue(media._is_safe_regular_file(os.path.join("root", ".", "sub", "hardlink.txt"), "root"))
+                self.assertFalse(media._is_safe_regular_file(os.path.join("root", "sym", "..", "escape.txt"), "root"))
+            finally:
+                os.chdir(orig_cwd)
+
+    def test_save_image_copy_media_and_v2_files_security(self):
+        with tempfile.TemporaryDirectory() as d:
+            png_a = b"\x89PNG\r\n\x1a\n" + b"AAAA" * 4
+            png_b = b"\x89PNG\r\n\x1a\n" + b"BBBB" * 4  # 与 png_a 等长不同内容
+            src_a = os.path.join(d, "a.b.dat")
+            src_dot = os.path.join(d, ".dat")
+            src_b = os.path.join(d, "b.dat")
+            with open(src_a, "wb") as f:
+                f.write(png_a)
+            with open(src_dot, "wb") as f:
+                f.write(png_a)
+            with open(src_b, "wb") as f:
+                f.write(png_b)
+
+            out_dir = os.path.join(d, "out")
+            os.makedirs(out_dir, exist_ok=True)
+
+            # 1) 非法 name 抛 ValueError
+            for bad_name in ("", ".", "..", "../escape", "/abs/path", "a/b", "a\\b", "bad\x00name", "bad\nname"):
+                with self.assertRaises(ValueError, msg=f"save_image should reject {bad_name!r}"):
+                    media.save_image(src_a, out_dir, None, name=bad_name)
+                with self.assertRaises(ValueError, msg=f"copy_media should reject {bad_name!r}"):
+                    media.copy_media(src_a, out_dir, bad_name)
+
+            # 2) 预置目标软链与悬空目标软链均不覆写/不创建外部文件，权限 0o600
+            victim = os.path.join(d, "victim.txt")
+            with open(victim, "wb") as f:
+                f.write(b"KEEP_VICTIM")
+            dangling_target = os.path.join(d, "should_not_exist.txt")
+
+            os.symlink(victim, os.path.join(out_dir, "sym_img.png"))
+            os.symlink(dangling_target, os.path.join(out_dir, "dang_img.png"))
+            p_sym = media.save_image(src_a, out_dir, None, name="sym_img")
+            p_dang = media.save_image(src_a, out_dir, None, name="dang_img")
+            self.assertEqual(stat.S_IMODE(os.stat(p_sym).st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(os.stat(p_dang).st_mode), 0o600)
+            self.assertFalse(os.path.islink(p_sym))
+            self.assertFalse(os.path.islink(p_dang))
+            with open(victim, "rb") as f:
+                self.assertEqual(f.read(), b"KEEP_VICTIM")
+            self.assertFalse(os.path.exists(dangling_target))
+
+            os.symlink(victim, os.path.join(out_dir, "sym_copy.bin"))
+            os.symlink(dangling_target, os.path.join(out_dir, "dang_copy.bin"))
+            c_sym = media.copy_media(src_a, out_dir, "sym_copy.bin")
+            c_dang = media.copy_media(src_a, out_dir, "dang_copy.bin")
+            self.assertEqual(stat.S_IMODE(os.stat(c_sym).st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(os.stat(c_dang).st_mode), 0o600)
+            with open(victim, "rb") as f:
+                self.assertEqual(f.read(), b"KEEP_VICTIM")
+            self.assertFalse(os.path.exists(dangling_target))
+
+            # 3) copy_media 同名等长不同内容正确覆写；samefile 无损返回且权限 0o600
+            c1 = media.copy_media(src_a, out_dir, "same_len.bin")
+            c2 = media.copy_media(src_b, out_dir, "same_len.bin")
+            self.assertEqual(c1, c2)
+            with open(c2, "rb") as f:
+                self.assertEqual(f.read(), png_b)
+            self.assertEqual(stat.S_IMODE(os.stat(c2).st_mode), 0o600)
+            os.chmod(c2, 0o644)
+            c_same = media.copy_media(c2, out_dir, "same_len.bin")
+            self.assertEqual(c_same, c2)
+            with open(c_same, "rb") as f:
+                self.assertEqual(f.read(), png_b)
+            self.assertEqual(stat.S_IMODE(os.stat(c_same).st_mode), 0o600)
+
+            # 4) save_image 处理 a.b.dat 与 .dat 不截断、不产隐藏 .png
+            p_ab = media.save_image(src_a, out_dir, None)
+            self.assertEqual(os.path.basename(p_ab), "a.b.png")
+            p_dot = media.save_image(src_dot, out_dir, None)
+            self.assertFalse(os.path.basename(p_dot).startswith("."))
+            self.assertEqual(
+                os.path.basename(p_dot),
+                hashlib.md5(png_a).hexdigest()[:16] + ".png",
+            )
+
+            # 5) _v2_files 跳过软链且遇 FIFO 不挂死
+            acc = Account(root=os.path.join(d, "xwechat_files", "wxid_v2"), container=d, wxid="wxid_v2")
+            img_dir = os.path.join(acc.attach_dir, "t1", "2026-01", "Img")
+            os.makedirs(img_dir, exist_ok=True)
+            real_v2 = os.path.join(img_dir, "real.dat")
+            with open(real_v2, "wb") as f:
+                f.write(media.V2_SIG + b"\x00" * 30)
+            outside_v2 = os.path.join(d, "out_v2.dat")
+            with open(outside_v2, "wb") as f:
+                f.write(media.V2_SIG + b"\x00" * 30)
+            os.symlink(outside_v2, os.path.join(img_dir, "sym.dat"))
+            fifo_dat = os.path.join(img_dir, "pipe.dat")
+            os.mkfifo(fifo_dat)
+
+            found_v2 = media._v2_files(acc)
+            self.assertEqual(found_v2, [real_v2])
+            self.assertIsNone(media.save_image(fifo_dat, out_dir, None))
+            self.assertIsNone(media.save_image(os.path.join(img_dir, "sym.dat"), out_dir, None))
+
+    def test_rec_index_cross_session_isolation_key_norm_and_hardlink_hardening(self):
+        with tempfile.TemporaryDirectory() as d:
+            acc = Account(root=os.path.join(d, "xwechat_files", "wxid_rec"), container=d, wxid="wxid_rec")
+            t1_md5 = acc.md5("wxid_t1")
+            t2_md5 = acc.md5("wxid_t2")
+            h16 = "1234567890abcdef"
+
+            # Rec/Img, Rec/V, Rec/F
+            rec_img = os.path.join(acc.attach_dir, t1_md5, "2026-01", "Rec", h16, "Img")
+            rec_v = os.path.join(acc.attach_dir, t1_md5, "2026-01", "Rec", h16, "V")
+            rec_f = os.path.join(acc.attach_dir, t1_md5, "2026-01", "Rec", h16, "F")
+            bubble_dir = os.path.join(acc.cache_dir, "2026-01", "Message", t1_md5, "RecTmp", "10_0", "Bubble")
+            for p in (rec_img, rec_v, rec_f, bubble_dir):
+                os.makedirs(p, exist_ok=True)
+
+            for fn in ("0_h", "0_h.dat", "0_t.dat", "1_H.DAT"):
+                with open(os.path.join(rec_img, fn), "wb") as f:
+                    f.write(b"img")
+            for fn in ("0_t.jpg", "0_thumb.jpg", "0.mp4"):
+                with open(os.path.join(rec_v, fn), "wb") as f:
+                    f.write(b"vid")
+            doc_p = os.path.join(rec_f, "doc.v1.pdf")
+            with open(doc_p, "wb") as f:
+                f.write(b"pdf")
+            bub_p = os.path.join(bubble_dir, "0_b.jpg")
+            with open(bub_p, "wb") as f:
+                f.write(b"bub")
+
+            # hardlink.db 测试：WAL 只读目录 + 坏行不中断后续合法行 + 画质排序
+            hl_u_dir = os.path.join(acc.attach_dir, "u1", "u2", "Img")
+            os.makedirs(hl_u_dir, exist_ok=True)
+            hl_t = os.path.join(hl_u_dir, "good_t.dat")
+            hl_h = os.path.join(hl_u_dir, "good_h.dat")
+            for p in (hl_t, hl_h):
+                with open(p, "wb") as f:
+                    f.write(b"hl")
+
+            dec_dir = os.path.join(d, "dec")
+            hl_dir = os.path.join(dec_dir, "hardlink")
+            os.makedirs(hl_dir, exist_ok=True)
+            hl_db = os.path.join(hl_dir, "hardlink.db")
+            con = sqlite3.connect(hl_db)
+            con.execute("PRAGMA journal_mode=WAL")
+            con.execute("CREATE TABLE dir2id(rowid INTEGER PRIMARY KEY, username TEXT)")
+            con.execute("CREATE TABLE image_hardlink_info_v4(md5 TEXT, file_name TEXT, dir1 INTEGER, dir2 INTEGER)")
+            con.execute("INSERT INTO dir2id VALUES(1, 'u1'), (2, 'u2'), (3, '../bad'), (4, 'a/b')")
+            # 先插坏行，再插合法行
+            con.execute("INSERT INTO image_hardlink_info_v4 VALUES('m_bad1', 'good_t.dat', 3, 2)")
+            con.execute("INSERT INTO image_hardlink_info_v4 VALUES('m_bad2', '../good_t.dat', 1, 2)")
+            con.execute("INSERT INTO image_hardlink_info_v4 VALUES('m_bad3', 'good_t.dat', 1, 4)")
+            con.execute("INSERT INTO image_hardlink_info_v4 VALUES('m_ok', 'good_t.dat', 1, 2)")
+            con.commit()
+            con.close()
+
+            # 设为只读目录与只读文件，验证只读 WAL 库可正常加载
+            os.chmod(hl_db, 0o400)
+            os.chmod(hl_dir, 0o500)
+            try:
+                idx = media.RecIndex(acc, dec_dir)
+            finally:
+                os.chmod(hl_dir, 0o700)
+                os.chmod(hl_db, 0o600)
+
+            # 跨会话隔离：t2 不能拿到 t1 的 doc.v1.pdf；t1 正常召回
+            self.assertIsNone(idx.find_file(None, t2_md5, "", title="doc.v1.pdf"))
+            self.assertEqual(idx.find_file(None, t1_md5, "", title="doc.v1.pdf"), doc_p)
+            self.assertIsNone(idx.find_file(None, t1_md5, "", title="../doc.v1.pdf"))
+
+            # 键名归一化验证
+            slot = idx.by_slot[(t1_md5, h16)]
+            self.assertEqual(len(slot["img"]["0"]), 3)
+            self.assertEqual(len(slot["img"]["1"]), 1)
+            self.assertEqual([os.path.basename(p) for p in slot["vid"]["0"]], ["0.mp4"])
+            self.assertEqual(slot["file"]["doc.v1"], [doc_p])
+            self.assertEqual(idx.by_bubble[(t1_md5, "10")]["0"], bub_p)
+
+            # hardlink 坏行不中断合法行且保留 _h > _t 排序
+            self.assertNotIn("m_bad1", idx.hardlink_img)
+            self.assertNotIn("m_bad2", idx.hardlink_img)
+            self.assertNotIn("m_bad3", idx.hardlink_img)
+            self.assertEqual(idx.hardlink_img["m_ok"], [hl_h, hl_t])
+
+            # hardlink/ 父目录软链拦截
+            dec_sym = os.path.join(d, "dec_sym")
+            os.makedirs(dec_sym, exist_ok=True)
+            os.symlink(hl_dir, os.path.join(dec_sym, "hardlink"))
+            idx_sym = media.RecIndex(acc, dec_sym)
+            self.assertEqual(idx_sym.hardlink_img, {})
+
+    def test_find_image_variants_traversal_and_std_to_hd_cross_month_fallback(self):
+        ts = 1700000000
+        month = media._month_dir(ts)
+        with tempfile.TemporaryDirectory() as d:
+            acc = Account(root=os.path.join(d, "xwechat_files", "wxid_img"), container=d, wxid="wxid_img")
+            talker = "wxid_peer"
+            chat_root = acc.chat_attach_dir(talker)
+            cur_img = os.path.join(chat_root, month, "Img")
+            old_img = os.path.join(chat_root, "2020-01", "Img")
+            rec_img = os.path.join(chat_root, "Rec", "abcd1234abcd1234", "Img")
+            for p in (cur_img, old_img, rec_img):
+                os.makedirs(p, exist_ok=True)
+
+            # 1) packed_hex 含路径穿越尝试穿透到 Rec/ 必须被拦截
+            rec_target = os.path.join(rec_img, "secret.dat")
+            with open(rec_target, "wb") as f:
+                f.write(b"rec-secret")
+            self.assertEqual(
+                media.find_image_variants(acc, talker, ts, ["../../Rec/abcd1234abcd1234/Img/secret"]),
+                [],
+            )
+
+            # 2) 当月仅有标准图 .dat (tier=1) 时回查跨月找到 _h.dat (tier=0)
+            h = "33333333333333333333333333333333"
+            p_std = os.path.join(cur_img, h + ".dat")
+            p_hd = os.path.join(old_img, h + "_h.dat")
+            for p in (p_std, p_hd):
+                with open(p, "wb") as f:
+                    f.write(b"x")
+            got = media.find_image_variants(acc, talker, ts, [h])
+            self.assertEqual(got, [p_hd, p_std])
+
+    def test_huge_digits_no_crash_in_media_codes_and_derive_media_key(self):
+        with tempfile.TemporaryDirectory() as d:
+            huge = "9" * 5000
+            kv_huge = os.path.join(d, f"key_{huge}_1.statistic")
+            kv_ok = os.path.join(d, "key_1234567_2.statistic")
+            acc = Account(
+                root=os.path.join(d, "xwechat_files", f"wxid_{huge}"),
+                container=d,
+                wxid=f"wxid_{huge}",
+                kvcomm_files=[kv_huge, kv_ok],
+            )
+            self.assertEqual(acc.media_codes(), [1234567])
+            k = media.derive_media_key(acc)
+            self.assertIsNotNone(k)
+            self.assertEqual(k.code, 1234567)
+
+    def test_wxgf_to_image_ffmpeg_flags_and_symlink_safety(self):
+        with tempfile.TemporaryDirectory() as d:
+            out_noext = os.path.join(d, "sample")
+            wxgf_payload = b"wxgf\x00\x00\x00\x01\x40\x01\x02\x03"
+
+            victim_hevc = os.path.join(d, "victim_hevc.bin")
+            with open(victim_hevc, "wb") as f:
+                f.write(b"KEEP_HEVC")
+            dangling_png = os.path.join(d, "dangling_out.png")
+            os.symlink(victim_hevc, out_noext + ".hevc")
+            os.symlink(dangling_png, out_noext + ".wxgf_tmp.png")
+
+            seen_cmd = []
+
+            def fake_ok(cmd, **kwargs):
+                seen_cmd.append(list(cmd))
+                with open(cmd[-1], "wb") as fh:
+                    fh.write(b"\x89PNG\r\n\x1a\nOK")
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with mock.patch("wxarchive.media.shutil.which", return_value="/usr/bin/ffmpeg"):
+                with mock.patch("wxarchive.media.subprocess.run", side_effect=fake_ok):
+                    res = media.wxgf_to_image(wxgf_payload, out_noext)
+
+            self.assertEqual(res, out_noext + ".png")
+            self.assertEqual(stat.S_IMODE(os.stat(res).st_mode), 0o600)
+            self.assertEqual(len(seen_cmd), 1)
+            cmd = seen_cmd[0]
+            self.assertIn("-nostdin", cmd)
+            self.assertEqual(cmd[cmd.index("-threads") + 1], "1")
+            self.assertEqual(cmd[cmd.index("-protocol_whitelist") + 1], "file")
+            with open(victim_hevc, "rb") as f:
+                self.assertEqual(f.read(), b"KEEP_HEVC")
+            self.assertFalse(os.path.exists(dangling_png))
+
+    def test_decrypt_dat_v2_exact_len_v0_jpeg_markers_and_find_video(self):
+        mkey = media.MediaKey(aes=b"0123456789abcdef", xor=0x11, code=17, wxid="wxid_test")
+        with tempfile.TemporaryDirectory() as d:
+            # 1) V2 xor 截断与尾部脏数据均抛 ValueError
+            v2_short_xor = os.path.join(d, "v2_short_xor.dat")
+            with open(v2_short_xor, "wb") as f:
+                f.write(media.V2_SIG + struct.pack("<II", 16, 10) + b"\x01" + b"\x00" * (16 + 16 + 4))
+            with self.assertRaises(ValueError):
+                media.decrypt_dat(v2_short_xor, mkey)
+
+            v2_trailing = os.path.join(d, "v2_trailing.dat")
+            with open(v2_trailing, "wb") as f:
+                f.write(media.V2_SIG + struct.pack("<II", 16, 4) + b"\x01" + b"\x00" * (16 + 16 + 8))
+            with self.assertRaises(ValueError):
+                media.decrypt_dat(v2_trailing, mkey)
+
+            # 2) V0 JPEG 拒绝 0xFD 等非法首段及非法段长，兼容既有 22B 合成样本
+            bad_fd = bytes(b ^ 0x33 for b in (b"\xff\xd8\xff\xfd\x00\x04" + b"\x00" * 10))
+            p_fd = os.path.join(d, "bad_fd.dat")
+            with open(p_fd, "wb") as f:
+                f.write(bad_fd)
+            self.assertEqual(media.decrypt_dat(p_fd, None)[1], "bin")
+
+            bad_len = bytes(b ^ 0x33 for b in (b"\xff\xd8\xff\xe0\x00\xff" + b"\x00" * 10))
+            p_blen = os.path.join(d, "bad_len.dat")
+            with open(p_blen, "wb") as f:
+                f.write(bad_len)
+            self.assertEqual(media.decrypt_dat(p_blen, None)[1], "bin")
+
+            # 3) find_video 兼容带 .mp4 后缀并优先命中当月目录
+            ts = 1700000000
+            month = media._month_dir(ts)
+            acc = Account(root=os.path.join(d, "xwechat_files", "wxid_vid"), container=d, wxid="wxid_vid")
+            old_vdir = os.path.join(acc.video_dir, "2020-01")
+            cur_vdir = os.path.join(acc.video_dir, month)
+            os.makedirs(old_vdir, exist_ok=True)
+            os.makedirs(cur_vdir, exist_ok=True)
+
+            old_mp4 = os.path.join(old_vdir, "clip.mp4")
+            cur_mp4 = os.path.join(cur_vdir, "clip.mp4")
+            cur_thumb = os.path.join(cur_vdir, "clip_thumb.jpg")
+            for p in (old_mp4, cur_mp4, cur_thumb):
+                with open(p, "wb") as f:
+                    f.write(b"v")
+
+            got_src, got_thumb = media.find_video(acc, ["clip.mp4"], ts)
+            self.assertEqual(got_src, cur_mp4)
+            self.assertEqual(got_thumb, cur_thumb)
+            idx = media.MediaDirIndex(acc.video_dir)
+            got_src2, got_thumb2 = media.find_video(acc, ["clip.mp4"], ts, index=idx)
+            self.assertEqual(got_src2, cur_mp4)
+            self.assertEqual(got_thumb2, cur_thumb)
+
 
 if __name__ == "__main__":
     unittest.main()

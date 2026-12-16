@@ -13,12 +13,22 @@
 """
 from __future__ import annotations
 
-import glob
 import hashlib
 import os
 import re
+import stat
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
+
+_WXID_SUFFIX_RE = re.compile(r"_[0-9a-fA-F]{4}$")
+
+
+def clean_wxid(wxid: str) -> str:
+    """保守剥离末尾 4 位十六进制设备后缀（如 wxid_a_b_8a1e -> wxid_a_b、alice_1a2b -> alice）。"""
+    if not wxid:
+        return wxid
+    stripped = _WXID_SUFFIX_RE.sub("", wxid)
+    return stripped if stripped else wxid
 
 # 4.x 容器路径（第一个是最常见的）
 CONTAINER_CANDIDATES = [
@@ -70,14 +80,22 @@ def find_app() -> Optional[str]:
 
 def find_message_shards(msg_dir: str) -> List[Tuple[int, str]]:
     """扫描 msg_dir 下匹配 ^message_(\\d+)\\.db$ 的常规文件，按分片整数序号升序返回 (shard_idx, fpath)。"""
-    if not os.path.isdir(msg_dir):
+    try:
+        if os.path.islink(msg_dir) or not os.path.isdir(msg_dir):
+            return []
+        entries = os.listdir(msg_dir)
+    except OSError:
         return []
     shards: List[Tuple[int, str]] = []
-    for fname in os.listdir(msg_dir):
+    for fname in entries:
         m = re.match(r"^message_(\d+)\.db$", fname)
         if m:
             fpath = os.path.join(msg_dir, fname)
-            if os.path.isfile(fpath):
+            try:
+                st = os.lstat(fpath)
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode):
                 shards.append((int(m.group(1)), fpath))
     shards.sort(key=lambda x: x[0])
     return shards
@@ -106,10 +124,7 @@ class Account:
         self.video_dir = os.path.join(self.msg_dir, "video")
         self.file_dir = os.path.join(self.msg_dir, "file")
         self.cache_dir = os.path.join(self.root, "cache")
-        parts = self.wxid.split("_")
-        self.wxid_clean = ("_".join(parts[:2])
-                           if self.wxid.startswith("wxid_") and len(parts) >= 3
-                           else self.wxid)
+        self.wxid_clean = clean_wxid(self.wxid)
 
     def is_me(self, username: str) -> bool:
         return username in (self.wxid, self.wxid_clean)
@@ -147,11 +162,26 @@ class Account:
         return os.path.join(self.db_storage, "session", "session.db")
 
     def db_files(self) -> List[str]:
+        try:
+            if os.path.islink(self.db_storage) or not os.path.isdir(self.db_storage):
+                return []
+        except OSError:
+            return []
         out = []
-        for base, _, files in os.walk(self.db_storage):
+        for base, dirs, files in os.walk(self.db_storage, followlinks=False, onerror=lambda _e: None):
+            dirs[:] = [
+                d for d in dirs
+                if not os.path.islink(os.path.join(base, d))
+            ]
             for f in files:
                 if f.endswith(".db"):
-                    out.append(os.path.join(base, f))
+                    p = os.path.join(base, f)
+                    try:
+                        st = os.lstat(p)
+                    except OSError:
+                        continue
+                    if stat.S_ISREG(st.st_mode):
+                        out.append(p)
         return sorted(out)
 
     # ---- 目录名即 md5(会话 id) ----
@@ -167,9 +197,12 @@ class Account:
         """从 kvcomm 统计文件名里提取全部非零候选 UIN（跳过 key_0_*）。"""
         seen, out = set(), []
         for f in self.kvcomm_files:
-            m = re.search(r"key_(?:reportnow_)?(\d+)_", os.path.basename(f))
+            m = re.search(r"key_(?:reportnow_)?(\d{1,20})_", os.path.basename(f))
             if m:
-                val = int(m.group(1))
+                try:
+                    val = int(m.group(1))
+                except ValueError:
+                    continue
                 if val > 0 and val not in seen:
                     seen.add(val)
                     out.append(val)
@@ -180,20 +213,52 @@ class Account:
         return codes[0] if codes else None
 
 
-def _find_kvcomm(container: str) -> List[str]:
-    pats = [
-        os.path.join(container, "app_data", "**", "key_*.statistic"),
-        os.path.join(container, "**", "kvcomm", "key_*"),
-    ]
+def _find_kvcomm(container: str, max_depth: int = 4) -> List[str]:
+    try:
+        if not container or not os.path.isdir(container):
+            return []
+    except OSError:
+        return []
     seen, out = set(), []
-    for pat in pats:
-        for f in glob.glob(pat, recursive=True):
-            if f in seen:
+    for base, dirs, files in os.walk(container, followlinks=False, onerror=lambda _e: None):
+        rel = os.path.relpath(base, container)
+        rel_parts = [] if rel == "." else rel.split(os.sep)
+        depth = len(rel_parts)
+        if depth >= max_depth:
+            dirs[:] = []
+        else:
+            kept_dirs = []
+            for d in sorted(dirs):
+                if d == "xwechat_files":
+                    continue
+                dp = os.path.join(base, d)
+                try:
+                    if os.path.islink(dp):
+                        continue
+                except OSError:
+                    continue
+                kept_dirs.append(d)
+            dirs[:] = kept_dirs
+        in_app_data = bool(rel_parts and rel_parts[0] == "app_data")
+        in_kvcomm = bool(rel_parts and rel_parts[-1] == "kvcomm")
+        if not (in_app_data or in_kvcomm):
+            continue
+        for f in sorted(files):
+            if not f.startswith("key_"):
                 continue
-            if os.path.isfile(f) and os.path.getsize(f) > 0:
-                seen.add(f)
-                out.append(f)
-    return out
+            if not (in_kvcomm or (in_app_data and f.endswith(".statistic"))):
+                continue
+            p = os.path.join(base, f)
+            if p in seen:
+                continue
+            try:
+                st = os.lstat(p)
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode) and st.st_size > 0:
+                seen.add(p)
+                out.append(p)
+    return sorted(out)
 
 
 def find_accounts(container: Optional[str] = None) -> List[Account]:
@@ -202,13 +267,25 @@ def find_accounts(container: Optional[str] = None) -> List[Account]:
     if not container:
         return []
     base = os.path.join(container, "xwechat_files")
+    try:
+        if not os.path.isdir(base):
+            return []
+        names = sorted(os.listdir(base))
+    except OSError:
+        return []
     kvcomm = _find_kvcomm(container)
     out = []
-    for name in sorted(os.listdir(base)):
-        root = os.path.join(base, name)
-        if not os.path.isdir(root) or name == "all_users":
+    for name in names:
+        if name == "all_users":
             continue
-        if not os.path.isdir(os.path.join(root, "db_storage")):
+        root = os.path.join(base, name)
+        db_storage = os.path.join(root, "db_storage")
+        try:
+            if os.path.islink(root) or not os.path.isdir(root):
+                continue
+            if os.path.islink(db_storage) or not os.path.isdir(db_storage):
+                continue
+        except OSError:
             continue
         out.append(Account(root=root, container=container, wxid=name, kvcomm_files=kvcomm))
     return out
@@ -232,6 +309,14 @@ def pick_account(wxid: Optional[str] = None, container: Optional[str] = None) ->
         for a in accounts:
             if a.wxid == wxid:
                 return a
+        clean_matches = [a for a in accounts if a.wxid_clean == wxid]
+        if len(clean_matches) == 1:
+            return clean_matches[0]
+        if len(clean_matches) > 1:
+            raise SystemExit(
+                "wxid=%s 匹配到多个账号目录：%s，请指定完整目录名"
+                % (wxid, [a.wxid for a in clean_matches])
+            )
         raise SystemExit("找不到 wxid=%s，可选：%s" % (wxid, [a.wxid for a in accounts]))
     if len(accounts) == 1:
         return accounts[0]

@@ -1240,6 +1240,74 @@ class WechatArchiveTest(unittest.TestCase):
             self.assertEqual((out_dir / inner_img["media_path"]).read_bytes(), rec_hd_webp)
             self.assertFalse(old_rec_thumb.exists())
 
+    def test_paths_hardening_kvcomm_symlinks_clean_wxid_and_pick_account(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+
+            # 1) 缺 xwechat_files 返回 []
+            empty_c = base / "empty_container"
+            empty_c.mkdir()
+            self.assertEqual(wx_paths.find_accounts(str(empty_c)), [])
+
+            # 2) _find_kvcomm 对含 [1]/* 的容器路径正确工作、剪枝 xwechat_files、跳过软链
+            special_c = base / "box_[1]_*"
+            kv_ok = special_c / "app_data" / "net" / "kvcomm" / "key_123456_a.statistic"
+            kv_ok.parent.mkdir(parents=True)
+            kv_ok.write_bytes(b"ok")
+            kv_in_xwechat = special_c / "xwechat_files" / "kvcomm" / "key_999999_b.statistic"
+            kv_in_xwechat.parent.mkdir(parents=True)
+            kv_in_xwechat.write_bytes(b"should-prune")
+            kv_sym_target = base / "outside_kv.statistic"
+            kv_sym_target.write_bytes(b"outside")
+            os.symlink(str(kv_sym_target), str(kv_ok.parent / "key_777777_sym.statistic"))
+
+            found_kv = wx_paths._find_kvcomm(str(special_c))
+            self.assertEqual(found_kv, [str(kv_ok)])
+
+            # 3) find_accounts / find_message_shards / db_files 过滤软链并容错 OSError
+            acc1_db = special_c / "xwechat_files" / "wxid_a_b_8a1e" / "db_storage" / "message"
+            acc1_db.mkdir(parents=True)
+            (acc1_db / "message_0.db").write_bytes(b"db0")
+            outside_db = base / "outside.db"
+            outside_db.write_bytes(b"ext")
+            os.symlink(str(outside_db), str(acc1_db / "message_1.db"))
+            os.symlink(str(outside_db), str(acc1_db.parent / "linked.db"))
+
+            # 软链账号目录与软链 db_storage 均被跳过
+            real_other = base / "real_other_acc"
+            (real_other / "db_storage").mkdir(parents=True)
+            os.symlink(str(real_other), str(special_c / "xwechat_files" / "wxid_sym_acc"))
+            sym_db_acc = special_c / "xwechat_files" / "wxid_sym_db"
+            sym_db_acc.mkdir(parents=True)
+            os.symlink(str(real_other / "db_storage"), str(sym_db_acc / "db_storage"))
+
+            accts = wx_paths.find_accounts(str(special_c))
+            self.assertEqual([a.wxid for a in accts], ["wxid_a_b_8a1e"])
+            acc1 = accts[0]
+            self.assertEqual([idx for idx, _ in wx_paths.find_message_shards(str(acc1_db))], [0])
+            self.assertEqual([os.path.basename(p) for p in acc1.db_files()], ["message_0.db"])
+
+            # 4) clean_wxid 覆盖 wxid_a_b_8a1e 与 alice_1a2b，且 media.clean_wxid 复用同一实现
+            self.assertIs(media_mod.clean_wxid, wx_paths.clean_wxid)
+            self.assertEqual(wx_paths.clean_wxid("wxid_a_b_8a1e"), "wxid_a_b")
+            self.assertEqual(wx_paths.clean_wxid("alice_1a2b"), "alice")
+            self.assertEqual(wx_paths.clean_wxid("_1a2b"), "_1a2b")
+            self.assertEqual(wx_paths.clean_wxid("wxid_plain"), "wxid_plain")
+            self.assertEqual(acc1.wxid_clean, "wxid_a_b")
+            self.assertTrue(acc1.is_me("wxid_a_b_8a1e"))
+            self.assertTrue(acc1.is_me("wxid_a_b"))
+
+            # 5) pick_account 兼容 wxid_clean，且多账号同 wxid_clean 时明确报错列出候选目录名
+            self.assertEqual(wx_paths.pick_account(wxid="wxid_a_b", container=str(special_c)).wxid, "wxid_a_b_8a1e")
+            acc2_db = special_c / "xwechat_files" / "wxid_a_b_9f00" / "db_storage" / "message"
+            acc2_db.mkdir(parents=True)
+            (acc2_db / "message_0.db").write_bytes(b"db0")
+            self.assertEqual(wx_paths.pick_account(wxid="wxid_a_b_9f00", container=str(special_c)).wxid, "wxid_a_b_9f00")
+            with self.assertRaises(SystemExit) as cm_amb:
+                wx_paths.pick_account(wxid="wxid_a_b", container=str(special_c))
+            self.assertIn("wxid_a_b_8a1e", str(cm_amb.exception))
+            self.assertIn("wxid_a_b_9f00", str(cm_amb.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
