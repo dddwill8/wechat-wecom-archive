@@ -7,7 +7,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from wxarchive.archive import Builder, SCHEMA, export_segment_markdown
+from wxarchive import media as media_mod
+from wxarchive.archive import Builder, SCHEMA, export_segment_markdown, normalize_ts, unzstd
 from wxarchive.paths import Account
 
 
@@ -434,6 +435,191 @@ class WechatArchiveTest(unittest.TestCase):
             self.assertNotIn("outside_secret.txt", md_nocopy)
             self.assertNotIn("/etc/passwd", md_nocopy)
             self.assertNotIn("sym_out.txt", md_nocopy)
+
+    def test_abnormal_timestamps_normalize_and_export_without_loss(self) -> None:
+        self.assertEqual(normalize_ts(None), 0)
+        self.assertEqual(normalize_ts(True), 0)
+        self.assertEqual(normalize_ts(0), 0)
+        self.assertEqual(normalize_ts(-42), 0)
+        self.assertEqual(normalize_ts("not-a-ts"), 0)
+        self.assertEqual(normalize_ts(1767225600000), 1767225600)
+        self.assertEqual(normalize_ts(1767225600000000), 1767225600)
+        self.assertEqual(normalize_ts(9999999999999999999), 0)
+        self.assertEqual(media_mod._month_dir(None), "0000-00")
+        self.assertEqual(media_mod._month_dir(0), "0000-00")
+        self.assertEqual(media_mod._month_dir(-10), "0000-00")
+        self.assertEqual(media_mod._month_dir(9999999999999999999), "0000-00")
+        self.assertRegex(media_mod._month_dir(1767225600000), r"^2026-0[12]$|^\d{4}-\d{2}$")
+        self.assertNotEqual(media_mod._month_dir(1767225600000), "0000-00")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            acc_root = base / "xwechat_files" / "wxid_me"
+            dec_dir = base / "decrypted"
+            out_dir = base / "out"
+            out_dir.mkdir(parents=True)
+            acc = Account(root=str(acc_root), container=tmp, wxid="wxid_me")
+
+            _init_contact_db(
+                dec_dir / "contact" / "contact.db",
+                [("wxid_me", "", "我"), ("wxid_peer", "好友", "好友")],
+            )
+            _init_session_db(dec_dir / "session" / "session.db", ["wxid_peer"])
+            import hashlib
+            t_md5 = hashlib.md5(b"wxid_peer").hexdigest()
+            _init_msg_db(
+                dec_dir / "message" / "message_0.db",
+                [(1, "wxid_peer"), (2, "wxid_me")],
+                f"Msg_{t_md5}",
+                [
+                    (1, 101, 1, None, b"m_null", b"", 0, 1),
+                    (2, 102, 1, 0, b"m_zero", b"", 0, 1),
+                    (3, 103, 1, -5, b"m_neg", b"", 0, 1),
+                    (4, 104, 1, 1767225600000, b"m_ms", b"", 0, 1),
+                    (5, 105, 1, 1767225605000000, b"m_us", b"", 0, 1),
+                    (6, 106, 1, 99999999999999999, b"m_huge", b"", 0, 1),
+                    (7, 107, 1, 1767225610, b"m_sec", b"", 0, 2),
+                ],
+            )
+
+            archive_db = out_dir / "archive.db"
+            b = Builder(acc, str(dec_dir), str(out_dir), str(archive_db))
+            stats = b.run(verbose=False)
+            self.assertEqual(stats["new"], 7)
+
+            # sessions.first_ts 不被异常 0 拉回 1970-01-01
+            row = b.con.execute(
+                "SELECT msg_count, first_ts, last_ts FROM sessions WHERE talker='wxid_peer'"
+            ).fetchone()
+            self.assertEqual(row, (7, 1767225600, 1767225610))
+
+            jsonl_path = out_dir / "messages.jsonl"
+            md_path = out_dir / "messages.md"
+            self.assertEqual(b.export_jsonl(str(jsonl_path)), 7)
+            self.assertEqual(b.export_markdown(str(md_path)), 1)
+            b.close()
+
+            seg_dir = out_dir / "seg_ts"
+            res = export_segment_markdown(str(archive_db), str(out_dir), str(seg_dir), talker="wxid_peer")
+            self.assertEqual(res["messages"], 7)
+
+            # 存量库含原始 None / 负数 / 超大整数 ts 时导出同样不崩溃
+            con = sqlite3.connect(str(archive_db))
+            con.execute(
+                "INSERT INTO messages(uid,talker,talker_name,sender,sender_name,is_self,ts,local_type,"
+                "kind,text,url,quoted,media_path,media_kind,src_table,extra) "
+                "VALUES('legacy_null','wxid_peer','好友','wxid_peer','好友',0,NULL,1,'text','legacy','','','','','m',''),"
+                "('legacy_huge','wxid_peer','好友','wxid_peer','好友',0,99999999999999999,1,'text','huge','','','','','m','')"
+            )
+            con.commit()
+            con.close()
+            b2 = Builder(acc, str(dec_dir), str(out_dir), str(archive_db))
+            self.assertEqual(b2.export_jsonl(str(out_dir / "legacy.jsonl")), 9)
+            self.assertEqual(b2.export_markdown(str(out_dir / "legacy.md")), 1)
+            b2.close()
+            res2 = export_segment_markdown(str(archive_db), str(out_dir), str(out_dir / "seg_legacy"), talker="wxid_peer")
+            self.assertEqual(res2["messages"], 9)
+
+    def test_unzstd_multiframe_and_max_bytes_truncation(self) -> None:
+        import zstandard
+
+        comp = zstandard.ZstdCompressor()
+        single = comp.compress("你好，微信归档".encode("utf-8"))
+        self.assertEqual(unzstd(single), "你好，微信归档")
+
+        multi = comp.compress(b"hello ") + comp.compress(b"world!")
+        self.assertEqual(unzstd(multi), "hello world!")
+
+        big_plain = b"A" * 150000
+        big_zstd = comp.compress(big_plain)
+        out = unzstd(big_zstd, max_bytes=1024)
+        self.assertEqual(len(out), 1024)
+        self.assertEqual(out, "A" * 1024)
+
+    def test_export_segment_markdown_talker_short_circuit_and_like_escape(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            out_dir = base / "out"
+            out_dir.mkdir(parents=True)
+            archive_db = out_dir / "archive.db"
+            b = Builder(
+                Account(root=str(base / "xwechat_files" / "wxid_me"), container=tmp, wxid="wxid_me"),
+                str(base / "dec"),
+                str(out_dir),
+                str(archive_db),
+            )
+            b.close()
+
+            con = sqlite3.connect(str(archive_db))
+            sessions = [
+                ("wxid_zs", "张三", 1, 1767225600, 1767225600),
+                ("111@chatroom", "张三项目评审群", 1, 1767225601, 1767225601),
+                ("222@chatroom", "重名群", 1, 1767225602, 1767225602),
+                ("333@chatroom", "重名群", 1, 1767225603, 1767225603),
+                ("444@chatroom", "进度_50%汇报", 2, 1767225604, 1767225605),
+                ("555@chatroom", "进度A50B汇报", 1, 1767225606, 1767225606),
+            ]
+            con.executemany(
+                "INSERT INTO sessions(talker,name,msg_count,first_ts,last_ts) VALUES(?,?,?,?,?)",
+                sessions,
+            )
+            msgs = [
+                ("u1", "wxid_zs", "张三", "wxid_zs", "张三", 0, 1767225600, 1, "text", "私聊秘密", "", "", "", "", "m", ""),
+                ("u2", "111@chatroom", "张三项目评审群", "wxid_a", "A", 0, 1767225601, 1, "text", "群聊内容", "", "", "", "", "m", ""),
+                ("u3", "222@chatroom", "重名群", "wxid_b", "B", 0, 1767225602, 1, "text", "群222消息", "", "", "", "", "m", ""),
+                ("u4", "333@chatroom", "重名群", "wxid_c", "C", 0, 1767225603, 1, "text", "群333消息", "", "", "", "", "m", ""),
+                ("u5", "444@chatroom", "进度_50%汇报", "wxid_d", "D", 0, 1767225604, 1, "text", "完成100%_done", "", "", "", "", "m", ""),
+                ("u6", "444@chatroom", "进度_50%汇报", "wxid_d", "D", 0, 1767225605, 1, "text", "完成100Xdone", "", "", "", "", "m", ""),
+                ("u7", "555@chatroom", "进度A50B汇报", "wxid_e", "E", 0, 1767225606, 1, "text", "干扰群", "", "", "", "", "m", ""),
+            ]
+            con.executemany(
+                "INSERT INTO messages(uid,talker,talker_name,sender,sender_name,is_self,ts,local_type,"
+                "kind,text,url,quoted,media_path,media_kind,src_table,extra) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                msgs,
+            )
+            con.commit()
+            con.close()
+
+            # 1) 精确命中 "张三"，不混入 "张三项目评审群"
+            res_zs = export_segment_markdown(str(archive_db), str(out_dir), str(out_dir / "seg_zs"), talker="张三")
+            self.assertEqual(res_zs["messages"], 1)
+            md_zs = Path(res_zs["md"]).read_text(encoding="utf-8")
+            self.assertIn("私聊秘密", md_zs)
+            self.assertNotIn("群聊内容", md_zs)
+
+            # 2) 会话名与关键词含 % / _ 按字面匹配不误伤
+            res_pct = export_segment_markdown(
+                str(archive_db), str(out_dir), str(out_dir / "seg_pct"),
+                talker="_50%", keyword="100%_done",
+            )
+            self.assertEqual(res_pct["messages"], 1)
+            md_pct = Path(res_pct["md"]).read_text(encoding="utf-8")
+            self.assertIn("完成100%_done", md_pct)
+            self.assertNotIn("完成100Xdone", md_pct)
+            self.assertNotIn("干扰群", md_pct)
+
+            # 3) 重名群精确 name 命中 >1 报错并列出候选 talker ID
+            with self.assertRaises(SystemExit) as cm_dup:
+                export_segment_markdown(str(archive_db), str(out_dir), str(out_dir / "seg_dup"), talker="重名群")
+            self.assertIn("222@chatroom", str(cm_dup.exception))
+            self.assertIn("333@chatroom", str(cm_dup.exception))
+
+            # 4) 模糊词命中多个会话同样报错并列出候选 talker ID
+            with self.assertRaises(SystemExit) as cm_fuzzy:
+                export_segment_markdown(str(archive_db), str(out_dir), str(out_dir / "seg_fuzzy"), talker="汇报")
+            self.assertIn("444@chatroom", str(cm_fuzzy.exception))
+            self.assertIn("555@chatroom", str(cm_fuzzy.exception))
+
+            # 5) 改传精确 talker ID 可正常导出
+            res_exact = export_segment_markdown(
+                str(archive_db), str(out_dir), str(out_dir / "seg_222"), talker="222@chatroom"
+            )
+            self.assertEqual(res_exact["messages"], 1)
+            self.assertIn("群222消息", Path(res_exact["md"]).read_text(encoding="utf-8"))
+
+            # 6) 不传 talker 时仍支持跨会话合并导出
+            res_all = export_segment_markdown(str(archive_db), str(out_dir), str(out_dir / "seg_all"), talker=None)
+            self.assertEqual(res_all["messages"], 7)
 
 
 if __name__ == "__main__":
