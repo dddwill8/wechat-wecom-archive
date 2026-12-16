@@ -19,6 +19,8 @@ import shutil
 import sqlite3
 from typing import Dict, List, Optional, Tuple
 
+from wxarchive.media import _is_safe_regular_file
+
 _HEX32_RE = re.compile(r"([0-9a-fA-F]{32})")
 
 MAGIC_EXTS: List[Tuple[bytes, str]] = [
@@ -101,11 +103,38 @@ def copy_media_file(src: str, media_dir: str, out_name: str) -> str:
     return dst
 
 
+def _allowed_media_roots(account) -> List[str]:
+    """构建企业微信单账号合法附件白名单根目录集合（不含 container 顶层与 data_dir）。"""
+    roots: List[str] = []
+    profile_dir = getattr(account, "profile_dir", "") or ""
+    if profile_dir:
+        roots.append(os.path.join(profile_dir, "Caches"))
+        roots.append(os.path.join(profile_dir, "Files"))
+    for d in (getattr(account, "cache_dir", ""), getattr(account, "emotion_dir", "")):
+        if d:
+            roots.append(d)
+    container = getattr(account, "container", "") or ""
+    if container:
+        roots.append(os.path.join(container, "Downloads"))
+    if hasattr(account, "media_roots"):
+        for r, _ in account.media_roots():
+            if r:
+                roots.append(r)
+    seen = set()
+    out: List[str] = []
+    for r in roots:
+        if r and r not in seen and os.path.isdir(r):
+            seen.add(r)
+            out.append(r)
+    return out
+
+
 class WeComMediaIndex:
     """单账号明文附件多维索引（路径 Hash + 字节数分桶 + 懒计算内容 MD5 + 文件名）。"""
 
     def __init__(self, account, decrypted_dir: str = ""):
         self.account = account
+        self._allowed_roots = _allowed_media_roots(account)
         # h32_lower -> [(priority, size, path, kind_hint), ...]  (priority 越小越优先，如 _HD 原图=0)
         self.by_hash: Dict[str, List[Tuple[int, int, str, str]]] = {}
         # size_bytes -> [(mtime, path, kind_hint), ...]
@@ -149,8 +178,13 @@ class WeComMediaIndex:
         for h_list in self.by_hash.values():
             h_list.sort(key=lambda item: (item[0], -item[1]))
 
+    def _is_allowed_file(self, fp: str) -> bool:
+        return any(_is_safe_regular_file(fp, root) for root in self._allowed_roots)
+
     def _add_file(self, fp: str, kind_hint: str, seen_paths: set,
                   extra_hashes: Tuple[str, ...] = ()) -> None:
+        if not self._is_allowed_file(fp):
+            return
         try:
             st = os.stat(fp)
         except OSError:
@@ -178,14 +212,20 @@ class WeComMediaIndex:
             self.by_hash.setdefault(h, []).append((prio, st.st_size, fp, kind_hint))
 
     def _load_cache_mapping(self, db_path: str, seen_paths: set) -> None:
+        con = None
         try:
             con = sqlite3.connect("file:%s?mode=ro" % db_path, uri=True)
             rows = con.execute("SELECT key, file_name, file_md5 FROM mapping").fetchall()
-            con.close()
         except sqlite3.Error:
             return
+        finally:
+            if con is not None:
+                try:
+                    con.close()
+                except sqlite3.Error:
+                    pass
         for key_s, fpath, fmd5 in rows:
-            if not fpath or not isinstance(fpath, str) or not os.path.isfile(fpath):
+            if not fpath or not isinstance(fpath, str) or not self._is_allowed_file(fpath):
                 continue
             hs = tuple(
                 str(x).lower()

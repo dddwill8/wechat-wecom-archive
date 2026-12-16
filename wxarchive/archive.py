@@ -661,15 +661,15 @@ def export_segment_markdown(
 
     def resolve_path(rel_media: str) -> str:
         nonlocal copied
-        if not rel_media:
+        if not rel_media or "\x00" in rel_media or os.path.isabs(rel_media):
             return ""
         src = os.path.join(base_dir, rel_media)
+        if not media_mod._is_safe_regular_file(src, base_dir):
+            return ""
         if not copy_media:
             return os.path.abspath(src)
         if rel_media in copied_cache:
             return copied_cache[rel_media]
-        if not os.path.exists(src):
-            return ""
         fname = os.path.basename(src)
         media_mod.copy_media(src, media_dst_dir, fname)
         ref = "%s/%s" % (media_sub, fname)

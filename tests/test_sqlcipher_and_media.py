@@ -3,16 +3,19 @@ import hmac
 import os
 import sqlite3
 import struct
+import subprocess
 import tempfile
 import unittest
 import warnings
 from dataclasses import dataclass
+from unittest import mock
 
 from Crypto.Cipher import AES
 from Crypto.Hash import SHA512
 from Crypto.Protocol.KDF import PBKDF2
 
 from wxarchive import media, sqlcipher
+from wxarchive.paths import Account
 
 
 def _encrypt_sqlcipher4_page(
@@ -233,6 +236,30 @@ class SqlcipherTest(unittest.TestCase):
             self.assertEqual(len(bodies), 35)
             self.assertNotIn("wal-committed-row", bodies)
 
+    def test_rejects_fake_page1_with_page_size_collision_only(self):
+        with tempfile.TemporaryDirectory() as d:
+            salt = b"S" * 16
+            enc_key = sqlcipher._derive(self.raw_key, salt, self.rounds)
+            mac_key = sqlcipher._derive_mac_key(enc_key, salt)
+            # 构造前 2 字节恰为 \x10\x00，但负载比例常量 pt[5:8] != \x40\x20\x20 的伪首块
+            fake_plain = bytearray(sqlcipher.PAGE)
+            fake_plain[:16] = sqlcipher.SQLITE_HDR
+            fake_plain[16:18] = b"\x10\x00"
+            fake_plain[18:20] = b"\x01\x01"
+            fake_plain[21:24] = b"\x00\x00\x00"
+            enc_page = _encrypt_sqlcipher4_page(enc_key, mac_key, salt, bytes(fake_plain), 1)
+            src_db = os.path.join(d, "fake.db")
+            dst_db = os.path.join(d, "out.db")
+            with open(src_db, "wb") as f:
+                f.write(enc_page)
+
+            self.assertFalse(sqlcipher.test_key(src_db, self.raw_key, rounds=self.rounds))
+            self.assertEqual(
+                sqlcipher.decrypt_file(src_db, dst_db, self.raw_key, rounds=self.rounds),
+                "badkey",
+            )
+            self.assertFalse(os.path.exists(dst_db))
+
     def test_wal_frame_hmac_mismatch_rolls_back_to_clean_main_db(self):
         with tempfile.TemporaryDirectory() as d:
             src_db, dst_db = self._make_encrypted_pair(d)
@@ -261,6 +288,30 @@ class SqlcipherTest(unittest.TestCase):
             con.close()
             self.assertEqual(len(bodies), 35)
             self.assertNotIn("wal-committed-row", bodies)
+
+    def test_rejects_fake_page1_with_page_size_collision_only(self):
+        with tempfile.TemporaryDirectory() as d:
+            salt = b"S" * 16
+            enc_key = sqlcipher._derive(self.raw_key, salt, self.rounds)
+            mac_key = sqlcipher._derive_mac_key(enc_key, salt)
+            # 构造前 2 字节恰为 \x10\x00，但负载比例常量 pt[5:8] != \x40\x20\x20 的伪首块
+            fake_plain = bytearray(sqlcipher.PAGE)
+            fake_plain[:16] = sqlcipher.SQLITE_HDR
+            fake_plain[16:18] = b"\x10\x00"
+            fake_plain[18:20] = b"\x01\x01"
+            fake_plain[21:24] = b"\x00\x00\x00"
+            enc_page = _encrypt_sqlcipher4_page(enc_key, mac_key, salt, bytes(fake_plain), 1)
+            src_db = os.path.join(d, "fake.db")
+            dst_db = os.path.join(d, "out.db")
+            with open(src_db, "wb") as f:
+                f.write(enc_page)
+
+            self.assertFalse(sqlcipher.test_key(src_db, self.raw_key, rounds=self.rounds))
+            self.assertEqual(
+                sqlcipher.decrypt_file(src_db, dst_db, self.raw_key, rounds=self.rounds),
+                "badkey",
+            )
+            self.assertFalse(os.path.exists(dst_db))
 
 
 class MediaTest(unittest.TestCase):
@@ -369,6 +420,131 @@ class MediaTest(unittest.TestCase):
                 media.find_image_variants(acc, "talker2", ts, ["cccccccccccccccccccccccccccccccc"]),
                 [hit_file],
             )
+
+    def test_find_file_rejects_traversal_symlinks_and_dirs(self):
+        ts = 1700000000
+        month = media._month_dir(ts)
+        with tempfile.TemporaryDirectory() as d:
+            outside_dir = os.path.join(d, "outside_dir")
+            os.makedirs(outside_dir, exist_ok=True)
+            outside = os.path.join(d, "outside.txt")
+            with open(outside, "wb") as f:
+                f.write(b"secret")
+            outside_in_dir = os.path.join(outside_dir, "inside_dir_link.txt")
+            with open(outside_in_dir, "wb") as f:
+                f.write(b"secret2")
+
+            acc_root = os.path.join(d, "xwechat_files", "wxid_test")
+            acc = Account(root=acc_root, container=d, wxid="wxid_test")
+            m_dir = os.path.join(acc.file_dir, month)
+            os.makedirs(m_dir, exist_ok=True)
+
+            good = os.path.join(m_dir, "report.pdf")
+            with open(good, "wb") as f:
+                f.write(b"pdf")
+            os.makedirs(os.path.join(m_dir, "subdir"), exist_ok=True)
+            os.symlink(outside, os.path.join(m_dir, "link_out.txt"))
+            os.symlink(good, os.path.join(m_dir, "link_in.pdf"))
+            os.symlink(outside_dir, os.path.join(acc.file_dir, "dir_link"))
+
+            self.assertEqual(media.find_file(acc, "report.pdf", ts), good)
+            for bad in (
+                "",
+                ".",
+                "..",
+                "/etc/passwd",
+                outside,
+                "../outside.txt",
+                "../../report.pdf",
+                f"{month}/report.pdf",
+                "a\\b.txt",
+                "bad\x00name",
+                "subdir",
+                "link_out.txt",
+                "link_in.pdf",
+                "inside_dir_link.txt",
+            ):
+                self.assertIsNone(media.find_file(acc, bad, ts), f"should reject {bad!r}")
+
+    def test_rec_index_load_hardlink_blocks_out_of_bounds_and_symlinks(self):
+        with tempfile.TemporaryDirectory() as d:
+            outside = os.path.join(d, "secret.dat")
+            with open(outside, "wb") as f:
+                f.write(b"outside")
+            acc_root = os.path.join(d, "xwechat_files", "wxid_test")
+            acc = Account(root=acc_root, container=d, wxid="wxid_test")
+            valid_dir = os.path.join(acc.attach_dir, "u1", "u2", "Img")
+            os.makedirs(valid_dir, exist_ok=True)
+            valid_file = os.path.join(valid_dir, "good.dat")
+            with open(valid_file, "wb") as f:
+                f.write(b"good")
+            sym_file = os.path.join(valid_dir, "sym.dat")
+            os.symlink(outside, sym_file)
+
+            dec_dir = os.path.join(d, "dec")
+            os.makedirs(os.path.join(dec_dir, "hardlink"), exist_ok=True)
+            hl_db = os.path.join(dec_dir, "hardlink", "hardlink.db")
+            con = sqlite3.connect(hl_db)
+            con.execute("CREATE TABLE dir2id(rowid INTEGER PRIMARY KEY, username TEXT)")
+            con.execute(
+                "CREATE TABLE image_hardlink_info_v4(md5 TEXT, file_name TEXT, dir1 INTEGER, dir2 INTEGER)"
+            )
+            con.execute("INSERT INTO dir2id VALUES(1, 'u1'), (2, 'u2'), (3, '..'), (4, '.')")
+            con.execute("INSERT INTO image_hardlink_info_v4 VALUES('m_good', 'good.dat', 1, 2)")
+            con.execute("INSERT INTO image_hardlink_info_v4 VALUES('m_sym', 'sym.dat', 1, 2)")
+            con.execute("INSERT INTO image_hardlink_info_v4 VALUES('m_trav', '../../../secret.dat', 1, 2)")
+            con.execute("INSERT INTO image_hardlink_info_v4 VALUES('m_dir', '../outside', 3, 4)")
+            con.commit()
+            con.close()
+
+            idx = media.RecIndex(acc, dec_dir)
+            self.assertEqual(idx.hardlink_img.get("m_good"), [valid_file])
+            self.assertNotIn("m_sym", idx.hardlink_img)
+            self.assertNotIn("m_trav", idx.hardlink_img)
+            self.assertNotIn("m_dir", idx.hardlink_img)
+
+    def test_wxgf_to_image_timeout_and_failure_cleanup_with_save_image_fallback(self):
+        with tempfile.TemporaryDirectory() as d:
+            out_noext = os.path.join(d, "sample")
+            wxgf_payload = b"wxgf\x00\x00\x00\x01\x40\x01\x02\x03"
+
+            def fake_timeout(*args, **kwargs):
+                with open(out_noext + ".png", "wb") as f:
+                    f.write(b"")
+                raise subprocess.TimeoutExpired(cmd="ffmpeg", timeout=kwargs.get("timeout", 15))
+
+            with mock.patch("wxarchive.media.shutil.which", return_value="/usr/bin/ffmpeg"):
+                with mock.patch("wxarchive.media.subprocess.run", side_effect=fake_timeout) as m_run:
+                    self.assertIsNone(media.wxgf_to_image(wxgf_payload, out_noext, timeout=5))
+                    self.assertEqual(m_run.call_args.kwargs["stdin"], subprocess.DEVNULL)
+                    self.assertEqual(m_run.call_args.kwargs["timeout"], 5)
+                self.assertFalse(os.path.exists(out_noext + ".hevc"))
+                self.assertFalse(os.path.exists(out_noext + ".png"))
+
+                def fake_fail(*args, **kwargs):
+                    with open(out_noext + ".png", "wb") as f:
+                        f.write(b"partial")
+                    return subprocess.CompletedProcess(args[0], 1)
+
+                with mock.patch("wxarchive.media.subprocess.run", side_effect=fake_fail):
+                    self.assertIsNone(media.wxgf_to_image(wxgf_payload, out_noext))
+                self.assertFalse(os.path.exists(out_noext + ".hevc"))
+                self.assertFalse(os.path.exists(out_noext + ".png"))
+
+                # save_image 退化保存 .wxgf
+                mkey = media.MediaKey(aes=b"0123456789abcdef", xor=0x11, code=17, wxid="wxid_test")
+                aes_pt = wxgf_payload.ljust(16, b"\x00")
+                ct = AES.new(mkey.aes, AES.MODE_ECB).encrypt(aes_pt)
+                v2_src = os.path.join(d, "src.dat")
+                with open(v2_src, "wb") as f:
+                    f.write(media.V2_SIG + struct.pack("<II", 16, 0) + b"\x01" + ct + b"\x00" * 16)
+                out_dir = os.path.join(d, "out")
+                with mock.patch("wxarchive.media.subprocess.run", side_effect=fake_timeout):
+                    saved = media.save_image(v2_src, out_dir, mkey, name="fallback")
+                self.assertEqual(saved, os.path.join(out_dir, "fallback.wxgf"))
+                self.assertTrue(os.path.isfile(saved))
+                self.assertFalse(os.path.exists(os.path.join(out_dir, "fallback.hevc")))
+                self.assertFalse(os.path.exists(os.path.join(out_dir, "fallback.png")))
 
 
 if __name__ == "__main__":

@@ -333,6 +333,108 @@ class WechatArchiveTest(unittest.TestCase):
             seg_text = Path(res["md"]).read_text(encoding="utf-8")
             self.assertIn("唯一引用暗号XYZ", seg_text)
 
+    def test_builder_blocks_malicious_file_card_and_merged_forward_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            outside_secret = base / "outside_secret.txt"
+            outside_secret.write_text("TOP_SECRET", encoding="utf-8")
+
+            acc_root = base / "xwechat_files" / "wxid_me"
+            dec_dir = base / "decrypted"
+            out_dir = base / "out"
+            archive_db = out_dir / "archive.db"
+            out_dir.mkdir(parents=True)
+
+            acc = Account(root=str(acc_root), container=tmp, wxid="wxid_me")
+            ts = 1767225600
+            import datetime
+            month = datetime.datetime.fromtimestamp(ts).strftime("%Y-%m")
+            (Path(acc.file_dir) / month / "subdir").mkdir(parents=True, exist_ok=True)
+
+            talker = "wxid_peer"
+            tbl = "Msg_" + acc.md5(talker)
+            _init_contact_db(dec_dir / "contact" / "contact.db", [("wxid_me", "", "Me"), (talker, "", "Peer")])
+            _init_session_db(dec_dir / "session" / "session.db", [talker])
+
+            file_trav_xml = "<msg><appmsg><type>6</type><title>../../outside_secret.txt</title></appmsg></msg>"
+            file_dir_xml = "<msg><appmsg><type>6</type><title>subdir</title></appmsg></msg>"
+            fwd_trav_xml = (
+                "<msg><appmsg><type>19</type><title>聊天记录</title>"
+                "<recorditem><![CDATA[<recordinfo><datalist>"
+                "<dataitem datatype=\"8\"><datatitle>../outside_secret.txt</datatitle>"
+                "<datadesc>../outside_secret.txt</datadesc></dataitem>"
+                "</datalist></recordinfo>]]></recorditem>"
+                "</appmsg></msg>"
+            )
+            _init_msg_db(
+                dec_dir / "message" / "message_0.db",
+                [(1, talker)],
+                tbl,
+                [
+                    (1, 10, 49, ts, file_trav_xml, b"", 0, 1),
+                    (2, 11, 49, ts + 1, file_dir_xml, b"", 0, 2),
+                    (3, 12, 49, ts + 2, fwd_trav_xml, b"", 0, 3),
+                ],
+            )
+
+            b = Builder(acc, str(dec_dir), str(out_dir), str(archive_db))
+            b.run(verbose=False)
+            b.close()
+
+            media_dir = out_dir / "media"
+            if media_dir.exists():
+                self.assertEqual(list(media_dir.iterdir()), [])
+            con = sqlite3.connect(str(archive_db))
+            mpaths = [r[0] for r in con.execute("SELECT media_path FROM messages").fetchall()]
+            con.close()
+            self.assertEqual(mpaths, ["", "", ""])
+
+    def test_export_segment_markdown_rejects_traversal_and_symlink_media_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            outside_secret = base / "outside_secret.txt"
+            outside_secret.write_text("SECRET", encoding="utf-8")
+
+            out_dir = base / "out"
+            media_dir = out_dir / "media"
+            media_dir.mkdir(parents=True)
+            (media_dir / "subdir").mkdir()
+            os.symlink(str(outside_secret), str(media_dir / "sym_out.txt"))
+
+            archive_db = out_dir / "archive.db"
+            b = Builder(Account(root=str(base / "xwechat_files" / "wxid_me"), container=tmp, wxid="wxid_me"),
+                        str(base / "dec"), str(out_dir), str(archive_db))
+            b.close()
+
+            con = sqlite3.connect(str(archive_db))
+            con.execute("INSERT INTO sessions(talker,name,msg_count,last_ts) VALUES('t1','Peer',4,1767225604)")
+            rows = [
+                ("u1", "t1", "Peer", "t1", "Peer", 0, 1767225600, 3, "image", "", "", "", "../outside_secret.txt", "image", "m", ""),
+                ("u2", "t1", "Peer", "t1", "Peer", 0, 1767225601, 3, "image", "", "", "", "/etc/passwd", "image", "m", ""),
+                ("u3", "t1", "Peer", "t1", "Peer", 0, 1767225602, 3, "image", "", "", "", "media/sym_out.txt", "image", "m", ""),
+                ("u4", "t1", "Peer", "t1", "Peer", 0, 1767225603, 3, "image", "", "", "", "media/subdir", "image", "m", ""),
+            ]
+            con.executemany(
+                "INSERT INTO messages(uid,talker,talker_name,sender,sender_name,is_self,ts,local_type,"
+                "kind,text,url,quoted,media_path,media_kind,src_table,extra) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                rows,
+            )
+            con.commit()
+            con.close()
+
+            seg_copy = out_dir / "seg_copy"
+            res_copy = export_segment_markdown(str(archive_db), str(out_dir), str(seg_copy), copy_media=True)
+            self.assertEqual(res_copy["media"], 0)
+            self.assertFalse((seg_copy / "media" / "outside_secret.txt").exists())
+            self.assertFalse((seg_copy / "media" / "sym_out.txt").exists())
+
+            seg_nocopy = out_dir / "seg_nocopy"
+            res_nocopy = export_segment_markdown(str(archive_db), str(out_dir), str(seg_nocopy), copy_media=False)
+            md_nocopy = Path(res_nocopy["md"]).read_text(encoding="utf-8")
+            self.assertNotIn("outside_secret.txt", md_nocopy)
+            self.assertNotIn("/etc/passwd", md_nocopy)
+            self.assertNotIn("sym_out.txt", md_nocopy)
+
 
 if __name__ == "__main__":
     unittest.main()
