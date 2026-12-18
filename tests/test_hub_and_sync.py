@@ -28,6 +28,7 @@ def _make_archive_dir(
     wxid: str = "wxid_alice_1a2b",
     profile_id: str = "",
     alias: str = "",
+    corp_name: str = "",
     built_at: str = "2026-12-18T10:00:00",
     self_contact: tuple[str, str, str] | None = None,
     messages: list[tuple[str, str, int]] | None = None,
@@ -46,6 +47,8 @@ def _make_archive_dir(
             con.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('profile_id', ?)", (profile_id,))
         if alias:
             con.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('alias', ?)", (alias,))
+        if corp_name:
+            con.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('corp_name', ?)", (corp_name,))
         if built_at:
             con.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('built_at', ?)", (built_at,))
         if self_contact is not None:
@@ -687,6 +690,306 @@ class SinglePlatformConditionalHubRefreshTest(unittest.TestCase):
             self.assertEqual(rc, 0)
             data = _extract_hub_json(Path(hub_path).read_text(encoding="utf-8"))
             self.assertEqual([a["id"] for a in data["accounts"]], ["1688800055554444"])
+
+
+class HubCorpNameAndDisambiguationTest(unittest.TestCase):
+    """验证企微企业名称四级回退、同名消歧、特殊字符转义、清除别名回退及 CLI 终端展示。"""
+
+    def test_wecom_four_level_fallback_and_unique_corp_name(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wx_dir = os.path.join(tmp, "wx")
+            wc_dir = os.path.join(tmp, "wc")
+            hub_path = os.path.join(tmp, "archive_hub.html")
+
+            # 1) alias 最高优先（即便同 corp_name 也不参与无 alias 组消歧）
+            _make_archive_dir(
+                os.path.join(wc_dir, "1688800000001001"),
+                platform="wecom",
+                wxid="1688800000001001",
+                alias="自定义总部",
+                corp_name="星辰科技",
+                self_contact=("1688800000001001", "张三", "张三"),
+                messages=[("g1", "m", 1700000400)],
+            )
+            # 2) 无 alias + 唯一 corp_name（在无 alias 组中唯一）→ 免尾号直显 corp_name
+            _make_archive_dir(
+                os.path.join(wc_dir, "1688800000001002"),
+                platform="wecom",
+                wxid="1688800000001002",
+                corp_name="星辰科技",
+                self_contact=("1688800000001002", "李四", "李四"),
+                messages=[("g1", "m", 1700000300)],
+            )
+            # 3) 无 alias + 无 corp_name + 有 self_nick → self_nick (…尾号)
+            _make_archive_dir(
+                os.path.join(wc_dir, "1688800000001003"),
+                platform="wecom",
+                wxid="1688800000001003",
+                self_contact=("1688800000001003", "王五", "王五"),
+                messages=[("g1", "m", 1700000200)],
+            )
+            # 4) 无 alias + 无 corp_name + 无 self_nick → 原始 vid
+            _make_archive_dir(
+                os.path.join(wc_dir, "1688800000001004"),
+                platform="wecom",
+                wxid="1688800000001004",
+                messages=[("g1", "m", 1700000100)],
+            )
+
+            accounts = hub.discover_accounts(wechat_dir=wx_dir, wecom_dir=wc_dir)
+            by_id_disc = {a.account_id: a for a in accounts}
+            self.assertEqual(by_id_disc["1688800000001001"].display_name, "自定义总部")
+            self.assertEqual(by_id_disc["1688800000001002"].display_name, "星辰科技")
+            self.assertEqual(by_id_disc["1688800000001002"].corp_name, "星辰科技")
+            self.assertEqual(by_id_disc["1688800000001003"].display_name, "王五 (…1003)")
+            self.assertEqual(by_id_disc["1688800000001004"].display_name, "1688800000001004")
+
+            # build_hub 直接复用 accounts 时幂等一致
+            hub.build_hub(hub_path=hub_path, accounts=accounts)
+            data = _extract_hub_json(Path(hub_path).read_text(encoding="utf-8"))
+            by_id_hub = {a["id"]: a for a in data["accounts"]}
+            self.assertEqual(by_id_hub["1688800000001001"]["display_name"], "自定义总部")
+            self.assertEqual(by_id_hub["1688800000001001"]["corp_name"], "星辰科技")
+            self.assertEqual(by_id_hub["1688800000001002"]["display_name"], "星辰科技")
+            self.assertEqual(by_id_hub["1688800000001003"]["display_name"], "王五 (…1003)")
+            self.assertEqual(by_id_hub["1688800000001004"]["display_name"], "1688800000001004")
+
+    def test_duplicate_corp_name_disambiguation_modes_and_idempotency(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wc_dir = os.path.join(tmp, "wc")
+            hub_path = os.path.join(tmp, "archive_hub.html")
+
+            # 组 A：同名企业，self_nick 均非空且互不相同 → corp · nick
+            _make_archive_dir(
+                os.path.join(wc_dir, "1688800000002001"),
+                platform="wecom",
+                wxid="1688800000002001",
+                corp_name="远航集团",
+                self_contact=("1688800000002001", "张三", "张三"),
+            )
+            _make_archive_dir(
+                os.path.join(wc_dir, "1688800000002002"),
+                platform="wecom",
+                wxid="1688800000002002",
+                corp_name="远航集团",
+                self_contact=("1688800000002002", "李四", "李四"),
+            )
+
+            # 组 B：同名企业，self_nick 相同 → corp · nick (…tail)
+            _make_archive_dir(
+                os.path.join(wc_dir, "1688800000003001"),
+                platform="wecom",
+                wxid="1688800000003001",
+                corp_name="云杉科技",
+                self_contact=("1688800000003001", "王明", "王明"),
+            )
+            _make_archive_dir(
+                os.path.join(wc_dir, "1688800000003002"),
+                platform="wecom",
+                wxid="1688800000003002",
+                corp_name="云杉科技",
+                self_contact=("1688800000003002", "王明", "王明"),
+            )
+
+            # 组 C：同名企业，部分/全部无 self_nick → 有 nick 带 nick+tail，无 nick 为 corp (…tail)
+            _make_archive_dir(
+                os.path.join(wc_dir, "1688800000004001"),
+                platform="wecom",
+                wxid="1688800000004001",
+                corp_name="松果工作室",
+                self_contact=("1688800000004001", "赵六", "赵六"),
+            )
+            _make_archive_dir(
+                os.path.join(wc_dir, "1688800000004002"),
+                platform="wecom",
+                wxid="1688800000004002",
+                corp_name="松果工作室",
+            )
+
+            expected = {
+                "1688800000002001": "远航集团 · 张三",
+                "1688800000002002": "远航集团 · 李四",
+                "1688800000003001": "云杉科技 · 王明 (…3001)",
+                "1688800000003002": "云杉科技 · 王明 (…3002)",
+                "1688800000004001": "松果工作室 · 赵六 (…4001)",
+                "1688800000004002": "松果工作室 (…4002)",
+            }
+
+            accounts = hub.discover_accounts(wechat_dir=os.path.join(tmp, "no_wx"), wecom_dir=wc_dir)
+            self.assertEqual({a.account_id: a.display_name for a in accounts}, expected)
+
+            # 模拟直接构造未消歧的 HubAccount 传入 build_hub，结果须与 discover_accounts 完全一致
+            raw_accounts = [
+                hub.HubAccount(
+                    platform=a.platform,
+                    account_id=a.account_id,
+                    profile_id=a.profile_id,
+                    alias=a.alias,
+                    self_nick=a.self_nick,
+                    display_name=a.corp_name,
+                    built_at=a.built_at,
+                    msg_count=a.msg_count,
+                    session_count=a.session_count,
+                    last_ts=a.last_ts,
+                    archive_dir=a.archive_dir,
+                    archive_db=a.archive_db,
+                    index_html=a.index_html,
+                    corp_name=a.corp_name,
+                )
+                for a in accounts
+            ]
+            hub.build_hub(hub_path=hub_path, accounts=raw_accounts)
+            data = _extract_hub_json(Path(hub_path).read_text(encoding="utf-8"))
+            self.assertEqual({a["id"]: a["display_name"] for a in data["accounts"]}, expected)
+
+    def test_corp_name_escaping_and_alias_clear_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wx_dir = os.path.join(tmp, "no_wx")
+            wc_dir = os.path.join(tmp, "wc")
+            hub_path = os.path.join(tmp, "archive_hub.html")
+
+            _make_archive_dir(
+                os.path.join(wc_dir, "1688800000005001"),
+                platform="wecom",
+                wxid="1688800000005001",
+                corp_name="\x1b[31m极光</script>\n科技",
+                self_contact=("1688800000005001", "陈七", "陈七"),
+            )
+
+            # 1) 设置自定义 alias 覆盖 corp_name
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc1 = cli.main([
+                    "hub",
+                    "--hub", hub_path,
+                    "--wechat-dir", wx_dir,
+                    "--wecom-dir", wc_dir,
+                    "--alias", "5001=临时名称",
+                ])
+            self.assertEqual(rc1, 0)
+            html_1 = Path(hub_path).read_text(encoding="utf-8")
+            self.assertNotIn("极光</script>", html_1)
+            self.assertIn(r"\u003c/script>", html_1)
+            data_1 = _extract_hub_json(html_1)
+            self.assertEqual(data_1["accounts"][0]["display_name"], "临时名称")
+            self.assertEqual(data_1["accounts"][0]["corp_name"], "极光</script>科技")
+
+            # 2) --alias ID= 清除后自动回退到净化后的 corp_name
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc2 = cli.main([
+                    "hub",
+                    "--hub", hub_path,
+                    "--wechat-dir", wx_dir,
+                    "--wecom-dir", wc_dir,
+                    "--alias", "5001=",
+                ])
+            self.assertEqual(rc2, 0)
+            html_2 = Path(hub_path).read_text(encoding="utf-8")
+            self.assertNotIn("极光</script>", html_2)
+            self.assertIn(r"\u003c/script>", html_2)
+            data_2 = _extract_hub_json(html_2)
+            self.assertEqual(data_2["accounts"][0]["display_name"], "极光</script>科技")
+            self.assertEqual(data_2["accounts"][0]["alias"], "")
+
+            # 验证前端提示与 #curMeta 拼接逻辑存在企业名与成员名补充及去重
+            self.assertIn("acc.corp_name", html_2)
+            self.assertIn("seenMeta", html_2)
+
+    def test_cli_wecom_outputs_corp_name_and_tolerates_stub_without_method(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wc_root = os.path.join(tmp, "wecom_root")
+            os.makedirs(wc_root, exist_ok=True)
+            Path(wc_root, "keys.json").write_text(
+                json.dumps({"1688800000006001": {"db_key": "aa" * 16}}),
+                encoding="utf-8",
+            )
+
+            class _StubWithCorp:
+                vid = "1688800000006001"
+                profile_id = "P6001"
+                message_db = os.path.join(tmp, "m1.db")
+                profile_info_db = ""
+
+                def corp_name(self) -> str:
+                    return "\x1b[32m星海\n数科"
+
+                def has_active_wal(self) -> bool:
+                    return False
+
+                def latest_mtime(self) -> float:
+                    return 0.0
+
+                def conv_name_hints(self) -> dict:
+                    return {}
+
+                def msg_storage_size(self) -> int:
+                    return 0
+
+            class _StubNoCorp:
+                vid = "1688800000006002"
+                profile_id = ""
+                message_db = os.path.join(tmp, "m2.db")
+                profile_info_db = ""
+
+                def has_active_wal(self) -> bool:
+                    return False
+
+                def latest_mtime(self) -> float:
+                    return 0.0
+
+                def conv_name_hints(self) -> dict:
+                    return {}
+
+                def msg_storage_size(self) -> int:
+                    return 0
+
+            acc_with = _StubWithCorp()
+            acc_no = _StubNoCorp()
+
+            # 1) _wecom_doctor
+            buf_doc = io.StringIO()
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch("wxarchive.cli.wecom_paths.find_app", return_value=None))
+                stack.enter_context(mock.patch("wxarchive.cli.wecom_keycap.wecom_pid", return_value=None))
+                stack.enter_context(mock.patch("wxarchive.cli.keycap.sip_status", return_value="enabled"))
+                stack.enter_context(mock.patch("wxarchive.cli.wecom_paths.find_accounts", return_value=[acc_with, acc_no]))
+                stack.enter_context(mock.patch("wxarchive.cli.wecom_paths.pick_account", return_value=acc_with))
+                stack.enter_context(mock.patch("wxarchive.cli.wecom_crypto.match_key_for_db", return_value=None))
+                stack.enter_context(contextlib.redirect_stdout(buf_doc))
+                rc_doc = cli._wecom_doctor(SimpleNamespace(workdir=wc_root, wxid=None))
+            self.assertEqual(rc_doc, 0)
+            out_doc = buf_doc.getvalue()
+            self.assertIn("vid=1688800000006001（星海 数科）", out_doc)
+            self.assertNotIn("\x1b[32m", out_doc)
+            self.assertIn("vid=1688800000006002", out_doc)
+
+            # 2) _wecom_export
+            os.makedirs(os.path.join(wc_root, acc_with.vid, "decrypted"), exist_ok=True)
+            buf_exp = io.StringIO()
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch("wxarchive.cli.wecom_paths.pick_account", return_value=acc_with))
+                stack.enter_context(mock.patch("wxarchive.cli._wecom_export_one", return_value=0))
+                stack.enter_context(mock.patch("wxarchive.cli.hub_mod.maybe_refresh_default_hub", return_value=None))
+                stack.enter_context(contextlib.redirect_stdout(buf_exp))
+                rc_exp = cli._wecom_export(
+                    SimpleNamespace(workdir=wc_root, wxid=None, all=False, max_media_mb=50, viewer_limit=0)
+                )
+            self.assertEqual(rc_exp, 0)
+            self.assertIn("== 归档导出企业账号 1688800000006001（星海 数科） ==", buf_exp.getvalue())
+
+            # 3) _sync_wecom
+            buf_sync = io.StringIO()
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch("wxarchive.cli.wecom_paths.find_accounts", return_value=[acc_with, acc_no]))
+                stack.enter_context(mock.patch("wxarchive.cli.wecom_crypto.account_has_valid_key", return_value=True))
+                stack.enter_context(mock.patch("wxarchive.cli.wecom_crypto.decrypt_account", return_value=(1, [])))
+                stack.enter_context(mock.patch("wxarchive.cli._wecom_export_one", return_value=0))
+                stack.enter_context(contextlib.redirect_stdout(buf_sync))
+                ok_cnt, had_fail, _summary = cli._sync_wecom(wc_root, max_media_mb=50, viewer_limit=0)
+            self.assertEqual(ok_cnt, 1)
+            self.assertFalse(had_fail)
+            out_sync = buf_sync.getvalue()
+            self.assertIn("同步企业账号 1688800000006001（星海 数科）…", out_sync)
+            self.assertIn("账号 1688800000006002 未在 keys.json 中记录（未解锁），已跳过。", out_sync)
 
 
 if __name__ == "__main__":

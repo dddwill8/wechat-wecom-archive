@@ -91,21 +91,66 @@ class HubAccount:
     archive_dir: str
     archive_db: str
     index_html: str
+    corp_name: str = ""
 
     @property
     def hash_key(self) -> str:
         return "%s:%s" % (self.platform, self.account_id)
 
 
-def _resolve_display_name(platform: str, account_id: str, alias: str, self_nick: str) -> str:
+def _resolve_display_name(
+    platform: str,
+    account_id: str,
+    alias: str,
+    self_nick: str,
+    corp_name: str = "",
+) -> str:
     if alias:
         return alias
+    if platform == "wecom" and corp_name:
+        return corp_name
     if self_nick:
         if platform == "wecom":
             tail = account_id[-4:] if len(account_id) >= 4 else account_id
             return "%s (…%s)" % (self_nick, tail)
         return self_nick
     return account_id
+
+
+def _compute_display_names(accounts: List[HubAccount]) -> List[str]:
+    """计算每个账号的最终展示名（幂等；对无 alias 的同名企微账号自动消歧）。"""
+    corp_groups: Dict[str, List[int]] = {}
+    for idx, acc in enumerate(accounts):
+        if acc.platform == "wecom" and not acc.alias and acc.corp_name:
+            corp_groups.setdefault(acc.corp_name, []).append(idx)
+
+    names: List[str] = [
+        _resolve_display_name(
+            a.platform,
+            a.account_id,
+            a.alias,
+            a.self_nick,
+            a.corp_name,
+        )
+        for a in accounts
+    ]
+    for corp_name, idxs in corp_groups.items():
+        if len(idxs) <= 1:
+            continue
+        group = [accounts[i] for i in idxs]
+        nicks = [a.self_nick for a in group]
+        unique_nonempty_nicks = all(nicks) and len(set(nicks)) == len(group)
+        for i in idxs:
+            a = accounts[i]
+            if unique_nonempty_nicks:
+                names[i] = "%s · %s" % (corp_name, a.self_nick)
+            else:
+                tail = a.account_id[-4:] if len(a.account_id) >= 4 else a.account_id
+                if a.self_nick:
+                    names[i] = "%s · %s (…%s)" % (corp_name, a.self_nick, tail)
+                else:
+                    names[i] = "%s (…%s)" % (corp_name, tail)
+    return names
 
 
 def _query_self_nick(con: sqlite3.Connection, platform: str, account_id: str) -> str:
@@ -193,6 +238,7 @@ def _inspect_archive_dir(
             raw_id = os.path.basename(archive_dir)
         profile_id = _clean_text_inline(meta.get("profile_id", ""))
         alias = _clean_text_inline(meta.get("alias", ""))
+        corp_name = _clean_text_inline(meta.get("corp_name", ""))
         built_at = _clean_text_inline(meta.get("built_at", ""))
         self_nick = _query_self_nick(con, platform, raw_id)
     except (sqlite3.Error, OSError) as exc:
@@ -208,7 +254,7 @@ def _inspect_archive_dir(
             except sqlite3.Error:
                 pass
 
-    display_name = _resolve_display_name(platform, raw_id, alias, self_nick)
+    display_name = _resolve_display_name(platform, raw_id, alias, self_nick, corp_name)
     return HubAccount(
         platform=platform,
         account_id=raw_id,
@@ -223,6 +269,7 @@ def _inspect_archive_dir(
         archive_dir=os.path.abspath(archive_dir),
         archive_db=os.path.abspath(adb),
         index_html=os.path.abspath(idx_html),
+        corp_name=corp_name,
     )
 
 
@@ -257,7 +304,10 @@ def discover_accounts(
                 wc_list.append(wc_acc)
 
     wc_list.sort(key=lambda a: (-a.last_ts, -a.msg_count, a.account_id))
-    return wx_list + wc_list
+    accounts = wx_list + wc_list
+    for acc, dname in zip(accounts, _compute_display_names(accounts)):
+        acc.display_name = dname
+    return accounts
 
 
 # ------------------------------------------------------------------ 别名管理
@@ -534,9 +584,13 @@ function renderTabs(){
     const badgeCls = isWecom ? "badge badge-wecom" : "badge badge-wechat";
     const tabCls = "tab" + (isWecom ? " is-wecom" : "") + (isAct ? " active" : "");
     const tipParts = [
-      acc.platform_label + " · " + acc.display_name,
-      "ID: " + acc.id
+      acc.platform_label + " · " + acc.display_name
     ];
+    if (acc.corp_name && acc.corp_name !== acc.display_name) tipParts.push("企业: " + acc.corp_name);
+    if (acc.self_nick && acc.self_nick !== acc.display_name && acc.self_nick !== acc.corp_name) {
+      tipParts.push("成员: " + acc.self_nick);
+    }
+    tipParts.push("ID: " + acc.id);
     if (acc.profile_id) tipParts.push("Profile: " + acc.profile_id);
     if (acc.last_time) tipParts.push("最近消息: " + acc.last_time);
     if (acc.built_at) tipParts.push("归档时间: " + acc.built_at);
@@ -564,7 +618,20 @@ function selectAccount(acc, updateHash){
   renderTabs();
 
   const metaEl = document.getElementById("curMeta");
-  const metaParts = [acc.platform_label, acc.id];
+  const metaParts = [acc.platform_label];
+  const seenMeta = new Set([acc.platform_label]);
+  if (acc.corp_name && !seenMeta.has(acc.corp_name)){
+    metaParts.push(acc.corp_name);
+    seenMeta.add(acc.corp_name);
+  }
+  if (acc.self_nick && !seenMeta.has(acc.self_nick)){
+    metaParts.push(acc.self_nick);
+    seenMeta.add(acc.self_nick);
+  }
+  if (acc.id && !seenMeta.has(acc.id)){
+    metaParts.push(acc.id);
+    seenMeta.add(acc.id);
+  }
   if (acc.last_time) metaParts.push("最近 " + acc.last_time);
   metaEl.textContent = metaParts.join(" · ");
   metaEl.title = metaParts.join(" · ");
@@ -628,8 +695,9 @@ def build_hub(
     if not accounts:
         return None
 
+    display_names = _compute_display_names(accounts)
     items = []
-    for a in accounts:
+    for a, dname in zip(accounts, display_names):
         rel_url = compute_relative_iframe_url(target_hub, a.index_html)
         items.append({
             "key": a.hash_key,
@@ -638,8 +706,9 @@ def build_hub(
             "id": a.account_id,
             "profile_id": a.profile_id,
             "alias": a.alias,
+            "corp_name": a.corp_name,
             "self_nick": a.self_nick,
-            "display_name": a.display_name,
+            "display_name": dname,
             "msg_count": a.msg_count,
             "session_count": a.session_count,
             "last_ts": a.last_ts,

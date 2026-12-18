@@ -21,7 +21,7 @@
 - **双端同构归档**：通过 `-p {wechat,wecom}` 一键切换个人微信 4.x 与企业微信 5.x，底层输出同一套归一化 SQLite（含 `FTS5 trigram` 中文子串索引）、JSONL、Markdown 与离线浏览界面。
 - **企业微信无感多账号同步**：无需重启客户端，一次在线扫描即可解锁当前内存中所有已加载的企业账号；支持 WAL 离线事务合并与多企业按账号物理隔离。
 - **完整还原复杂消息与附件**：文字、引用回复、**多层嵌套合并转发（连同转发包内的图片、视频与文件）**、图文混排、外链/公众号/小程序卡片、已缓存语音转文字、高清图片、视频与办公文件均自动解开落盘并修正真实后缀。
-- **零服务端单文件离线浏览 (`index.html` / `archive_hub.html`)**：双击即看、全量消息按页懒加载无截断；支持关键词实时检索、日期区间与快捷时间片筛选、合并转发面包屑下钻、图片灯箱放大与视频内联播放，内置勾选批选与交互式 Markdown 导出弹窗；通过 `wxarchive sync` / `wxarchive hub` 可生成双端统一离线导航壳页 `archive_hub.html`，在同一页面内无缝切换查看个人微信与所有已归档企业微信账号。
+- **零服务端单文件离线浏览 (`index.html` / `archive_hub.html`)**：双击即看、全量消息按页懒加载无截断；支持关键词实时检索、日期区间与快捷时间片筛选、合并转发面包屑下钻、图片灯箱放大与视频内联播放，内置勾选批选与交互式 Markdown 导出弹窗；通过 `wxarchive sync` / `wxarchive hub` 可生成双端统一离线导航壳页 `archive_hub.html`，在同一页面内无缝切换查看个人微信与所有已归档企业微信账号（企业微信账号默认自动展示纯离线提取的企业名称，多账号同名时自动消歧，仍支持 `--alias` 自定义覆盖）。
 - **定向 Markdown 切片打包 (`md`)**：支持按会话、起止时间、关键词精准导出独立打包目录（`chat.md` + 精简 `media/`）或直链本机绝对路径的单文件 `.md`，适配知识库沉淀、分享归档与 AI 上下文投喂。
 - **极简依赖与安全增量**：仅依赖 `pycryptodome` 与 `zstandard`；首次抓取密钥缓存至 `0600` 权限的 `keys.json` 后即可重新开启 SIP，日常 `--no-capture` 幂等增量同步、不重复入库，并自动补齐新增语音转文字与自愈升级损坏/低清图片。
 
@@ -85,7 +85,7 @@ open wxarchive_data/index.html
 企业微信**无需重启客户端**。若你加入了多个企业，建议先在运行中的企业微信左侧栏依次点击切换一遍目标企业，让它们的密钥都加载到进程内存中，一次扫全：
 
 ```bash
-# 1) 查看本机所有企业账号（vid / Profile 绑定 / 在线 WAL / 密钥与归档状态）
+# 1) 查看本机所有企业账号（vid / 企业名称 / Profile 绑定 / 在线 WAL / 密钥与归档状态）
 wxarchive -p wecom doctor
 
 # 2) 在线扫描提取全部已加载企业的数据库密钥（完成后即可重开 SIP）
@@ -104,16 +104,16 @@ open wecom_data/<账号vid>/index.html
 
 ### 5. 双端日常一键同步与统一浏览导航 (`sync` / `hub`)
 
-首次分别为个人微信与企业微信抓取并缓存 `keys.json`、重开 SIP 后，日常只需一条命令即可一次性增量同步双端（默认免抓密钥、不重启客户端）并生成/刷新双端统一离线导航壳页 `archive_hub.html`：
+首次分别为个人微信与企业微信抓取并缓存 `keys.json`、重开 SIP 后，日常只需一条命令即可一次性增量同步双端（默认免抓密钥、不重启客户端）并生成/刷新双端统一离线导航壳页 `archive_hub.html`。企业微信账号在导航壳页、单账号 `index.html` 与命令行输出中默认自动展示纯离线提取的企业名称（同名企业多账号自动附带成员名或尾号消歧）；如需自定义名称，仍可通过 `--alias` 覆盖（置空 `ID=` 清除后自动回退至企业名称）：
 
 ```bash
 # 1) 一次性增量同步个人微信 + 全部已解锁企业微信账号，刷新 archive_hub.html 并自动打开浏览器
 wxarchive sync --open
 
-# 2) 为账号设置持久化友好显示别名（写入对应 archive.db 的 meta 表，后续增量同步自动保留）
+# 2) 为账号设置持久化自定义别名（覆盖默认企业名称，写入对应 archive.db 的 meta 表，后续增量同步自动保留）
 wxarchive hub --alias wxid_xxx=个人主号 --alias 1688851234567890=某某科技 --open
 
-#    企微也支持通过唯一 vid 尾号或 Profile Hash 前缀匹配；置空（ID=）可清除自定义别名：
+#    企微也支持通过唯一 vid 尾号或 Profile Hash 前缀匹配；置空（ID=）可清除自定义别名并自动回退至企业名称：
 wxarchive hub --alias 7890=研发部企微
 wxarchive hub --alias 7890=
 
@@ -216,9 +216,9 @@ wecom_data/
 
 | 子命令 | 主要参数与默认值 | 功能说明 |
 |---|---|---|
-| `sync` | `[--wxid ID] [--hub PATH] [--wechat-dir DIR] [--wecom-dir DIR] [--alias ID=NAME]... [--open] [--max-media-mb 50] [--viewer-limit 0]` | 双端日常免抓密钥增量同步（个人微信 + 全部已解锁企业微信），应用别名并刷新 `archive_hub.html`（`--open` 自动打开） |
-| `hub` | `[--hub PATH] [--wechat-dir DIR] [--wecom-dir DIR] [--alias ID=NAME]... [--open]` | 仅应用 `--alias`（`ID=` 清除）并只读扫描双端有效归档生成/刷新统一导航壳页 `archive_hub.html` |
-| `doctor` | — | 检查客户端、SIP、工具链、Python 依赖、FTS5、账号目录、密钥有效性与归档统计 |
+| `sync` | `[--wxid ID] [--hub PATH] [--wechat-dir DIR] [--wecom-dir DIR] [--alias ID=NAME]... [--open] [--max-media-mb 50] [--viewer-limit 0]` | 双端日常免抓密钥增量同步（个人微信 + 全部已解锁企业微信），应用别名并刷新 `archive_hub.html`（企微默认自动展示企业名称，`--open` 自动打开） |
+| `hub` | `[--hub PATH] [--wechat-dir DIR] [--wecom-dir DIR] [--alias ID=NAME]... [--open]` | 仅应用 `--alias`（覆盖默认企业名称，`ID=` 清除后自动回退）并只读扫描双端有效归档生成/刷新统一导航壳页 `archive_hub.html` |
+| `doctor` | — | 检查客户端、SIP、工具链、Python 依赖、FTS5、账号目录（企微附带企业名称）、密钥有效性与归档统计 |
 | `key` | `[--seconds 45] [--no-restart] [--max-dump-mb 1536]` | 提取并缓存数据库密钥到 `keys.json`（个人微信断点模式用 `--seconds` ≥ 1 与 `--no-restart`；企微内存导出用 `--max-dump-mb` ≥ 0，`0` 不限） |
 | `decrypt` | `[--all]` | 解密原始数据库到 `decrypted/`（双端自动离线合并 `*-wal` 并校验回退；个人微信自动跳过 `*_fts.db`；`--all` 批量解密已解锁企微） |
 | `export` | `[--all] [--max-media-mb 50] [--viewer-limit 0]` | 基于已解密库执行媒体处理、归一化入库并生成全部导出产物（`--max-media-mb` ≥ 0，`0` 不限；`--viewer-limit` ≥ 0，`0` 导出全部） |
