@@ -736,6 +736,85 @@ class TestWeComPathsHardening(unittest.TestCase):
             acc_no_prof = wecom_paths.WeComAccount(vid=vid, container=str(root), data_root=str(data_root))
             self.assertEqual(acc_no_prof.corp_name(), "")
 
+    def test_i80_long_corp_info_streaming_escaped_slash_and_truncated_pb_prefix(self) -> None:
+        """Issue #80：超长 corp_info（64KB~256KB）、跨分块边界、\\/ 转义与尾部大字段未闭合前缀容错提取。"""
+        vid = "1688858000000080"
+        pid = "E" * 32
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data_root = _make_vid_account_dir(root, vid)
+            pdir = _make_profile_dir(root, pid)
+            acc = wecom_paths.WeComAccount(
+                vid=vid,
+                container=str(root),
+                data_root=str(data_root),
+                profile_id=pid,
+                profile_dir=str(pdir),
+            )
+
+            # 1) 构造 ~64KB Base64（raw > 48KB，远超旧 16384 字节上限），f1 为企业名，f10 为超大尾部字段
+            #    故意包含会产生 '/' 的字节，并在 JSON 中转义为 '\/'
+            huge_tail_64k = bytes([0xFF, 0xEF, 0xDF, 0xBF]) * 12_500  # 50,000 bytes -> ~66,680 B64 chars
+            pb_64k = _pb_bytes_field(1, "纸鸢数字科技".encode("utf-8")) + _pb_bytes_field(10, huge_tail_64k)
+            b64_64k = base64.b64encode(pb_64k).decode("ascii")
+            self.assertGreaterEqual(len(b64_64k), 60_000)
+            self.assertIn("/", b64_64k)
+            b64_64k_escaped = b64_64k.replace("/", r"\/")
+            (pdir / "io_data.json").write_text(
+                '{"pad":"' + ("Z" * 1024) + '","corp_info":"' + b64_64k_escaped + '"}',
+                encoding="utf-8",
+            )
+            self.assertEqual(acc.corp_name(), "纸鸢数字科技")
+
+            # 2) ~256KB Base64 + 极小分块（2048 字节），覆盖键名、\/ 转义与超长值跨多个分块边界
+            huge_tail_256k = bytes([0xFF, 0xFE, 0xFD, 0xFC]) * 48_500  # 194,000 bytes -> ~258KB B64
+            pb_256k = (
+                _pb_bytes_field(1, b"PAPER GS")
+                + _pb_bytes_field(2, b"1970324900000080")
+                + _pb_bytes_field(15, huge_tail_256k)
+            )
+            b64_256k_escaped = base64.b64encode(pb_256k).decode("ascii").replace("/", r"\/")
+            self.assertGreaterEqual(len(b64_256k_escaped), 250_000)
+            # 刻意让 "corp_info" 与第一个 '\/' 跨越 2048 字节分块边界
+            slash_idx = b64_256k_escaped.index(r"\/")
+            prefix_template = '{"pad":"'
+            mid_template = '","corp_info":"'
+            # 使 prefix_template + pad + mid_template + b64[:slash_idx+1] 恰好落在 2048 倍数上（\ 在块尾，/ 在下块首）
+            base_len = len(prefix_template) + len(mid_template) + slash_idx + 1
+            pad_len = (2048 - (base_len % 2048)) % 2048 + 2048
+            (pdir / "io_data.json").write_text(
+                prefix_template + ("P" * pad_len) + mid_template + b64_256k_escaped + '"}',
+                encoding="utf-8",
+            )
+            with mock.patch.object(wecom_paths, "_CORP_INFO_CHUNK_BYTES", 2048), mock.patch.object(
+                wecom_paths, "_CORP_INFO_OVERLAP_BYTES", 256
+            ):
+                self.assertEqual(acc.corp_name(), "PAPER GS")
+
+            # 3) 仅截取非 4 字节对齐的 Base64 前缀（尾部大字段未闭合），仍能容错解出 f1 及 f1 空回退 f2/f3
+            prefix_unaligned = b64_64k_escaped[:1001].encode("ascii")
+            self.assertEqual(wecom_paths._decode_corp_info_pb(prefix_unaligned, truncated=True), "纸鸢数字科技")
+
+            pb_fb_long = (
+                _pb_bytes_field(2, b"1970324900000099")
+                + _pb_bytes_field(2, b"https://corp.example.com/a.png")
+                + _pb_bytes_field(3, "青云智造".encode("utf-8"))
+                + _pb_bytes_field(12, b"X" * 50_000)
+            )
+            b64_fb_url = base64.urlsafe_b64encode(pb_fb_long).decode("ascii")
+            self.assertGreaterEqual(len(b64_fb_url), 60_000)
+            self.assertEqual(
+                wecom_paths._decode_corp_info_pb(b64_fb_url[:503].encode("ascii"), truncated=True),
+                "青云智造",
+            )
+            (pdir / "io_data.json").write_text(
+                '{"corp_info":"!!!bad!!!","other":1,"corp_info":"' + b64_fb_url + '"}',
+                encoding="utf-8",
+            )
+            with mock.patch.object(wecom_paths, "_CORP_INFO_CHUNK_BYTES", 4096):
+                self.assertEqual(acc.corp_name(), "青云智造")
+
 
 if __name__ == "__main__":
     unittest.main()

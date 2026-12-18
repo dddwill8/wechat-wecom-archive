@@ -4071,3 +4071,156 @@ class WeComBuilderDedupAndHealTest(unittest.TestCase):
                 self.assertEqual(meta3.get("corp_name"), "银河数据有限公司")
             finally:
                 vcon3.close()
+
+    def test_i80_company_db_corp_name_fallback(self):
+        """Issue #80：无 Profile 时优先从 decrypted/data/company.db 提取企业名（Protobuf BLOB/Base64/多行账号关联/文本列/外部表隔离/软链安全）。"""
+        import base64
+
+        def _varint(v: int) -> bytes:
+            out = bytearray()
+            while v >= 0x80:
+                out.append((v & 0x7F) | 0x80)
+                v >>= 7
+            out.append(v)
+            return bytes(out)
+
+        def _pb_bytes(fno: int, b: bytes) -> bytes:
+            return _varint((fno << 3) | 2) + _varint(len(b)) + b
+
+        def _pb_varint(fno: int, v: int) -> bytes:
+            return _varint((fno << 3) | 0) + _varint(v)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vid = "1688858000000080"
+            data_root = os.path.join(tmp, "WXWork", "Data", vid)
+            os.makedirs(os.path.join(data_root, "Data"), exist_ok=True)
+            # 无 Profile 目录场景
+            acc = WeComAccount(
+                vid=vid,
+                container=tmp,
+                data_root=data_root,
+                profile_id="",
+                profile_dir="",
+            )
+            dec_dir = os.path.join(tmp, "dec")
+            out_dir = os.path.join(tmp, "out")
+            os.makedirs(out_dir, exist_ok=True)
+            data_msg, _, _ = self._init_dec_dirs(dec_dir)
+
+            dcon = self._create_msg_table(data_msg)
+            dcon.execute(
+                "INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)",
+                (1, "8001", "R:80", "2001", 1700000800, 2, "测试消息", ""),
+            )
+            dcon.commit()
+            dcon.close()
+
+            # 同时放置空 user.db（模拟真实 virtual_corp_remark_name_v2 为 0 行）
+            dec_data_dir = os.path.join(dec_dir, "data")
+            user_db = os.path.join(dec_data_dir, "user.db")
+            ucon = sqlite3.connect(user_db)
+            ucon.execute("CREATE TABLE virtual_corp_remark_name_v2 (corp_id INTEGER, remark_name TEXT)")
+            ucon.commit()
+            ucon.close()
+
+            # 1) company.db 含 self_corp_list_table(corpany_id, self_corp_info) 原始 Protobuf BLOB（带超大字段）
+            #    以及 external_company_table_v2（外部公司不得干扰）
+            comp_db = os.path.join(dec_data_dir, "company.db")
+            ccon = sqlite3.connect(comp_db)
+            ccon.execute("CREATE TABLE self_corp_list_table (corpany_id INTEGER, self_corp_info BLOB)")
+            ccon.execute("CREATE TABLE external_company_table_v2 (corp_id INTEGER, name TEXT, short_name TEXT)")
+            ccon.execute("INSERT INTO external_company_table_v2 VALUES (999999, '外部客户集团', '外部客户')")
+            raw_pb = _pb_bytes(1, "苍穹科技有限公司".encode("utf-8")) + _pb_bytes(10, b"\xaa" * 50_000)
+            ccon.execute("INSERT INTO self_corp_list_table VALUES (?, ?)", (1970324980, raw_pb))
+            ccon.commit()
+            ccon.close()
+
+            archive_db1 = os.path.join(out_dir, "archive_1.db")
+            with wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db1) as b1:
+                b1.run()
+            vcon1 = sqlite3.connect(archive_db1)
+            try:
+                meta1 = dict(vcon1.execute("SELECT k, v FROM meta"))
+                self.assertEqual(meta1.get("corp_name"), "苍穹科技有限公司")
+            finally:
+                vcon1.close()
+
+            # 2) 多行 self_corp_list_table（Base64 文本负载）：按账号 vid 精准匹配对应企业，不串号
+            ccon = sqlite3.connect(comp_db)
+            ccon.execute("DELETE FROM self_corp_list_table")
+            pb_other = _pb_bytes(1, "别家企业".encode("utf-8")) + _pb_varint(5, 1688859999999999)
+            pb_mine = _pb_bytes(1, "星河创新中心".encode("utf-8")) + _pb_varint(5, int(vid))
+            ccon.execute(
+                "INSERT INTO self_corp_list_table VALUES (?, ?)",
+                (1970324981, base64.b64encode(pb_other).decode("ascii")),
+            )
+            ccon.execute(
+                "INSERT INTO self_corp_list_table VALUES (?, ?)",
+                (1970324982, base64.b64encode(pb_mine).decode("ascii")),
+            )
+            ccon.commit()
+            ccon.close()
+
+            archive_db2 = os.path.join(out_dir, "archive_2.db")
+            with wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db2) as b2:
+                b2.run()
+            vcon2 = sqlite3.connect(archive_db2)
+            try:
+                meta2 = dict(vcon2.execute("SELECT k, v FROM meta"))
+                self.assertEqual(meta2.get("corp_name"), "星河创新中心")
+            finally:
+                vcon2.close()
+
+            # 3) 仅含文本列 short_name / name 的 self_corp_info_table 兼容，且仅有 external_company_table_v2 时不误取外部公司
+            ccon = sqlite3.connect(comp_db)
+            ccon.execute("DROP TABLE self_corp_list_table")
+            ccon.execute("CREATE TABLE self_corp_profile (corp_id INTEGER, short_name TEXT, name TEXT)")
+            ccon.execute("INSERT INTO self_corp_profile VALUES (1970324983, '明月科技', '明月科技有限公司')")
+            ccon.commit()
+            ccon.close()
+
+            archive_db3 = os.path.join(out_dir, "archive_3.db")
+            with wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db3) as b3:
+                b3.run()
+            vcon3 = sqlite3.connect(archive_db3)
+            try:
+                meta3 = dict(vcon3.execute("SELECT k, v FROM meta"))
+                self.assertEqual(meta3.get("corp_name"), "明月科技")
+            finally:
+                vcon3.close()
+
+            # 4) 仅剩 external_company_table_v2 时不误取外部公司；软链 company.db 拒绝并安全回退 user.db
+            ccon = sqlite3.connect(comp_db)
+            ccon.execute("DROP TABLE self_corp_profile")
+            ccon.commit()
+            ccon.close()
+
+            archive_db4 = os.path.join(out_dir, "archive_4.db")
+            with wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db4) as b4:
+                b4.run()
+            vcon4 = sqlite3.connect(archive_db4)
+            try:
+                meta4 = dict(vcon4.execute("SELECT k, v FROM meta"))
+                self.assertNotIn("corp_name", meta4)
+            finally:
+                vcon4.close()
+
+            # 软链 company.db 指向外部合法库应被拒绝，并回退读取 user.db
+            ext_comp = os.path.join(tmp, "outside_company.db")
+            os.replace(comp_db, ext_comp)
+            os.symlink(ext_comp, comp_db)
+            ucon = sqlite3.connect(user_db)
+            ucon.execute("CREATE TABLE corp_info_table (corp_id INTEGER, corp_name TEXT)")
+            ucon.execute("INSERT INTO corp_info_table VALUES (1970324984, '兜底企业')")
+            ucon.commit()
+            ucon.close()
+
+            archive_db5 = os.path.join(out_dir, "archive_5.db")
+            with wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db5) as b5:
+                b5.run()
+            vcon5 = sqlite3.connect(archive_db5)
+            try:
+                meta5 = dict(vcon5.execute("SELECT k, v FROM meta"))
+                self.assertEqual(meta5.get("corp_name"), "兜底企业")
+            finally:
+                vcon5.close()

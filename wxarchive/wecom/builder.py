@@ -58,6 +58,10 @@ _CORP_NAME_COL_CANDS = (
     "full_name", "fullname", "company_name", "company",
     "name", "display_name", "title",
 )
+_CORP_INFO_BLOB_COL_CANDS = (
+    "self_corp_info", "corp_info", "company_info",
+    "corpinfo", "companyinfo",
+)
 _CORP_TABLE_MAX_ROWS = 200
 
 
@@ -2100,23 +2104,88 @@ class WeComBuilder:
                 (tk, sname, cnt, first_ts, last_ts),
             )
 
-    def _resolve_corp_name(self) -> str:
-        """优先从 account.corp_name() 获取企业名称，缺失时只读扫描 decrypted/data/user.db 中的 corp 业务表兜底。"""
-        corp_fn = getattr(self.account, "corp_name", None)
-        if callable(corp_fn):
-            try:
-                cand = str(corp_fn() or "").strip()
-            except Exception:  # noqa: BLE001
-                cand = ""
-            if cand:
-                return cand
+    @staticmethod
+    def _decode_corp_info_cell(val: Any) -> Tuple[str, Dict[int, List[Any]]]:
+        if isinstance(val, (bytes, bytearray)):
+            raw = bytes(val)
+            if raw:
+                fmap = wecom_paths._parse_pb_prefix_fields(raw)
+                name = wecom_paths._extract_corp_name_from_fmap(fmap)
+                if name:
+                    return name, fmap
+                raw_b64_pb = wecom_paths._decode_corp_info_b64_to_pb(raw.strip(), truncated=False)
+                if raw_b64_pb:
+                    fmap2 = wecom_paths._parse_pb_prefix_fields(raw_b64_pb)
+                    name2 = wecom_paths._extract_corp_name_from_fmap(fmap2)
+                    if name2:
+                        return name2, fmap2
+        elif isinstance(val, str):
+            s = val.strip()
+            if s:
+                try:
+                    raw_b64_pb = wecom_paths._decode_corp_info_b64_to_pb(s.encode("ascii"), truncated=False)
+                except UnicodeEncodeError:
+                    raw_b64_pb = b""
+                if raw_b64_pb:
+                    fmap2 = wecom_paths._parse_pb_prefix_fields(raw_b64_pb)
+                    name2 = wecom_paths._extract_corp_name_from_fmap(fmap2)
+                    if name2:
+                        return name2, fmap2
+        return "", {}
 
-        u_db = os.path.join(self.dec, "data", "user.db")
-        if not media_mod._is_safe_regular_file(u_db, self.dec):
+    @staticmethod
+    def _row_matches_account(row: Tuple[Any, ...], fmap: Dict[int, List[Any]], vid: str) -> bool:
+        vid_s = str(vid or "").strip()
+        if not vid_s:
+            return False
+        vid_int = int(vid_s) if vid_s.isdigit() else None
+        vid_bytes_re = (
+            re.compile(rb"(?<!\d)" + re.escape(vid_s.encode("ascii")) + rb"(?!\d)")
+            if vid_s.isascii()
+            else None
+        )
+        for val in row:
+            if val is None or isinstance(val, bool):
+                continue
+            if isinstance(val, int):
+                if vid_int is not None and val == vid_int:
+                    return True
+            elif isinstance(val, str):
+                if val.strip() == vid_s:
+                    return True
+            elif isinstance(val, (bytes, bytearray)):
+                if vid_bytes_re is not None and vid_bytes_re.search(bytes(val)) is not None:
+                    return True
+        if fmap:
+            for vals in fmap.values():
+                for v in vals:
+                    if isinstance(v, int) and not isinstance(v, bool) and vid_int is not None and v == vid_int:
+                        return True
+                    if isinstance(v, (bytes, bytearray)):
+                        if vid_bytes_re is not None and vid_bytes_re.search(bytes(v)) is not None:
+                            return True
+        return False
+
+    @staticmethod
+    def _clean_corp_text_cell(val: Any) -> str:
+        if val is None or isinstance(val, (int, float, bool)):
             return ""
+        raw_bytes = val.encode("utf-8", "replace") if isinstance(val, str) else bytes(val)
+        cleaned = wecom_paths._clean_corp_name_candidate(raw_bytes, strict_non_noise=True)
+        if (
+            cleaned
+            and cleaned.lower() not in ("null", "none")
+            and not wecom_parser._is_noise_string(cleaned)
+        ):
+            return cleaned
+        return ""
+
+    def _list_safe_regular_tables(self, db_path: str) -> Tuple[Optional[sqlite3.Connection], List[str]]:
+        if not media_mod._is_safe_regular_file(db_path, self.dec):
+            return None, []
         con = None
         try:
-            uri = Path(u_db).resolve().as_uri() + "?mode=ro&immutable=1"
+            uri = Path(db_path).resolve().as_uri() + "?mode=ro&immutable=1"
             con = sqlite3.connect(uri, uri=True)
             con.text_factory = lambda b: b.decode("utf-8", "replace")
             master_rows = con.execute(
@@ -2128,31 +2197,128 @@ class WeComBuilder:
                     con.close()
                 except sqlite3.Error:
                     pass
+            return None, []
+
+        virtual_tables: Set[str] = set()
+        for name, sql in master_rows:
+            if isinstance(name, str) and isinstance(sql, str):
+                if sql.lstrip().upper().startswith("CREATE VIRTUAL TABLE"):
+                    virtual_tables.add(name)
+
+        tables: List[str] = []
+        for name, sql in master_rows:
+            if not isinstance(name, str) or not name or name.startswith("sqlite_"):
+                continue
+            if name in virtual_tables:
+                continue
+            if not isinstance(sql, str) or sql.lstrip().upper().startswith("CREATE VIRTUAL TABLE"):
+                continue
+            if any(
+                name.startswith(vt) and name[len(vt):] in _FTS_SHADOW_SUFFIXES
+                for vt in virtual_tables
+            ):
+                continue
+            tables.append(name)
+        return con, tables
+
+    def _scan_company_db_corp_name(self, db_path: str) -> str:
+        con, tables = self._list_safe_regular_tables(db_path)
+        if con is None:
             return ""
-
+        vid = str(getattr(self.account, "vid", "") or "").strip()
         try:
-            virtual_tables: Set[str] = set()
-            for name, sql in master_rows:
-                if isinstance(name, str) and isinstance(sql, str):
-                    if sql.lstrip().upper().startswith("CREATE VIRTUAL TABLE"):
-                        virtual_tables.add(name)
+            self_tables: List[str] = []
+            other_tables: List[str] = []
+            for name in tables:
+                nl = name.lower()
+                if "self_corp" in nl or "self_company" in nl:
+                    self_tables.append(name)
+                elif ("corp" in nl or "company" in nl) and "external" not in nl:
+                    other_tables.append(name)
 
-            corp_tables: List[str] = []
-            for name, sql in master_rows:
-                if not isinstance(name, str) or not name or name.startswith("sqlite_"):
+            for tbl in self_tables + other_tables:
+                try:
+                    tcols = _cols(con, tbl)
+                except (sqlite3.Error, ValueError):
                     continue
-                if name in virtual_tables:
-                    continue
-                if not isinstance(sql, str) or sql.lstrip().upper().startswith("CREATE VIRTUAL TABLE"):
-                    continue
-                if any(
-                    name.startswith(vt) and name[len(vt):] in _FTS_SHADOW_SUFFIXES
-                    for vt in virtual_tables
-                ):
-                    continue
-                if "corp" in name.lower():
-                    corp_tables.append(name)
+                low_map = {c.lower(): c for c in tcols}
+                col_idx = {c: i for i, c in enumerate(tcols)}
 
+                blob_cols: List[str] = []
+                for cand_col in _CORP_INFO_BLOB_COL_CANDS:
+                    orig = low_map.get(cand_col)
+                    if orig and orig not in blob_cols:
+                        blob_cols.append(orig)
+                for c in tcols:
+                    cl = c.lower()
+                    if c not in blob_cols and (cl.endswith("corp_info") or cl.endswith("company_info")):
+                        blob_cols.append(c)
+
+                text_cols: List[str] = []
+                for cand_col in _CORP_NAME_COL_CANDS:
+                    orig = low_map.get(cand_col)
+                    if orig and orig not in blob_cols and orig not in text_cols:
+                        text_cols.append(orig)
+                for c in tcols:
+                    cl = c.lower()
+                    if c in blob_cols or c in text_cols:
+                        continue
+                    if "name" in cl and not any(bad in cl for bad in ("id", "url", "logo", "icon", "avatar", "path", "file")):
+                        text_cols.append(c)
+
+                if not blob_cols and not text_cols:
+                    continue
+
+                try:
+                    rows = con.execute(
+                        "SELECT * FROM %s LIMIT ?" % _quote_ident(tbl),
+                        (_CORP_TABLE_MAX_ROWS,),
+                    ).fetchall()
+                except (sqlite3.Error, ValueError):
+                    continue
+                if not rows:
+                    continue
+
+                candidates: List[str] = []
+                for row in rows:
+                    cand = ""
+                    matched_fmap: Dict[int, List[Any]] = {}
+                    for bc in blob_cols:
+                        idx = col_idx[bc]
+                        if idx < len(row):
+                            cand, matched_fmap = self._decode_corp_info_cell(row[idx])
+                            if cand:
+                                break
+                    if not cand:
+                        for tc in text_cols:
+                            idx = col_idx[tc]
+                            if idx < len(row):
+                                cand = self._clean_corp_text_cell(row[idx])
+                                if cand:
+                                    break
+                    if not cand:
+                        continue
+                    if self._row_matches_account(row, matched_fmap, vid):
+                        return cand
+                    candidates.append(cand)
+
+                if len(rows) == 1 and len(candidates) == 1:
+                    return candidates[0]
+                if candidates and len(set(candidates)) == 1:
+                    return candidates[0]
+        finally:
+            try:
+                con.close()
+            except sqlite3.Error:
+                pass
+        return ""
+
+    def _scan_user_db_corp_name(self, db_path: str) -> str:
+        con, tables = self._list_safe_regular_tables(db_path)
+        if con is None:
+            return ""
+        try:
+            corp_tables = [name for name in tables if "corp" in name.lower()]
             for tbl in corp_tables:
                 try:
                     tcols = _cols(con, tbl)
@@ -2182,23 +2348,34 @@ class WeComBuilder:
                     continue
                 for row in rows:
                     for val in row:
-                        if val is None or isinstance(val, (int, float, bool)):
-                            continue
-                        raw_bytes = val.encode("utf-8", "replace") if isinstance(val, str) else bytes(val)
-                        cleaned = wecom_paths._clean_corp_name_candidate(raw_bytes, strict_non_noise=True)
-                        if (
-                            cleaned
-                            and cleaned.lower() not in ("null", "none")
-                            and not wecom_parser._is_noise_string(cleaned)
-                        ):
+                        cleaned = self._clean_corp_text_cell(val)
+                        if cleaned:
                             return cleaned
         finally:
-            if con is not None:
-                try:
-                    con.close()
-                except sqlite3.Error:
-                    pass
+            try:
+                con.close()
+            except sqlite3.Error:
+                pass
         return ""
+
+    def _resolve_corp_name(self) -> str:
+        """优先从 account.corp_name() 获取企业名称，缺失时依次只读扫描 decrypted/data/company.db 与 user.db 兜底。"""
+        corp_fn = getattr(self.account, "corp_name", None)
+        if callable(corp_fn):
+            try:
+                cand = str(corp_fn() or "").strip()
+            except Exception:  # noqa: BLE001
+                cand = ""
+            if cand:
+                return cand
+
+        c_db = os.path.join(self.dec, "data", "company.db")
+        cand = self._scan_company_db_corp_name(c_db)
+        if cand:
+            return cand
+
+        u_db = os.path.join(self.dec, "data", "user.db")
+        return self._scan_user_db_corp_name(u_db)
 
     def run(self) -> Dict[str, int]:
         data_msg = os.path.join(self.dec, "data", "message.db")

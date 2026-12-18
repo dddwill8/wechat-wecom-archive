@@ -61,7 +61,11 @@ _CACHE_MAPPING_SCAN_LIMIT = 200_000
 _CORP_INFO_SCAN_MAX_BYTES = 64 * 1024 * 1024
 _CORP_INFO_CHUNK_BYTES = 1024 * 1024
 _CORP_INFO_OVERLAP_BYTES = 20 * 1024
-_CORP_INFO_B64_RE = re.compile(rb'"corp_info"\s*:\s*"([A-Za-z0-9+/=_-]{4,16384})"')
+_CORP_INFO_PREFIX_B64_BYTES = 32 * 1024
+_CORP_INFO_MAX_B64_BYTES = 4 * 1024 * 1024
+_CORP_INFO_PB_MAX_FIELDS = 10_000
+_CORP_INFO_KEY_RE = re.compile(rb'"corp_info"\s*:\s*"')
+_CORP_INFO_VAL_SEG_RE = re.compile(rb'(?:[A-Za-z0-9+/=_-]|\\/)+')
 _EXPLICIT_VID_KEYS = frozenset({
     "vid",
     "current_vid",
@@ -539,23 +543,61 @@ def _clean_corp_name_candidate(raw: Any, *, strict_non_noise: bool = False) -> s
     return cleaned
 
 
-def _decode_corp_info_pb(b64_bytes: bytes) -> str:
-    b64_norm = b64_bytes.replace(b"-", b"+").replace(b"_", b"/")
-    rem = len(b64_norm) % 4
-    if rem == 1:
-        return ""
-    if rem:
-        b64_norm += b"=" * (4 - rem)
-    try:
-        raw_pb = base64.b64decode(b64_norm, validate=True)
-    except (binascii.Error, ValueError):
-        return ""
-    if not raw_pb:
-        return ""
-
+def _parse_pb_prefix_fields(
+    buf: bytes,
+    max_fields: int = _CORP_INFO_PB_MAX_FIELDS,
+) -> Dict[int, List[Any]]:
+    """前缀容错解析单层 Protobuf：遇到尾部截断或非法尾字节时停止并保留已解出的前序字段。"""
+    if not isinstance(buf, (bytes, bytearray)) or not buf or max_fields <= 0:
+        return {}
     from . import pb
 
-    fmap = pb.safe_fields_map(raw_pb)
+    data = bytes(buf)
+    n = len(data)
+    pos = 0
+    count = 0
+    out: Dict[int, List[Any]] = {}
+    while pos < n and count < max_fields:
+        try:
+            tag, next_pos = pb.read_varint(data, pos)
+        except ValueError:
+            break
+        fno, wt = tag >> 3, tag & 7
+        if fno <= 0 or fno > pb._MAX_FIELD_NO:
+            break
+        if wt == 0:
+            try:
+                val, next_pos = pb.read_varint(data, next_pos)
+            except ValueError:
+                break
+        elif wt == 1:
+            if next_pos + 8 > n:
+                break
+            val = data[next_pos: next_pos + 8]
+            next_pos += 8
+        elif wt == 2:
+            try:
+                ln, next_pos = pb.read_varint(data, next_pos)
+            except ValueError:
+                break
+            if ln < 0 or next_pos + ln > n:
+                break
+            val = data[next_pos: next_pos + ln]
+            next_pos += ln
+        elif wt == 5:
+            if next_pos + 4 > n:
+                break
+            val = data[next_pos: next_pos + 4]
+            next_pos += 4
+        else:
+            break
+        out.setdefault(fno, []).append(val)
+        pos = next_pos
+        count += 1
+    return out
+
+
+def _extract_corp_name_from_fmap(fmap: Dict[int, List[Any]]) -> str:
     if not fmap:
         return ""
     for val in fmap.get(1, ()):
@@ -568,6 +610,40 @@ def _decode_corp_info_pb(b64_bytes: bytes) -> str:
             if name:
                 return name
     return ""
+
+
+def _extract_corp_name_from_pb_bytes(raw_pb: bytes) -> str:
+    if not isinstance(raw_pb, (bytes, bytearray)) or not raw_pb:
+        return ""
+    return _extract_corp_name_from_fmap(_parse_pb_prefix_fields(bytes(raw_pb)))
+
+
+def _decode_corp_info_b64_to_pb(b64_bytes: bytes, *, truncated: bool = False) -> bytes:
+    if not isinstance(b64_bytes, (bytes, bytearray)) or not b64_bytes:
+        return b""
+    b64_norm = bytes(b64_bytes).replace(b"\\/", b"/").replace(b"-", b"+").replace(b"_", b"/")
+    if truncated:
+        aligned_len = (len(b64_norm) // 4) * 4
+        if aligned_len < 4:
+            return b""
+        b64_norm = b64_norm[:aligned_len]
+    else:
+        rem = len(b64_norm) % 4
+        if rem == 1:
+            return b""
+        if rem:
+            b64_norm += b"=" * (4 - rem)
+    try:
+        return base64.b64decode(b64_norm, validate=True)
+    except (binascii.Error, ValueError):
+        return b""
+
+
+def _decode_corp_info_pb(b64_bytes: bytes, *, truncated: bool = False) -> str:
+    raw_pb = _decode_corp_info_b64_to_pb(b64_bytes, truncated=truncated)
+    if not raw_pb:
+        return ""
+    return _extract_corp_name_from_pb_bytes(raw_pb)
 
 
 def _extract_profile_corp_name(profile_dir: str) -> str:
@@ -594,18 +670,118 @@ def _extract_profile_corp_name(profile_dir: str) -> str:
             fd = -1
             scanned = 0
             tail = b""
+            collecting = False
+            pending_backslash = False
+            prefix_tried = False
+            hit_max_cap = False
+            b64_buf = bytearray()
+            overlap = max(64, int(_CORP_INFO_OVERLAP_BYTES))
+
             while scanned < _CORP_INFO_SCAN_MAX_BYTES:
                 to_read = min(_CORP_INFO_CHUNK_BYTES, _CORP_INFO_SCAN_MAX_BYTES - scanned)
                 chunk = f.read(to_read)
                 if not chunk:
                     break
                 scanned += len(chunk)
-                buf = tail + chunk
-                for m in _CORP_INFO_B64_RE.finditer(buf):
-                    name = _decode_corp_info_pb(m.group(1))
-                    if name:
-                        return name
-                tail = buf[-_CORP_INFO_OVERLAP_BYTES:] if len(buf) > _CORP_INFO_OVERLAP_BYTES else buf
+                buf = chunk if collecting else (tail + chunk)
+                pos = 0
+                blen = len(buf)
+
+                while pos < blen:
+                    if not collecting:
+                        m = _CORP_INFO_KEY_RE.search(buf, pos)
+                        if m is None:
+                            break
+                        collecting = True
+                        pending_backslash = False
+                        prefix_tried = False
+                        hit_max_cap = False
+                        b64_buf.clear()
+                        pos = m.end()
+                        continue
+
+                    if pending_backslash:
+                        if buf[pos: pos + 1] == b"/":
+                            if len(b64_buf) < _CORP_INFO_MAX_B64_BYTES:
+                                b64_buf.append(ord("/"))
+                            else:
+                                hit_max_cap = True
+                            pos += 1
+                            pending_backslash = False
+                        else:
+                            collecting = False
+                            pending_backslash = False
+                            hit_max_cap = False
+                            b64_buf.clear()
+                            continue
+
+                    m_seg = _CORP_INFO_VAL_SEG_RE.match(buf, pos)
+                    if m_seg is not None:
+                        seg = m_seg.group(0).replace(b"\\/", b"/")
+                        rem_cap = _CORP_INFO_MAX_B64_BYTES - len(b64_buf)
+                        if rem_cap > 0:
+                            if len(seg) > rem_cap:
+                                b64_buf.extend(seg[:rem_cap])
+                                hit_max_cap = True
+                            else:
+                                b64_buf.extend(seg)
+                        else:
+                            hit_max_cap = True
+                        pos = m_seg.end()
+
+                    if not prefix_tried and len(b64_buf) >= _CORP_INFO_PREFIX_B64_BYTES:
+                        prefix_tried = True
+                        name = _decode_corp_info_pb(
+                            bytes(b64_buf[:_CORP_INFO_PREFIX_B64_BYTES]),
+                            truncated=True,
+                        )
+                        if name:
+                            return name
+
+                    if pos >= blen:
+                        break
+
+                    ch = buf[pos: pos + 1]
+                    if ch == b'"':
+                        name = _decode_corp_info_pb(bytes(b64_buf), truncated=hit_max_cap)
+                        if name:
+                            return name
+                        collecting = False
+                        pending_backslash = False
+                        hit_max_cap = False
+                        b64_buf.clear()
+                        pos += 1
+                        continue
+
+                    if ch == b"\\" and pos + 1 == blen:
+                        pending_backslash = True
+                        pos = blen
+                        break
+
+                    collecting = False
+                    pending_backslash = False
+                    hit_max_cap = False
+                    b64_buf.clear()
+                    pos += 1
+
+                if collecting:
+                    if len(b64_buf) >= _CORP_INFO_MAX_B64_BYTES:
+                        name = _decode_corp_info_pb(bytes(b64_buf), truncated=True)
+                        if name:
+                            return name
+                        collecting = False
+                        pending_backslash = False
+                        hit_max_cap = False
+                        b64_buf.clear()
+                    tail = b""
+                else:
+                    keep_start = max(pos, blen - overlap)
+                    tail = buf[keep_start:]
+
+            if collecting and len(b64_buf) >= 4:
+                name = _decode_corp_info_pb(bytes(b64_buf), truncated=True)
+                if name:
+                    return name
         return ""
     except OSError:
         if fd >= 0:
