@@ -21,7 +21,7 @@
 - **双端同构归档**：通过 `-p {wechat,wecom}` 一键切换个人微信 4.x 与企业微信 5.x，底层输出同一套归一化 SQLite（含 `FTS5 trigram` 中文子串索引）、JSONL、Markdown 与离线浏览界面。
 - **企业微信无感多账号同步**：无需重启客户端，一次在线扫描即可解锁当前内存中所有已加载的企业账号；支持 WAL 离线事务合并与多企业按账号物理隔离。
 - **完整还原复杂消息与附件**：文字、引用回复、**多层嵌套合并转发（连同转发包内的图片、视频与文件）**、图文混排、外链/公众号/小程序卡片、已缓存语音转文字、高清图片、视频与办公文件均自动解开落盘并修正真实后缀。
-- **零服务端单文件离线浏览 (`index.html`)**：双击即看、全量消息按页懒加载无截断；支持关键词实时检索、日期区间与快捷时间片筛选、合并转发面包屑下钻、图片灯箱放大与视频内联播放，内置勾选批选与交互式 Markdown 导出弹窗。
+- **零服务端单文件离线浏览 (`index.html` / `archive_hub.html`)**：双击即看、全量消息按页懒加载无截断；支持关键词实时检索、日期区间与快捷时间片筛选、合并转发面包屑下钻、图片灯箱放大与视频内联播放，内置勾选批选与交互式 Markdown 导出弹窗；通过 `wxarchive sync` / `wxarchive hub` 可生成双端统一离线导航壳页 `archive_hub.html`，在同一页面内无缝切换查看个人微信与所有已归档企业微信账号。
 - **定向 Markdown 切片打包 (`md`)**：支持按会话、起止时间、关键词精准导出独立打包目录（`chat.md` + 精简 `media/`）或直链本机绝对路径的单文件 `.md`，适配知识库沉淀、分享归档与 AI 上下文投喂。
 - **极简依赖与安全增量**：仅依赖 `pycryptodome` 与 `zstandard`；首次抓取密钥缓存至 `0600` 权限的 `keys.json` 后即可重新开启 SIP，日常 `--no-capture` 幂等增量同步、不重复入库，并自动补齐新增语音转文字与自愈升级损坏/低清图片。
 
@@ -102,7 +102,28 @@ wxarchive -p wecom --vid <账号vid> run --no-capture
 open wecom_data/<账号vid>/index.html
 ```
 
-### 5. 使用离线浏览界面与交互导出
+### 5. 双端日常一键同步与统一浏览导航 (`sync` / `hub`)
+
+首次分别为个人微信与企业微信抓取并缓存 `keys.json`、重开 SIP 后，日常只需一条命令即可一次性增量同步双端（默认免抓密钥、不重启客户端）并生成/刷新双端统一离线导航壳页 `archive_hub.html`：
+
+```bash
+# 1) 一次性增量同步个人微信 + 全部已解锁企业微信账号，刷新 archive_hub.html 并自动打开浏览器
+wxarchive sync --open
+
+# 2) 为账号设置持久化友好显示别名（写入对应 archive.db 的 meta 表，后续增量同步自动保留）
+wxarchive hub --alias wxid_xxx=个人主号 --alias 1688851234567890=某某科技 --open
+
+#    企微也支持通过唯一 vid 尾号或 Profile Hash 前缀匹配；置空（ID=）可清除自定义别名：
+wxarchive hub --alias 7890=研发部企微
+wxarchive hub --alias 7890=
+
+# 3) 仅刷新导航壳页（不重新解密同步），支持自定义输出路径与归档目录
+wxarchive hub --hub ./archive_hub.html --wechat-dir ./wxarchive_data --wecom-dir ./wecom_data
+```
+
+> **提示**：原有单端 `wxarchive run` / `export`（含 `-p wecom`）在未显式传入 `-w/--workdir` 且默认 `archive_hub.html` 已存在时，完成后会自动顺带刷新该导航壳页。
+
+### 6. 使用离线浏览界面与交互导出
 
 双击打开 `index.html` 即可纯本地查阅全部归档记录（无需启动任何本地服务）：
 
@@ -110,7 +131,7 @@ open wecom_data/<账号vid>/index.html
 - **多媒体与嵌套记录**：点击合并转发卡片可多层面包屑弹窗下钻；图片支持灯箱放大预览，视频支持内联播放。
 - **勾选批选与 Markdown 导出**：开启顶部「勾选模式」后，支持单选、`Shift+点击` 连续区间选择，以及 `↑ 选以上` / `↓ 选以下` 快捷批选；点击导出即可打开交互式 Markdown 弹窗，一键复制（适合直接粘贴给 AI）、下载 `.md`（可选 Obsidian / Typora 友好的本机绝对路径或相对路径），或直接复制等价的 CLI 独立打包命令。
 
-### 6. 常用进阶场景
+### 7. 常用进阶场景
 
 ```bash
 # 查看已归档的所有会话、消息数与时间跨度
@@ -138,6 +159,12 @@ wxarchive run --no-capture --max-media-mb 100 --viewer-limit 50000
 ---
 
 ## 归档产物目录
+
+执行 `wxarchive sync` 或 `wxarchive hub` 后，默认会在当前目录生成双端统一离线导航壳页：
+
+```text
+archive_hub.html      # 双端统一离线导航壳页（权限 0600，相对路径 iframe 切换个人微信与多企微账号）
+```
 
 ### 个人微信（默认 `./wxarchive_data`）
 
@@ -181,13 +208,16 @@ wecom_data/
 | 参数 / 环境变量 | 说明 |
 |---|---|
 | `-p {wechat,wecom}`, `--platform` | 目标平台：`wechat`（个人微信，默认）或 `wecom`（企业微信） |
-| `-w DIR`, `--workdir DIR` | 指定工作目录（个人微信默认 `./wxarchive_data` 或 `WXARCHIVE_DIR`；企业微信默认 `./wecom_data` 或 `WECOM_ARCHIVE_DIR`） |
+| `-w DIR`, `--workdir DIR` | 指定工作目录（个人微信默认 `./wxarchive_data` 或 `WXARCHIVE_DIR`；企业微信默认 `./wecom_data` 或 `WECOM_ARCHIVE_DIR`；`sync` / `hub` 请改用 `--wechat-dir` / `--wecom-dir`） |
 | `--wxid ID` / `--vid ID` | 指定个人微信 `wxid` 或企业微信账号 `vid`（企微支持 `Profile Hash` 前缀匹配；省略时自动选主账号） |
+| `WXARCHIVE_HUB` | 统一离线导航壳页默认输出路径环境变量（默认 `./archive_hub.html`，可被 `--hub PATH` 覆盖） |
 
 ### 子命令一览
 
 | 子命令 | 主要参数与默认值 | 功能说明 |
 |---|---|---|
+| `sync` | `[--wxid ID] [--hub PATH] [--wechat-dir DIR] [--wecom-dir DIR] [--alias ID=NAME]... [--open] [--max-media-mb 50] [--viewer-limit 0]` | 双端日常免抓密钥增量同步（个人微信 + 全部已解锁企业微信），应用别名并刷新 `archive_hub.html`（`--open` 自动打开） |
+| `hub` | `[--hub PATH] [--wechat-dir DIR] [--wecom-dir DIR] [--alias ID=NAME]... [--open]` | 仅应用 `--alias`（`ID=` 清除）并只读扫描双端有效归档生成/刷新统一导航壳页 `archive_hub.html` |
 | `doctor` | — | 检查客户端、SIP、工具链、Python 依赖、FTS5、账号目录、密钥有效性与归档统计 |
 | `key` | `[--seconds 45] [--no-restart] [--max-dump-mb 1536]` | 提取并缓存数据库密钥到 `keys.json`（个人微信断点模式用 `--seconds` ≥ 1 与 `--no-restart`；企微内存导出用 `--max-dump-mb` ≥ 0，`0` 不限） |
 | `decrypt` | `[--all]` | 解密原始数据库到 `decrypted/`（双端自动离线合并 `*-wal` 并校验回退；个人微信自动跳过 `*_fts.db`；`--all` 批量解密已解锁企微） |
@@ -259,6 +289,7 @@ wxarchive/
 ├── markdown.py     # 双端共享的安全文件名/终端文本净化、时间格式化、合并转发与全量/定向 Markdown 渲染导出工具
 ├── archive.py      # 统一 SQLite Schema、原子 0600 写盘与个人微信增量入库/定向切片导出构建器
 ├── viewer.py       # 双端自适应的单文件离线交互式 HTML 浏览与导出界面生成器（原子 0600 落盘，支持 --viewer-limit）
+├── hub.py          # 双端已归档账号只读发现、meta 别名管理与统一离线导航壳页（archive_hub.html）生成器
 └── wecom/          # 企业微信 5.x 专有引擎子包
     ├── paths.py    # 企业微信多账号发现、<vid> 与 <Profile Hash> 自动绑定、conv_snapshot 解析
     ├── keycap.py   # 在线可写内存段导出 + CommonCrypto/pthread 多线程 C 密钥扫描器
@@ -276,7 +307,7 @@ wxarchive/
 本工具的设计初衷是**让你在自己的电脑上，完整掌控属于你自己的聊天数据**：
 
 - **100% 纯离线运行**：全程无任何联网请求、无遥测、无上传，所有数据仅保存在你指定的本地目录中；密钥、解密库与归档产物默认按 `0600` / `0700` 权限原子落盘。
-- **严防敏感产物泄露**：`keys.json`、`decrypted/`、`archive.db`、`export.jsonl`、`chats.md`、`index.html` 及 `media/` 均包含高敏感个人或企业通信内容。仓库 `.gitignore` 已默认拦截 `wxarchive_data/`、`wecom_data/`、`out_*/`、`export_*/`、`md_exports/`、`*keys*.json` 与 `*.db*`；如使用 `-w` 或 `md -o` 指定自定义输出目录，请务必避免将其提交到公开或共享仓库。
+- **严防敏感产物泄露**：`keys.json`、`decrypted/`、`archive.db`、`export.jsonl`、`chats.md`、`index.html`、`archive_hub.html` 及 `media/` 均包含高敏感个人或企业通信内容。仓库 `.gitignore` 已默认拦截 `wxarchive_data/`、`wecom_data/`、`archive_hub.html`、`out_*/`、`export_*/`、`md_exports/`、`*keys*.json` 与 `*.db*`；如使用 `-w`、`--hub` 或 `md -o` 指定自定义输出路径，请务必避免将其提交到公开或共享仓库。
 - **合规边界与免责声明**：本项目仅供个人对本人合法登录账号的本机数据进行备份与检索自用。群聊及企业会话中包含他人的发言或商业信息，擅自传播、公开发布或用于非授权用途可能违反《个人信息保护法》、企业数据安全规范及客户端用户协议。请使用者自行判断并严守法律与合规边界；因使用本工具造成的任何后果由使用者自行承担。
 
 ---

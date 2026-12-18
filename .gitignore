@@ -7,6 +7,7 @@ __pycache__/
 # 个人微信与企业微信敏感归档产物（含密钥、解密库、聊天记录与媒体）
 wxarchive_data/
 wecom_data/
+archive_hub.html
 out_*/
 export_*/
 md_exports/
