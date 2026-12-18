@@ -741,11 +741,20 @@ def _wecom_run(args) -> int:
         keys = _wecom_merge_captured_keys(root_base, captured)
     elif missing_prof_capture and not args.no_capture:
         print("检测到部分 Profile 核心加密库缺少密钥，尝试在线扫描补齐（无需重启企微）…")
-        captured = wecom_keycap.capture_all(accts_all, max_mb=args.max_dump_mb)
-        if captured:
-            keys = _wecom_merge_captured_keys(root_base, captured)
+        try:
+            captured = wecom_keycap.capture_all(accts_all, max_mb=args.max_dump_mb)
+        except (SystemExit, RuntimeError, OSError) as exc:
+            detail = _clean_term_line(exc)
+            if detail:
+                print("告警：补抓 Profile 核心库密钥失败（%s），将继续使用现有有效密钥完成主库归档。" % detail)
+            else:
+                print("告警：补抓 Profile 核心库密钥失败，将继续使用现有有效密钥完成主库归档。")
+            captured = {}
         else:
-            print("告警：未能补抓到新的 Profile 核心库密钥，将继续使用现有有效密钥完成主库归档。")
+            if captured:
+                keys = _wecom_merge_captured_keys(root_base, captured)
+            else:
+                print("告警：未能补抓到新的 Profile 核心库密钥，将继续使用现有有效密钥完成主库归档。")
 
     targets = _wecom_select_targets(args, root_base, keys)
     any_ok = False

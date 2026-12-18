@@ -1521,6 +1521,41 @@ class WeComProfileKeycapAndCliHintsTest(unittest.TestCase):
             self.assertIn("告警", out_run)
             self.assertIn("VOICE_RECORDS/voice_records.db", out_run)
 
+            # 3) _wecom_run 补抓时 capture_all 抛出 SystemExit / RuntimeError / OSError，仍应告警并继续完成主库归档
+            for exc in (
+                SystemExit("未检测到运行中的企业微信进程"),
+                RuntimeError("lldb attach failed"),
+                OSError("lldb not found"),
+            ):
+                buf_err = io.StringIO()
+                with contextlib.ExitStack() as stack:
+                    stack.enter_context(mock.patch("wxarchive.cli.wecom_paths.find_accounts", return_value=[acc]))
+                    stack.enter_context(mock.patch("wxarchive.cli.wecom_paths.pick_account", return_value=acc))
+                    m_cap_err = stack.enter_context(
+                        mock.patch("wxarchive.cli.wecom_keycap.capture_all", side_effect=exc)
+                    )
+                    m_dec = stack.enter_context(
+                        mock.patch(
+                            "wxarchive.cli.wecom_crypto.decrypt_account",
+                            return_value=(1, [("profile/VOICE_RECORDS/voice_records.db", "badkey")]),
+                        )
+                    )
+                    m_exp = stack.enter_context(mock.patch("wxarchive.cli._wecom_export_one", return_value=0))
+                    stack.enter_context(mock.patch("wxarchive.cli.hub_mod.maybe_refresh_default_hub", return_value=None))
+                    stack.enter_context(contextlib.redirect_stdout(buf_err))
+                    rc_err = cli._wecom_run(SimpleNamespace(
+                        workdir=wc_root, wxid=None, all=False, no_capture=False,
+                        max_dump_mb=1536, max_media_mb=50, viewer_limit=0,
+                    ))
+                self.assertEqual(rc_err, 0)
+                m_cap_err.assert_called_once()
+                m_dec.assert_called_once()
+                m_exp.assert_called_once()
+                out_err = buf_err.getvalue()
+                self.assertIn("告警", out_err)
+                self.assertIn(str(exc), out_err)
+                self.assertIn("VOICE_RECORDS/voice_records.db", out_err)
+
 
 if __name__ == "__main__":
     unittest.main()
