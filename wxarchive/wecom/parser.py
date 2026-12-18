@@ -76,7 +76,8 @@ _CDN_URL_HINTS = (
     "/mmae-bin/",
     "/mmbiz_",
 )
-_LOOKUP_KEY_RE = re.compile(r"^[A-Za-z0-9+/=_\-.:]{16,512}\Z")
+_LOOKUP_KEY_RE = re.compile(r"^[A-Za-z0-9+/=_\-.:]{16,4096}\Z")
+_VOICE_LABEL_RE = re.compile(r"^\[语音(?:\s+(\d+)″)?\]")
 _DIGITS_ONLY_RE = re.compile(r"^[0-9]+\Z")
 _JSON_URL_KEYS = (
     "url", "jump_url", "link_url", "doc_url", "page_url", "href",
@@ -206,7 +207,28 @@ def _is_sandbox_path(text: str) -> bool:
     s = (text or "").strip()
     if not s:
         return True
-    return s.startswith(("/var/", "/private/", "file://")) or "Containers/Data/Application" in s
+    if s.startswith((
+        "/var/", "/private/", "file://", "/Users/", "~/Library/Containers/",
+        "/storage/emulated/", "/sdcard/", "/data/data/", "/data/user/",
+    )):
+        return True
+    if "Containers/Data/Application" in s or "Library/Containers/" in s:
+        return True
+    if s.startswith(("/", "~/")) and "\n" not in s and "\r" not in s:
+        seg = s.replace("\\", "/").rsplit("/", 1)[-1].strip()
+        if _is_media_filename(seg):
+            return True
+    return False
+
+
+def _extract_media_filename_from_path(text: str) -> str:
+    s = (text or "").strip()
+    if not s or "\n" in s or "\r" in s:
+        return ""
+    seg = s.replace("\\", "/").rsplit("/", 1)[-1].strip()
+    if _is_media_filename(seg):
+        return _clean_filename(seg)
+    return ""
 
 
 def _is_noise_string(text: str) -> bool:
@@ -299,12 +321,27 @@ def _parse_media_payload(
                 break
         if fname:
             break
+    if not fname:
+        for fno in (2, 44, 1, 3, 202):
+            for v in fmap.get(fno, []):
+                s = pb.decode_utf8(v)
+                if not s:
+                    continue
+                st = _clean_ctrl(s)
+                if st and _is_sandbox_path(st):
+                    seg_fn = _extract_media_filename_from_path(st)
+                    if seg_fn:
+                        fname = seg_fn
+                        break
+            if fname:
+                break
 
     ext = os.path.splitext(fname)[1].lower() if fname else ""
     is_video = (default_kind == "video") or (ext in VIDEO_EXTS)
 
+    size_fnos = (3, 204, 4, 19) if is_video else (4, 19, 5)
     size_cands: List[int] = []
-    for fno in (4, 19, 5):
+    for fno in size_fnos:
         v = pb.first_int(fmap, fno)
         if 0 < v <= 20 * 1024 * 1024 * 1024:
             size_cands.append(v)
@@ -319,7 +356,7 @@ def _parse_media_payload(
     lookup_keys: List[str] = []
     url = ""
 
-    priority_hash_fnos = (10, 8, 30, 31, 9, 12)
+    priority_hash_fnos = (9, 10, 30, 31, 8, 12) if is_video else (10, 8, 30, 31, 9, 12)
     other_fnos = [fno for fno in sorted(fmap) if fno not in priority_hash_fnos]
 
     # 1) 优先从常见哈希字段收集完整 32 位 hex，再扫当前层全部其余字段
@@ -350,6 +387,12 @@ def _parse_media_payload(
                     url = s_url
                 continue
             if _is_sandbox_path(st):
+                if not fname:
+                    seg_fn = _extract_media_filename_from_path(st)
+                    if seg_fn:
+                        fname = seg_fn
+                if st.startswith(("/", "~/")) and len(st) <= 4096:
+                    _append_unique(lookup_keys, st)
                 for m in HEX32_FIND_RE.findall(st):
                     _append_unique(hashes, m.lower())
                 seg = st.replace("\\", "/").rsplit("/", 1)[-1].strip()
@@ -367,6 +410,8 @@ def _parse_media_payload(
                 and _LOOKUP_KEY_RE.fullmatch(st)
             ):
                 _append_unique(lookup_keys, st)
+
+    ext = os.path.splitext(fname)[1].lower() if fname else ""
 
     has_key = bool(hashes or lookup_keys)
     if not (
@@ -700,6 +745,24 @@ def _parse_forward_tree(blob: bytes, fallback_title: str = "聊天记录",
                     "url": "",
                     "record": nrec,
                 }))
+        voice_secs = 0
+        if sub_default_kind == "voice" or any(m.get("kind") == "voice" for m in sub_medias):
+            for fno in sorted(sf):
+                if fno in skip_fnos or fno in (6, 11):
+                    continue
+                for val in sf[fno]:
+                    if isinstance(val, (bytes, bytearray)) and len(val) >= 2:
+                        cand_secs = _extract_voice_duration_secs(bytes(val))
+                        if cand_secs > 0:
+                            voice_secs = cand_secs
+                            break
+                if voice_secs > 0:
+                    break
+            if voice_secs <= 0 and sub_ct in (16, 7):
+                v7 = pb.first_int(sf, 7)
+                if 0 < v7 <= 86400:
+                    voice_secs = int(v7)
+
         if sub_medias:
             for m_idx, m in enumerate(sub_medias):
                 mk = m["kind"]
@@ -709,11 +772,14 @@ def _parse_forward_tree(blob: bytes, fallback_title: str = "聊天记录",
                 elif mk == "video":
                     disp = "[视频]" + ((" " + mtitle) if mtitle else "")
                 elif mk == "voice":
-                    disp = "[语音]" + ((" " + mtitle) if mtitle else "")
+                    disp = _format_voice_label(voice_secs) + ((" " + mtitle) if mtitle else "")
                 else:
                     disp = "[图片]"
                 if m_idx == 0 and body_text and body_text != mtitle:
                     disp = body_text if mk == "image" else (disp + "\n" + body_text)
+                meta_item = dict(m)
+                if depth == 0:
+                    meta_item["file_index"] = idx
                 indexed_items.append((ts, idx, {
                     "sender": sender,
                     "time": time_str,
@@ -721,8 +787,19 @@ def _parse_forward_tree(blob: bytes, fallback_title: str = "聊天记录",
                     "title": mtitle,
                     "text": disp,
                     "url": _clean_public_url(m.get("url") or ""),
-                    "media_meta": m,
+                    "media_meta": meta_item,
                 }))
+        elif sub_ct in (16, 7) and not nested_records and (voice_secs > 0 or body_text):
+            v_label = _format_voice_label(voice_secs)
+            v_disp = ("%s\n%s" % (v_label, body_text)) if body_text else v_label
+            indexed_items.append((ts, idx, {
+                "sender": sender,
+                "time": time_str,
+                "kind": "voice",
+                "title": "",
+                "text": v_disp,
+                "url": "",
+            }))
         elif body_text:
             urls = extract_urls(body_text)
             indexed_items.append((ts, idx, {
@@ -1322,20 +1399,99 @@ def _extract_from_extra_json(
                 _append_unique(transcripts, sv)
 
 
+def _extract_voice_duration_secs(blob: bytes, _depth: int = 0) -> int:
+    """从语音消息 Protobuf 的 f7 字段提取合理秒级时长（0 < secs <= 86400）。"""
+    if _depth > 4 or not isinstance(blob, (bytes, bytearray)) or not blob:
+        return 0
+    fmap = pb.safe_fields_map(blob)
+    if not fmap:
+        return 0
+    v = pb.first_int(fmap, 7)
+    if 0 < v <= 86400:
+        return int(v)
+    for fno in sorted(fmap):
+        for val in fmap[fno]:
+            if isinstance(val, (bytes, bytearray)) and len(val) >= 2:
+                sub_v = _extract_voice_duration_secs(bytes(val), _depth + 1)
+                if 0 < sub_v <= 86400:
+                    return sub_v
+    return 0
+
+
+def _format_voice_label(secs: int) -> str:
+    return ("[语音 %d″]" % secs) if (0 < secs <= 86400) else "[语音]"
+
+
+def _split_voice_text(text: str) -> Tuple[str, str]:
+    cur = (text or "").strip()
+    if not cur:
+        return "", ""
+    m = _VOICE_LABEL_RE.match(cur)
+    if not m:
+        return "", cur
+    secs_s = m.group(1)
+    hdr = _format_voice_label(int(secs_s)) if secs_s else "[语音]"
+    return hdr, cur[m.end():].strip()
+
+
 def _merge_voice_transcript(current_text: str, transcript: str) -> str:
-    trans = _clean_ctrl(transcript)
-    if not trans or _is_noise_string(trans) or _is_media_filename(trans) or _DIGITS_ONLY_RE.fullmatch(trans):
+    raw_lines = [_clean_ctrl(line) for line in str(transcript or "").splitlines()]
+    clean_lines = [
+        ln for ln in dict.fromkeys(raw_lines)
+        if ln and not _is_noise_string(ln) and not _is_media_filename(ln) and not _DIGITS_ONLY_RE.fullmatch(ln)
+    ]
+    if not clean_lines:
         return current_text
     cur = (current_text or "").strip()
-    if not cur or cur == "[语音]":
-        return "[语音]\n" + trans
-    if trans in cur:
+    hdr, body = _split_voice_text(cur)
+    if not cur:
+        return "[语音]\n" + "\n".join(clean_lines)
+    if hdr:
+        existing_lines = [ln.strip() for ln in body.splitlines() if ln.strip()] if body else []
+        add_lines = [ln for ln in clean_lines if ln not in existing_lines and ln not in body]
+        if not add_lines:
+            return ("%s\n%s" % (hdr, body)) if body else hdr
+        if body:
+            return "%s\n%s\n%s" % (hdr, body, "\n".join(add_lines))
+        return "%s\n%s" % (hdr, "\n".join(add_lines))
+    existing_lines = [ln.strip() for ln in cur.splitlines() if ln.strip()]
+    add_lines = [ln for ln in clean_lines if ln not in existing_lines and ln not in cur]
+    if not add_lines:
         return cur
-    return cur + "\n" + trans
+    return "%s\n%s" % (cur, "\n".join(add_lines))
+
+
+def _merge_voice_text(old_text: str, new_text: str) -> str:
+    """合并存量语音文本与新解析的时长/转文字，升级无时长前缀并保留已有内容。"""
+    old_cur = (old_text or "").strip()
+    new_cur = (new_text or "").strip()
+    if not new_cur:
+        return old_text
+    old_hdr, old_body = _split_voice_text(old_cur)
+    new_hdr, new_body = _split_voice_text(new_cur)
+    old_has_dur = bool(old_hdr and old_hdr != "[语音]")
+    new_has_dur = bool(new_hdr and new_hdr != "[语音]")
+    if not new_has_dur and not new_body:
+        return old_text
+    if new_has_dur and not old_has_dur:
+        final_hdr = new_hdr
+    elif old_has_dur:
+        final_hdr = old_hdr
+    else:
+        final_hdr = old_hdr or new_hdr or "[语音]"
+    base = ("%s\n%s" % (final_hdr, old_body)) if old_body else final_hdr
+    if new_body:
+        return _merge_voice_transcript(base, new_body)
+    return base
 
 
 def _apply_raw_extra(out: Dict[str, Any], ctype: int, raw_extra: Any) -> None:
     if raw_extra is None:
+        return
+    if isinstance(raw_extra, (list, tuple)):
+        for item in raw_extra:
+            if item is not None:
+                _apply_raw_extra(out, ctype, item)
         return
     if isinstance(raw_extra, str):
         raw_str = _sanitize_surrogates(raw_extra)
@@ -1596,9 +1752,11 @@ def parse_message(ctype: int, raw_content: Any, raw_extra: Any = None) -> Dict[s
         medias = extract_media_list(blob, default_kind="voice")
         strs = [s for s in _deep_pb_strings(blob) if not _is_media_filename(s)]
         trans = "\n".join(strs).strip()
+        secs = _extract_voice_duration_secs(blob)
+        label = _format_voice_label(secs)
         out["kind"] = "voice"
         out["media_items"] = medias
-        out["text"] = ("[语音]\n" + trans) if trans else "[语音]"
+        out["text"] = ("%s\n%s" % (label, trans)) if trans else label
         return _finalize_result(out, ctype=ctype, raw_extra=raw_extra)
 
     if ctype == 29:
