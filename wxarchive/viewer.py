@@ -161,6 +161,7 @@ HTML = r"""<!DOCTYPE html>
         border-radius:10px;padding:8px 12px;white-space:pre-wrap;word-break:break-word}
   .msg.self .body{background:var(--self);border-color:#bfe6d3}
   .body img,.body video{max-width:100%;max-height:420px;border-radius:8px;display:block;margin-top:6px}
+  .body audio,.rec-item-body audio{max-width:100%;display:block;margin-top:6px}
   .body img{cursor:zoom-in}
   .body .chip{display:inline-block;font-size:11px;color:var(--sub);background:#f3f3f5;
               border-radius:4px;padding:1px 6px;margin-right:6px;vertical-align:1px}
@@ -522,8 +523,9 @@ function renderMedia(p){
   if (!rawNorm) return '';
   const href = safeMediaHref(rawNorm);
   if (!href) return '';
-  if (/\.(mp4|mov)$/i.test(rawNorm)) return '<video src="'+esc(href)+'" controls preload="metadata"></video>';
-  if (/\.(png|jpe?g|gif|webp)$/i.test(rawNorm)) return '<img src="'+esc(href)+'" loading="lazy" alt="图片" data-zoom="'+esc(href)+'">';
+  if (/\.(mp4|mov|m4v|webm)$/i.test(rawNorm)) return '<video src="'+esc(href)+'" controls preload="metadata"></video>';
+  if (/\.(mp3|m4a|wav|ogg|aac|flac)$/i.test(rawNorm)) return '<audio src="'+esc(href)+'" controls preload="metadata"></audio>';
+  if (/\.(png|jpe?g|gif|webp|avif|bmp|svg)$/i.test(rawNorm)) return '<img src="'+esc(href)+'" loading="lazy" alt="图片" data-zoom="'+esc(href)+'">';
   const displayName = rawNorm.split('/').pop();
   return '<div><a href="'+esc(href)+'" target="_blank" rel="noreferrer">📎 '+esc(displayName)+'</a></div>';
 }
@@ -793,8 +795,8 @@ function mdMediaLine(relPath, mode, label){
   const rawName = (label != null && String(label) !== '') ? String(label) : rawNorm.split('/').pop();
   const safeName = mdEscapeLabel(rawName);
   const safeDest = mdEscapeDest(p);
-  if (/\.(png|jpe?g|gif|webp)$/i.test(rawNorm)) return '![' + safeName + '](<' + safeDest + '>)';
-  if (/\.(mp4|mov)$/i.test(rawNorm)) return '[🎬 视频：' + safeName + '](<' + safeDest + '>)';
+  if (/\.(png|jpe?g|gif|webp|avif|bmp|svg)$/i.test(rawNorm)) return '![' + safeName + '](<' + safeDest + '>)';
+  if (/\.(mp4|mov|m4v|webm)$/i.test(rawNorm)) return '[🎬 视频：' + safeName + '](<' + safeDest + '>)';
   return '[📎 ' + safeName + '](<' + safeDest + '>)';
 }
 

@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 from typing import Any, Dict, List, Optional, Set, Tuple
 import warnings
 
@@ -26,9 +27,68 @@ from .. import media as media_mod
 from ..markdown import md_inline_code, md_safe_url, md_single_line
 from . import media as wecom_media
 from . import parser as wecom_parser
+from . import pb as wecom_pb
 
 _POS_INT_RE = re.compile(r"[1-9][0-9]*")
+_REQUIRED_MEDIA_KINDS = ("image", "video", "file")
 _MEDIA_KINDS = ("image", "video", "file", "voice", "emoji")
+_PLAYABLE_AUDIO_EXTS = frozenset({".mp3", ".m4a", ".wav", ".ogg", ".aac", ".flac"})
+_NON_PLAYABLE_AUDIO_EXTS = frozenset({".silk", ".amr"})
+_VOICE_RECORDS_MAX_ROWS_PER_TABLE = 100_000
+_FTS_SHADOW_SUFFIXES = ("_content", "_segdir", "_segments", "_docsize", "_idx", "_data", "_config", "_stat")
+_VR_IGNORED_KEY_COLS = frozenset({
+    "id", "rowid", "conv_id", "conversation_id", "sender_id",
+    "user_id", "room_id", "corp_id", "gid", "uid", "vid",
+})
+_VR_KEY_COLS = frozenset({
+    "msg_id", "msgid", "local_id", "localid", "server_id", "serverid",
+    "svrid", "remote_id", "voice_id", "voiceid", "file_id", "fileid",
+    "md5", "file_md5", "audio_md5", "hash",
+})
+_VR_TEXT_COLS = frozenset({
+    "text", "content", "trans_text", "transtext", "transcript",
+    "translate", "asr_text", "asrtext", "voice_text", "voicetext",
+    "result", "recognition", "msg_text",
+})
+
+
+def _is_playable_audio_file(path: str) -> bool:
+    if not path or not os.path.isfile(path):
+        return False
+    magic = wecom_media.detect_magic_ext(path)
+    ext = os.path.splitext(path)[1].lower()
+    if magic in _NON_PLAYABLE_AUDIO_EXTS or magic in wecom_media.IMAGE_EXTS or magic in wecom_media.VIDEO_EXTS:
+        return False
+    if magic in _PLAYABLE_AUDIO_EXTS:
+        return True
+    return not magic and ext in _PLAYABLE_AUDIO_EXTS
+
+
+def _is_valid_video_file(path: str) -> bool:
+    if not path or not os.path.isfile(path):
+        return False
+    magic = wecom_media.detect_magic_ext(path)
+    ext = os.path.splitext(path)[1].lower()
+    if magic in wecom_media.IMAGE_EXTS or magic in wecom_media.AUDIO_EXTS:
+        return False
+    if magic in wecom_media.VIDEO_EXTS:
+        return True
+    return not magic and ext in wecom_media.VIDEO_EXTS
+
+
+def _file_md5(path: str) -> str:
+    h = hashlib.md5()
+    try:
+        fd = wecom_media._open_regular_ro(path)
+        with os.fdopen(fd, "rb") as f:
+            while True:
+                chunk = f.read(1 << 20)
+                if not chunk:
+                    break
+                h.update(chunk)
+        return h.hexdigest().lower()
+    except OSError:
+        return ""
 
 
 def _valid_server_id(raw: Any) -> str:
@@ -154,6 +214,8 @@ def _msg_fingerprint(
     talker: str, sender: str, ts: int, kind: str,
     text: Any, quoted: Any, url: Any,
 ) -> Tuple[str, str, int, str, str, str, str]:
+    raw_url = str(url or "").strip()
+    clean_url = "" if wecom_parser._is_cdn_url(raw_url) else raw_url
     return (
         str(talker or "").strip(),
         str(sender or "").strip(),
@@ -161,7 +223,7 @@ def _msg_fingerprint(
         str(kind or "").strip(),
         _normalize_fp_text(text),
         _normalize_fp_text(quoted),
-        str(url or "").strip(),
+        clean_url,
     )
 
 
@@ -205,6 +267,10 @@ class WeComBuilder:
             self._seen_server_ids: Set[Tuple[str, str]] = set()
             self._svrid_to_uid: Dict[Tuple[str, str], str] = {}
             self._missing_media_uids: Set[str] = set()
+            self._heal_candidate_uids: Set[str] = set()
+            self._healed_uids: Set[str] = set()
+            self._orphan_media_candidates: Set[str] = set()
+            self._voice_transcripts: Dict[str, str] = {}
             self._run_media_miss_uids: Set[str] = set()
             self._claimed_legacy_uids: Set[str] = set()
 
@@ -221,7 +287,9 @@ class WeComBuilder:
                     " FROM messages ORDER BY ts ASC, rowid ASC"):
                 uid_s = str(uid or "")
                 talker_s = str(talker or "").strip()
-                fp = _msg_fingerprint(talker_s, sender, int(ts or 0), kind, text, quoted, url)
+                kind_s = str(kind or "")
+                url_s = str(url or "")
+                fp = _msg_fingerprint(talker_s, sender, int(ts or 0), kind_s, text, quoted, url_s)
                 is_bad_svr = False
                 if ":svr:" in uid_s:
                     svr_part = _valid_server_id(uid_s.split(":svr:", 1)[1])
@@ -238,8 +306,13 @@ class WeComBuilder:
                 else:
                     self._data_fp_total[fp] += 1
                     self._prof_dedup_budget[fp] += 1
-                if str(kind or "") in _MEDIA_KINDS and not str(mpath or "").strip() and not is_bad_svr:
+                if kind_s in _REQUIRED_MEDIA_KINDS and not str(mpath or "").strip() and not is_bad_svr:
                     self._missing_media_uids.add(uid_s)
+                if not is_bad_svr and (
+                    kind_s in ("image", "video", "file", "voice", "emoji", "record")
+                    or wecom_parser._is_cdn_url(url_s)
+                ):
+                    self._heal_candidate_uids.add(uid_s)
         except BaseException:
             self.close()
             raise
@@ -446,31 +519,271 @@ class WeComBuilder:
             return "系统应用(%s)" % sender_id
         return sender_id
 
+    # ---------------------------------------------------------------- 语音转文字库
+    def load_voice_records(self) -> None:
+        """只读扫描已解密的 decrypted/profile/VOICE_RECORDS/voice_records.db 提取语音转文字映射。"""
+        vr_dir = os.path.join(self.dec, "profile", "VOICE_RECORDS")
+        vr_db = os.path.join(vr_dir, "voice_records.db")
+        if not media_mod._is_safe_regular_file(vr_db, self.dec):
+            return
+        con = None
+        try:
+            uri = Path(vr_db).resolve().as_uri() + "?mode=ro&immutable=1"
+            con = sqlite3.connect(uri, uri=True)
+            con.text_factory = lambda b: b.decode("utf-8", "replace")
+            master_rows = con.execute(
+                "SELECT name, sql FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        except (sqlite3.Error, OSError) as exc:
+            self._warn("读取语音转文字库失败 (%s): %s" % (vr_db, exc))
+            if con is not None:
+                try:
+                    con.close()
+                except sqlite3.Error:
+                    pass
+            return
+
+        try:
+            virtual_tables: Set[str] = set()
+            for name, sql in master_rows:
+                if isinstance(name, str) and isinstance(sql, str):
+                    if sql.lstrip().upper().startswith("CREATE VIRTUAL TABLE"):
+                        virtual_tables.add(name)
+
+            tables: List[str] = []
+            for name, sql in master_rows:
+                if not isinstance(name, str) or not name or name.startswith("sqlite_"):
+                    continue
+                if name in virtual_tables:
+                    continue
+                if not isinstance(sql, str) or sql.lstrip().upper().startswith("CREATE VIRTUAL TABLE"):
+                    continue
+                if any(
+                    name.startswith(vt) and name[len(vt):] in _FTS_SHADOW_SUFFIXES
+                    for vt in virtual_tables
+                ):
+                    continue
+                tables.append(name)
+
+            for tbl in tables:
+                try:
+                    cur = con.execute(
+                        "SELECT * FROM %s LIMIT ?" % _quote_ident(tbl),
+                        (_VOICE_RECORDS_MAX_ROWS_PER_TABLE,),
+                    )
+                    col_names = [
+                        (d[0] or "").strip().lower() if d else ""
+                        for d in (cur.description or ())
+                    ]
+                    key_idxs = [
+                        i for i, c in enumerate(col_names)
+                        if c and c not in _VR_IGNORED_KEY_COLS and (
+                            c in _VR_KEY_COLS
+                            or c.endswith(("_id", "msgid", "svrid", "voiceid", "fileid", "_md5", "_hash"))
+                        )
+                    ]
+                    text_idxs = [
+                        i for i, c in enumerate(col_names)
+                        if c in _VR_TEXT_COLS or any(k in c for k in ("trans", "text", "content", "result", "asr", "recog"))
+                    ]
+                    text_idxs = [i for i in text_idxs if i not in key_idxs]
+                    if not text_idxs:
+                        continue
+
+                    while True:
+                        batch = cur.fetchmany(2000)
+                        if not batch:
+                            break
+                        for row in batch:
+                            best_text = ""
+                            for ti in text_idxs:
+                                val = row[ti]
+                                if val is None:
+                                    continue
+                                if isinstance(val, (bytes, bytearray)):
+                                    raw_b = bytes(val)
+                                    s = wecom_pb.decode_utf8(raw_b, min_ratio=0.85)
+                                    if not s and wecom_pb.looks_like_pb(raw_b):
+                                        s = "\n".join(wecom_parser._deep_pb_strings(raw_b))
+                                    cand = wecom_parser._clean_ctrl(s or "")
+                                elif isinstance(val, str):
+                                    cand = wecom_parser._clean_ctrl(val)
+                                else:
+                                    continue
+                                if (
+                                    cand
+                                    and not wecom_parser._is_noise_string(cand)
+                                    and not wecom_parser._is_media_filename(cand)
+                                    and not cand.isdigit()
+                                ):
+                                    if len(cand) > len(best_text):
+                                        best_text = cand
+                            if not best_text:
+                                continue
+
+                            row_keys: List[str] = []
+                            for ki in key_idxs:
+                                kv = row[ki]
+                                if kv is None or isinstance(kv, bool):
+                                    continue
+                                if isinstance(kv, int):
+                                    if kv > 0:
+                                        row_keys.append(str(kv))
+                                elif isinstance(kv, str):
+                                    ks = kv.strip()
+                                    if not ks or ks in ("0", "-1") or len(ks) > 512:
+                                        continue
+                                    if wecom_parser.HEX32_RE.fullmatch(ks):
+                                        row_keys.append(ks.lower())
+                                    else:
+                                        row_keys.append(ks)
+                                        for m in wecom_parser.HEX32_FIND_RE.findall(ks):
+                                            row_keys.append(m.lower())
+                            # 若无显式键列，兜底扫描其他列里的 32 位 md5
+                            if not row_keys:
+                                for idx_c, kv in enumerate(row):
+                                    if idx_c in text_idxs or not isinstance(kv, str):
+                                        continue
+                                    for m in wecom_parser.HEX32_FIND_RE.findall(kv):
+                                        row_keys.append(m.lower())
+
+                            for rk in dict.fromkeys(row_keys):
+                                prev = self._voice_transcripts.get(rk, "")
+                                if len(best_text) > len(prev):
+                                    self._voice_transcripts[rk] = best_text
+                except (sqlite3.Error, ValueError):
+                    continue
+        finally:
+            if con is not None:
+                try:
+                    con.close()
+                except sqlite3.Error:
+                    pass
+
+    def _apply_voice_transcript(self, info: Dict[str, Any], svrid: str = "", msgid: str = "") -> None:
+        if info.get("kind") != "voice" or not self._voice_transcripts:
+            return
+        cand_keys: List[str] = []
+        if svrid:
+            cand_keys.append(svrid)
+        if msgid:
+            cand_keys.append(msgid)
+        for m in info.get("media_items") or ():
+            if not isinstance(m, dict):
+                continue
+            for h in m.get("hashes") or ():
+                if isinstance(h, str) and h:
+                    cand_keys.append(h.lower())
+            for lk in m.get("lookup_keys") or ():
+                if isinstance(lk, str) and lk:
+                    cand_keys.append(lk)
+                    if wecom_parser.HEX32_RE.fullmatch(lk.strip()):
+                        cand_keys.append(lk.strip().lower())
+        for k in dict.fromkeys(cand_keys):
+            trans = self._voice_transcripts.get(k)
+            if trans:
+                info["text"] = wecom_parser._merge_voice_transcript(info.get("text") or "[语音]", trans)
+                return
+
     # ---------------------------------------------------------------- 媒体保存
     def _is_safe_archive_media(self, rel_path: Any) -> bool:
         return archive_mod._is_safe_archive_media(rel_path, self.out_dir)
 
-    def _save_media_meta(self, uid_tag: str, meta: Dict[str, Any], ts: int) -> Tuple[str, str]:
+    def _resolve_media_source(
+        self,
+        meta: Dict[str, Any],
+        ts: int,
+        extra_lookup_keys: Tuple[str, ...] = (),
+        forced_kind: str = "",
+    ) -> str:
+        req_kind = (forced_kind or meta.get("kind") or "").strip().lower()
+        keys: List[str] = []
+        for k in (meta.get("lookup_keys") or ()):
+            if isinstance(k, str) and k.strip() and k.strip() not in keys:
+                keys.append(k.strip())
+        for k in extra_lookup_keys:
+            if isinstance(k, str) and k.strip() and k.strip() not in keys:
+                keys.append(k.strip())
         src = self.media_index.resolve(
             size=int(meta.get("size") or 0),
             hashes=meta.get("hashes") or [],
             name=meta.get("name") or "",
             ts=ts,
-            kind=meta.get("kind") or "",
+            kind=req_kind,
+            lookup_keys=keys or None,
         )
         if not src or not os.path.isfile(src):
+            return ""
+        if req_kind == "video" and not _is_valid_video_file(src):
+            return ""
+        if req_kind == "voice" and not _is_playable_audio_file(src):
+            return ""
+        return src
+
+    def _copy_resolved_media(
+        self,
+        uid_tag: str,
+        src: str,
+        meta: Dict[str, Any],
+        forced_kind: str = "",
+    ) -> Tuple[str, str]:
+        if not src or not os.path.isfile(src):
             return "", ""
+        req_kind = (forced_kind or meta.get("kind") or "").strip().lower()
         sz = _safe_file_size(src)
         if self.max_media_bytes > 0 and sz > self.max_media_bytes:
             self.stats["media_skipped"] += 1
             return "", src
         out_name = wecom_media.normalize_target_filename(src, meta.get("name") or "", uid_tag)
+        out_ext = os.path.splitext(out_name)[1].lower()
+        if req_kind == "video" and out_ext not in wecom_media.VIDEO_EXTS:
+            return "", ""
+        if req_kind == "voice" and out_ext not in _PLAYABLE_AUDIO_EXTS:
+            return "", ""
         try:
             dst = wecom_media.copy_media_file(src, self.media_dir, out_name)
         except (OSError, ValueError) as exc:
             self._warn("复制企业微信媒体失败 (%s -> %s): %s" % (src, out_name, exc))
             return "", ""
         return os.path.relpath(dst, self.out_dir), src
+
+    def _save_media_meta(
+        self,
+        uid_tag: str,
+        meta: Dict[str, Any],
+        ts: int,
+        extra_lookup_keys: Tuple[str, ...] = (),
+        forced_kind: str = "",
+    ) -> Tuple[str, str]:
+        src = self._resolve_media_source(meta, ts, extra_lookup_keys=extra_lookup_keys, forced_kind=forced_kind)
+        if not src:
+            return "", ""
+        return self._copy_resolved_media(uid_tag, src, meta, forced_kind=forced_kind)
+
+    def _is_better_image(self, cand_src: str, old_rel_path: str) -> bool:
+        if not cand_src or not os.path.isfile(cand_src):
+            return False
+        if not old_rel_path or not self._is_safe_archive_media(old_rel_path):
+            return True
+        old_abs = os.path.join(self.out_dir, old_rel_path)
+        cand_size = _safe_file_size(cand_src)
+        old_size = _safe_file_size(old_abs)
+        if cand_size <= 0:
+            return False
+        if cand_size == old_size and _file_md5(cand_src) == _file_md5(old_abs):
+            return False
+        parent_u = os.path.basename(os.path.dirname(cand_src)).upper()
+        fname_u = os.path.basename(cand_src).upper()
+        cand_is_hd = (
+            self.media_index._path_prio.get(cand_src) == 0
+            or parent_u.endswith("_HD")
+            or "_HD" in fname_u
+        )
+        if cand_is_hd and cand_size > old_size:
+            return True
+        if cand_size > old_size and (cand_size >= int(old_size * 1.15) or (cand_size - old_size) >= 4096):
+            return True
+        return False
 
     def _resolve_record_tree_media(
         self,
@@ -481,6 +794,7 @@ class WeComBuilder:
         depth: int = 0,
         max_depth: int = 16,
         _seen: Optional[Set[int]] = None,
+        extra_lookup_keys: Tuple[str, ...] = (),
     ) -> None:
         if depth >= max_depth or not isinstance(rec, dict):
             return
@@ -496,6 +810,8 @@ class WeComBuilder:
         for idx, it in enumerate(items):
             if not isinstance(it, dict):
                 continue
+            if it.get("url"):
+                it["url"] = wecom_parser._clean_public_url(it.get("url") or "")
             idx_key = "%s%d" % (prefix, idx)
             if it.get("kind") == "record" and it.get("record"):
                 self._resolve_record_tree_media(
@@ -506,15 +822,118 @@ class WeComBuilder:
                     depth=depth + 1,
                     max_depth=max_depth,
                     _seen=next_seen,
+                    extra_lookup_keys=extra_lookup_keys,
                 )
             meta = it.pop("media_meta", None)
             if meta:
-                rel_p, _src = self._save_media_meta("%s_r%s" % (_uid_tag(uid), idx_key), meta, ts)
+                item_kind = str(it.get("kind") or meta.get("kind") or "")
+                rel_p, _src = self._save_media_meta(
+                    "%s_r%s" % (_uid_tag(uid), idx_key),
+                    meta,
+                    ts,
+                    extra_lookup_keys=extra_lookup_keys,
+                    forced_kind=item_kind,
+                )
                 if rel_p:
                     it["media_path"] = rel_p
                     self.stats["media_ok"] += 1
-                else:
+                elif item_kind in _REQUIRED_MEDIA_KINDS:
                     self.stats["media_miss"] += 1
+
+    def _merge_record_media_heal(
+        self,
+        uid: str,
+        ts: int,
+        new_rec: Any,
+        old_rec: Any,
+        prefix: str = "",
+        depth: int = 0,
+        max_depth: int = 16,
+        _seen: Optional[Set[Tuple[int, int]]] = None,
+        extra_lookup_keys: Tuple[str, ...] = (),
+    ) -> None:
+        """存量合并转发自愈：保留健康旧子项媒体、回填缺失媒体、升级高清图片、纠偏视频首帧污染并清洗内部 CDN URL。"""
+        if depth >= max_depth or not isinstance(new_rec, dict):
+            return
+        old_dict = old_rec if isinstance(old_rec, dict) else {}
+        pair_id = (id(new_rec), id(old_dict))
+        if _seen is None:
+            _seen = set()
+        if pair_id in _seen:
+            return
+        next_seen = _seen | {pair_id}
+        new_items = new_rec.get("items")
+        old_items = old_dict.get("items") if isinstance(old_dict.get("items"), list) else []
+        if not isinstance(new_items, list):
+            return
+
+        for idx, new_it in enumerate(new_items):
+            if not isinstance(new_it, dict):
+                continue
+            if new_it.get("url"):
+                new_it["url"] = wecom_parser._clean_public_url(new_it.get("url") or "")
+            idx_key = "%s%d" % (prefix, idx)
+            old_it = old_items[idx] if (idx < len(old_items) and isinstance(old_items[idx], dict)) else {}
+            same_kind = bool(old_it and old_it.get("kind") == new_it.get("kind"))
+
+            if new_it.get("kind") == "record" and isinstance(new_it.get("record"), dict):
+                self._merge_record_media_heal(
+                    uid,
+                    ts,
+                    new_it["record"],
+                    old_it.get("record") if same_kind else None,
+                    prefix="%s_" % idx_key,
+                    depth=depth + 1,
+                    max_depth=max_depth,
+                    _seen=next_seen,
+                    extra_lookup_keys=extra_lookup_keys,
+                )
+                continue
+
+            meta = new_it.pop("media_meta", None)
+            item_kind = str(new_it.get("kind") or (meta.get("kind") if isinstance(meta, dict) else "") or "")
+            old_mp = str(old_it.get("media_path") or "").strip() if same_kind else ""
+            old_safe = bool(old_mp and self._is_safe_archive_media(old_mp))
+            if item_kind == "video":
+                old_healthy = old_safe and _is_valid_video_file(os.path.join(self.out_dir, old_mp))
+            elif item_kind == "voice":
+                old_healthy = old_safe and _is_playable_audio_file(os.path.join(self.out_dir, old_mp))
+            else:
+                old_healthy = old_safe
+
+            if not old_healthy:
+                if old_mp:
+                    self._orphan_media_candidates.add(old_mp)
+                if isinstance(meta, dict):
+                    rel_p, _src = self._save_media_meta(
+                        "%s_r%s" % (_uid_tag(uid), idx_key),
+                        meta,
+                        ts,
+                        extra_lookup_keys=extra_lookup_keys,
+                        forced_kind=item_kind,
+                    )
+                    if rel_p:
+                        new_it["media_path"] = rel_p
+                        self.stats["media_ok"] += 1
+            else:
+                if item_kind == "image" and isinstance(meta, dict):
+                    cand_src = self._resolve_media_source(
+                        meta, ts, extra_lookup_keys=extra_lookup_keys, forced_kind="image"
+                    )
+                    if cand_src and self._is_better_image(cand_src, old_mp):
+                        rel_p, _src = self._copy_resolved_media(
+                            "%s_r%s" % (_uid_tag(uid), idx_key),
+                            cand_src,
+                            meta,
+                            forced_kind="image",
+                        )
+                        if rel_p:
+                            if rel_p != old_mp:
+                                self._orphan_media_candidates.add(old_mp)
+                            new_it["media_path"] = rel_p
+                            self.stats["media_ok"] += 1
+                            continue
+                new_it["media_path"] = old_mp
 
     def _merge_record_media(
         self,
@@ -583,8 +1002,10 @@ class WeComBuilder:
         raw_extra: Any,
         parsed_info: Optional[Dict[str, Any]] = None,
         parsed_fp: Optional[Tuple] = None,
+        msgid: str = "",
     ) -> int:
         info = parsed_info if parsed_info is not None else wecom_parser.parse_message(ctype, raw_content, raw_extra)
+        self._apply_voice_transcript(info, svrid=svrid, msgid=msgid)
         fp = (
             parsed_fp
             if parsed_fp is not None
@@ -610,18 +1031,20 @@ class WeComBuilder:
 
         is_self = 1 if self.account.is_me(sender_id) else 0
         sname = self._display_sender(sender_id)
+        extra_keys = tuple(k for k in (svrid, msgid) if k)
 
-        is_media_kind = info["kind"] in ("image", "video", "file") or (
-            info["kind"] in ("voice", "emoji") and bool(info.get("media_items"))
-        )
+        is_required_media = info["kind"] in _REQUIRED_MEDIA_KINDS
         media_path, media_src = "", ""
         extra_json = ""
         if info["kind"] == "record" and info.get("record"):
-            self._resolve_record_tree_media(uid, ts, info["record"])
+            self._resolve_record_tree_media(uid, ts, info["record"], extra_lookup_keys=extra_keys)
             extra_json = json.dumps(info["record"], ensure_ascii=False)
         elif info.get("media_items"):
+            forced_kind = "image" if info["kind"] == "emoji" else info["kind"]
             for m_item in info["media_items"]:
-                mp, ms = self._save_media_meta(_uid_tag(uid), m_item, ts)
+                mp, ms = self._save_media_meta(
+                    _uid_tag(uid), m_item, ts, extra_lookup_keys=extra_keys, forced_kind=forced_kind
+                )
                 if mp:
                     media_path, media_src = mp, ms
                     break
@@ -635,9 +1058,21 @@ class WeComBuilder:
                 (upgrade_uid,),
             ).fetchone()
             if old_row:
-                if not media_path and old_row[0] and self._is_safe_archive_media(old_row[0]):
-                    media_path = old_row[0]
-                    kept_old_media = True
+                old_mp = str(old_row[0] or "").strip()
+                if not media_path and old_mp and self._is_safe_archive_media(old_mp):
+                    old_abs = os.path.join(self.out_dir, old_mp)
+                    ok_keep = True
+                    if info["kind"] == "video" and not _is_valid_video_file(old_abs):
+                        ok_keep = False
+                    elif info["kind"] == "voice" and not _is_playable_audio_file(old_abs):
+                        ok_keep = False
+                    if ok_keep:
+                        media_path = old_mp
+                        kept_old_media = True
+                    else:
+                        self._orphan_media_candidates.add(old_mp)
+                elif media_path and old_mp and old_mp != media_path:
+                    self._orphan_media_candidates.add(old_mp)
                 if info["kind"] == "record" and isinstance(info.get("record"), dict) and old_row[2]:
                     try:
                         old_rec = json.loads(old_row[2])
@@ -646,7 +1081,7 @@ class WeComBuilder:
                     if isinstance(old_rec, dict) and self._merge_record_media(info["record"], old_rec):
                         extra_json = json.dumps(info["record"], ensure_ascii=False)
 
-        media_kind = info["kind"] if (media_path or is_media_kind) else ""
+        media_kind = info["kind"] if (media_path or is_required_media) else ""
         fts_text = (info["text"] or "") + ("\n" + info["quoted"] if info.get("quoted") else "")
 
         if upgrade_uid:
@@ -686,7 +1121,7 @@ class WeComBuilder:
                 )
             else:
                 self.cur.execute("DELETE FROM media WHERE uid=? OR id=?", (upgrade_uid, upgrade_uid))
-                if is_media_kind or media_path:
+                if is_required_media or media_path:
                     self._record_media_status(uid, info, media_path, media_src)
         else:
             self.cur.execute(
@@ -705,14 +1140,17 @@ class WeComBuilder:
                 "INSERT INTO msg_fts(rowid, text, talker_name, uid) VALUES(?,?,?,?)",
                 (msg_rowid, fts_text, talker_name, uid),
             )
-            if is_media_kind or media_path:
+            if is_required_media or media_path:
                 self._record_media_status(uid, info, media_path, media_src)
 
         if upgrade_uid:
             self._missing_media_uids.discard(upgrade_uid)
+            self._heal_candidate_uids.discard(upgrade_uid)
             self._run_media_miss_uids.discard(upgrade_uid)
-        if is_media_kind and not media_path:
+        if is_required_media and not media_path:
             self._missing_media_uids.add(uid)
+        if info["kind"] in ("image", "video", "file", "voice", "emoji", "record"):
+            self._heal_candidate_uids.add(uid)
         if source_tag != "prof":
             self._data_fp_total[fp] += 1
             self._prof_dedup_budget[fp] += 1
@@ -734,7 +1172,7 @@ class WeComBuilder:
             self._prof_scanned = True
         shadow_suffixes = ("_content", "_segdir", "_segments", "_docsize", "_idx", "_data", "_config", "_stat")
         added = 0
-        deferred_prof_rows: List[Tuple[str, str, str, str, int, int, str, str, str, Any, Any]] = []
+        deferred_prof_rows: List[Tuple[str, str, str, str, int, int, str, str, str, Any, Any, str]] = []
         con = _open_ro(db_path)
         try:
             for tbl in _tables(con):
@@ -830,9 +1268,13 @@ class WeComBuilder:
 
                     if svrid and svr_key in self._seen_server_ids:
                         target_uid = self._svrid_to_uid.get(svr_key, uid)
-                        need_backfill = target_uid in self._missing_media_uids
-                        if source_tag == "prof" or need_backfill:
+                        need_heal = (
+                            target_uid in self._missing_media_uids
+                            or target_uid in self._heal_candidate_uids
+                        )
+                        if source_tag == "prof" or need_heal:
                             info = wecom_parser.parse_message(ctype, row["_content"], row["_extra"])
+                            self._apply_voice_transcript(info, svrid=svrid, msgid=valid_msgid)
                             if source_tag == "prof":
                                 fp = _msg_fingerprint(
                                     talker, sender_id, ts, info["kind"],
@@ -841,16 +1283,20 @@ class WeComBuilder:
                                 self._prof_fp_counts[fp] += 1
                                 if not target_uid.startswith("wecom:prof:") and self._prof_dedup_budget[fp] > 0:
                                     self._prof_dedup_budget[fp] -= 1
-                            if need_backfill:
-                                self._try_backfill_media(target_uid, info, ts)
+                            if need_heal:
+                                self._heal_existing_message(target_uid, info, ts, svrid=svrid, msgid=valid_msgid)
                         self.stats["dup"] += 1
                         continue
 
                     existing_uid = self._find_existing_uid(uid, legacy_uid)
                     if existing_uid:
-                        need_backfill = existing_uid in self._missing_media_uids
-                        if source_tag == "prof" or need_backfill:
+                        need_heal = (
+                            existing_uid in self._missing_media_uids
+                            or existing_uid in self._heal_candidate_uids
+                        )
+                        if source_tag == "prof" or need_heal:
                             info = wecom_parser.parse_message(ctype, row["_content"], row["_extra"])
+                            self._apply_voice_transcript(info, svrid=svrid, msgid=valid_msgid)
                             if source_tag == "prof":
                                 fp = _msg_fingerprint(
                                     talker, sender_id, ts, info["kind"],
@@ -859,8 +1305,8 @@ class WeComBuilder:
                                 self._prof_fp_counts[fp] += 1
                                 if not existing_uid.startswith("wecom:prof:") and self._prof_dedup_budget[fp] > 0:
                                     self._prof_dedup_budget[fp] -= 1
-                            if need_backfill:
-                                self._try_backfill_media(existing_uid, info, ts)
+                            if need_heal:
+                                self._heal_existing_message(existing_uid, info, ts, svrid=svrid, msgid=valid_msgid)
                         if svrid:
                             self._seen_server_ids.add(svr_key)
                             self._svrid_to_uid.setdefault(svr_key, existing_uid)
@@ -870,46 +1316,54 @@ class WeComBuilder:
                     if source_tag == "prof":
                         deferred_prof_rows.append((
                             tbl, talker, talker_name, sender_id, ts, ctype,
-                            svrid, uid, legacy_uid, row["_content"], row["_extra"],
+                            svrid, uid, legacy_uid, row["_content"], row["_extra"], valid_msgid,
                         ))
                         continue
 
                     added += self._process_new_or_upgrade_row(
                         source_tag, tbl, talker, talker_name, sender_id, ts, ctype,
-                        svrid, uid, row["_content"], row["_extra"],
+                        svrid, uid, row["_content"], row["_extra"], msgid=valid_msgid,
                     )
 
             # prof 第二阶段：确定性命中已扣完主库预算后，再对剩余行按指纹预算去重并入库
             for (
                 tbl, talker, talker_name, sender_id, ts, ctype,
-                svrid, uid, legacy_uid, raw_content, raw_extra,
+                svrid, uid, legacy_uid, raw_content, raw_extra, valid_msgid,
             ) in deferred_prof_rows:
                 svr_key = (talker, svrid)
                 if svrid and svr_key in self._seen_server_ids:
                     target_uid = self._svrid_to_uid.get(svr_key, uid)
-                    need_backfill = target_uid in self._missing_media_uids
+                    need_heal = (
+                        target_uid in self._missing_media_uids
+                        or target_uid in self._heal_candidate_uids
+                    )
                     info = wecom_parser.parse_message(ctype, raw_content, raw_extra)
+                    self._apply_voice_transcript(info, svrid=svrid, msgid=valid_msgid)
                     fp = _msg_fingerprint(
                         talker, sender_id, ts, info["kind"],
                         info["text"], info["quoted"], info["url"],
                     )
                     self._prof_fp_counts[fp] += 1
-                    if need_backfill:
-                        self._try_backfill_media(target_uid, info, ts)
+                    if need_heal:
+                        self._heal_existing_message(target_uid, info, ts, svrid=svrid, msgid=valid_msgid)
                     self.stats["dup"] += 1
                     continue
 
                 existing_uid = self._find_existing_uid(uid, legacy_uid)
                 if existing_uid:
-                    need_backfill = existing_uid in self._missing_media_uids
+                    need_heal = (
+                        existing_uid in self._missing_media_uids
+                        or existing_uid in self._heal_candidate_uids
+                    )
                     info = wecom_parser.parse_message(ctype, raw_content, raw_extra)
+                    self._apply_voice_transcript(info, svrid=svrid, msgid=valid_msgid)
                     fp = _msg_fingerprint(
                         talker, sender_id, ts, info["kind"],
                         info["text"], info["quoted"], info["url"],
                     )
                     self._prof_fp_counts[fp] += 1
-                    if need_backfill:
-                        self._try_backfill_media(existing_uid, info, ts)
+                    if need_heal:
+                        self._heal_existing_message(existing_uid, info, ts, svrid=svrid, msgid=valid_msgid)
                     if svrid:
                         self._seen_server_ids.add(svr_key)
                         self._svrid_to_uid.setdefault(svr_key, existing_uid)
@@ -917,6 +1371,7 @@ class WeComBuilder:
                     continue
 
                 info = wecom_parser.parse_message(ctype, raw_content, raw_extra)
+                self._apply_voice_transcript(info, svrid=svrid, msgid=valid_msgid)
                 fp = _msg_fingerprint(
                     talker, sender_id, ts, info["kind"],
                     info["text"], info["quoted"], info["url"],
@@ -930,46 +1385,474 @@ class WeComBuilder:
                 added += self._process_new_or_upgrade_row(
                     source_tag, tbl, talker, talker_name, sender_id, ts, ctype,
                     svrid, uid, raw_content, raw_extra, parsed_info=info, parsed_fp=fp,
+                    msgid=valid_msgid,
                 )
         finally:
             con.close()
         return added
 
     def _try_backfill_media(self, target_uid: str, info: Dict[str, Any], ts: int) -> None:
-        if target_uid not in self._missing_media_uids:
+        self._heal_existing_message(target_uid, info, ts)
+
+    def _heal_existing_message(
+        self,
+        target_uid: str,
+        info: Dict[str, Any],
+        ts: int,
+        svrid: str = "",
+        msgid: str = "",
+    ) -> None:
+        """存量 archive.db 四类全自动增量自愈：record 子树回填/升级、image 高清升级、video 首帧纠偏、voice/emoji 清理与转文字补全。"""
+        row = self.cur.execute(
+            "SELECT rowid, talker, talker_name, sender, ts, kind, text, quoted, url, media_path, media_kind, extra"
+            " FROM messages WHERE uid=?",
+            (target_uid,),
+        ).fetchone()
+        if not row:
             return
-        if info["kind"] not in _MEDIA_KINDS:
-            return
-        media_items = info.get("media_items") or []
-        if not media_items:
-            return
-        media_path, media_src = "", ""
-        for m_item in media_items:
-            mp, ms = self._save_media_meta(_uid_tag(target_uid), m_item, ts)
-            if mp:
-                media_path, media_src = mp, ms
-                break
-            if ms and not media_src:
-                media_src = ms
-        if media_path:
-            self.cur.execute(
-                "UPDATE messages SET media_path=?, media_kind=? WHERE uid=?",
-                (media_path, info["kind"], target_uid),
+        self._healed_uids.add(target_uid)
+        msg_rowid = int(row[0])
+        old_talker = str(row[1] or "").strip()
+        talker_name = str(row[2] or "")
+        old_sender = str(row[3] or "")
+        old_ts = int(row[4] or 0)
+        old_kind = str(row[5] or "")
+        old_text = str(row[6] or "")
+        old_quoted = str(row[7] or "")
+        old_url = str(row[8] or "")
+        old_mp = str(row[9] or "").strip()
+        old_mkind = str(row[10] or "").strip()
+        old_extra = str(row[11] or "")
+
+        kind = str(info.get("kind") or old_kind)
+        extra_keys = tuple(k for k in (svrid, msgid) if k)
+
+        # 0) 清洗存量顶层内部 CDN 长链
+        if old_url and wecom_parser._is_cdn_url(old_url):
+            self.cur.execute("UPDATE messages SET url='' WHERE uid=?", (target_uid,))
+
+        # 1) 存量 record（合并转发）自愈
+        if kind == "record" and isinstance(info.get("record"), dict):
+            old_rec = None
+            if old_extra:
+                try:
+                    parsed_old = json.loads(old_extra)
+                    if isinstance(parsed_old, dict):
+                        old_rec = parsed_old
+                except (TypeError, ValueError, RecursionError):
+                    old_rec = None
+            self._merge_record_media_heal(
+                target_uid, ts, info["record"], old_rec, extra_lookup_keys=extra_keys
             )
-            self._record_media_status(target_uid, info, media_path, media_src)
-            self._missing_media_uids.discard(target_uid)
-            if target_uid in self._run_media_miss_uids:
-                self._run_media_miss_uids.discard(target_uid)
-                self.stats["media_miss"] = max(0, self.stats["media_miss"] - 1)
-        elif media_src:
-            old_m = self.cur.execute(
-                "SELECT status FROM media WHERE uid=?", (target_uid,)
-            ).fetchone()
-            if not old_m or old_m[0] != "skipped":
-                self._record_media_status(target_uid, info, "", media_src)
-            if target_uid in self._run_media_miss_uids:
-                self._run_media_miss_uids.discard(target_uid)
-                self.stats["media_miss"] = max(0, self.stats["media_miss"] - 1)
+            new_extra = json.dumps(info["record"], ensure_ascii=False)
+            if new_extra != old_extra:
+                self.cur.execute("UPDATE messages SET extra=? WHERE uid=?", (new_extra, target_uid))
+            return
+
+        # 2) 存量 image 自愈与 _HD 高清升级
+        if kind == "image":
+            media_items = info.get("media_items") or []
+            old_safe = bool(old_mp and self._is_safe_archive_media(old_mp))
+            if not old_safe:
+                if old_mp:
+                    self._orphan_media_candidates.add(old_mp)
+                media_path, media_src = "", ""
+                for m_item in media_items:
+                    mp, ms = self._save_media_meta(
+                        _uid_tag(target_uid), m_item, ts, extra_lookup_keys=extra_keys, forced_kind="image"
+                    )
+                    if mp:
+                        media_path, media_src = mp, ms
+                        break
+                    if ms and not media_src:
+                        media_src = ms
+                if media_path:
+                    self.cur.execute(
+                        "UPDATE messages SET media_path=?, media_kind='image' WHERE uid=?",
+                        (media_path, target_uid),
+                    )
+                    self._record_media_status(target_uid, info, media_path, media_src)
+                    self._missing_media_uids.discard(target_uid)
+                    if target_uid in self._run_media_miss_uids:
+                        self._run_media_miss_uids.discard(target_uid)
+                        self.stats["media_miss"] = max(0, self.stats["media_miss"] - 1)
+                elif media_src:
+                    old_m = self.cur.execute("SELECT status FROM media WHERE uid=?", (target_uid,)).fetchone()
+                    if not old_m or old_m[0] != "skipped":
+                        self._record_media_status(target_uid, info, "", media_src)
+                    if target_uid in self._run_media_miss_uids:
+                        self._run_media_miss_uids.discard(target_uid)
+                        self.stats["media_miss"] = max(0, self.stats["media_miss"] - 1)
+            else:
+                # 已有合法图片，检测是否命中更高清原图（如 _HD 或明显更大直显原图）
+                for m_item in media_items:
+                    cand_src = self._resolve_media_source(
+                        m_item, ts, extra_lookup_keys=extra_keys, forced_kind="image"
+                    )
+                    if cand_src and self._is_better_image(cand_src, old_mp):
+                        new_mp, new_src = self._copy_resolved_media(
+                            _uid_tag(target_uid), cand_src, m_item, forced_kind="image"
+                        )
+                        if new_mp:
+                            if new_mp != old_mp:
+                                self._orphan_media_candidates.add(old_mp)
+                            self.cur.execute(
+                                "UPDATE messages SET media_path=?, media_kind='image' WHERE uid=?",
+                                (new_mp, target_uid),
+                            )
+                            self._record_media_status(target_uid, info, new_mp, new_src)
+                            self._missing_media_uids.discard(target_uid)
+                            break
+            return
+
+        # 3) 存量 video 缺失回填与首帧图污染纠偏
+        if kind == "video":
+            old_safe = bool(old_mp and self._is_safe_archive_media(old_mp))
+            old_valid_video = old_safe and _is_valid_video_file(os.path.join(self.out_dir, old_mp))
+            if old_valid_video:
+                return
+            media_items = info.get("media_items") or []
+            media_path, media_src = "", ""
+            for m_item in media_items:
+                mp, ms = self._save_media_meta(
+                    _uid_tag(target_uid), m_item, ts, extra_lookup_keys=extra_keys, forced_kind="video"
+                )
+                if mp:
+                    media_path, media_src = mp, ms
+                    break
+                if ms and not media_src:
+                    media_src = ms
+            if media_path:
+                if old_mp and old_mp != media_path:
+                    self._orphan_media_candidates.add(old_mp)
+                self.cur.execute(
+                    "UPDATE messages SET media_path=?, media_kind='video' WHERE uid=?",
+                    (media_path, target_uid),
+                )
+                self._record_media_status(target_uid, info, media_path, media_src)
+                self._missing_media_uids.discard(target_uid)
+                if target_uid in self._run_media_miss_uids:
+                    self._run_media_miss_uids.discard(target_uid)
+                    self.stats["media_miss"] = max(0, self.stats["media_miss"] - 1)
+            elif media_src:
+                if old_mp:
+                    self._orphan_media_candidates.add(old_mp)
+                    self.cur.execute(
+                        "UPDATE messages SET media_path='', media_kind='video' WHERE uid=?",
+                        (target_uid,),
+                    )
+                old_m = self.cur.execute("SELECT status FROM media WHERE uid=?", (target_uid,)).fetchone()
+                if not old_m or old_m[0] != "skipped":
+                    self._record_media_status(target_uid, info, "", media_src)
+                if target_uid in self._run_media_miss_uids:
+                    self._run_media_miss_uids.discard(target_uid)
+                    self.stats["media_miss"] = max(0, self.stats["media_miss"] - 1)
+            elif old_mp:
+                # 存量首帧图污染或坏文件：清空 media_path（保留 media_kind='video'），恢复 missing 状态
+                self._orphan_media_candidates.add(old_mp)
+                self.cur.execute(
+                    "UPDATE messages SET media_path='', media_kind='video' WHERE uid=?",
+                    (target_uid,),
+                )
+                self.cur.execute(
+                    "INSERT OR REPLACE INTO media(id, uid, kind, name, src, out, size, status)"
+                    " VALUES(?,?,?,?,?,?,?,?)",
+                    (target_uid, target_uid, "video", info.get("title") or "", "", "", 0, "missing"),
+                )
+                self._missing_media_uids.add(target_uid)
+            return
+
+        # 4) 存量 file 缺失回填
+        if kind == "file":
+            old_safe = bool(old_mp and self._is_safe_archive_media(old_mp))
+            if old_safe:
+                return
+            media_items = info.get("media_items") or []
+            media_path, media_src = "", ""
+            for m_item in media_items:
+                mp, ms = self._save_media_meta(
+                    _uid_tag(target_uid), m_item, ts, extra_lookup_keys=extra_keys, forced_kind="file"
+                )
+                if mp:
+                    media_path, media_src = mp, ms
+                    break
+                if ms and not media_src:
+                    media_src = ms
+            if media_path:
+                if old_mp and old_mp != media_path:
+                    self._orphan_media_candidates.add(old_mp)
+                self.cur.execute(
+                    "UPDATE messages SET media_path=?, media_kind='file' WHERE uid=?",
+                    (media_path, target_uid),
+                )
+                self._record_media_status(target_uid, info, media_path, media_src)
+                self._missing_media_uids.discard(target_uid)
+                if target_uid in self._run_media_miss_uids:
+                    self._run_media_miss_uids.discard(target_uid)
+                    self.stats["media_miss"] = max(0, self.stats["media_miss"] - 1)
+            elif media_src:
+                old_m = self.cur.execute("SELECT status FROM media WHERE uid=?", (target_uid,)).fetchone()
+                if not old_m or old_m[0] != "skipped":
+                    self._record_media_status(target_uid, info, "", media_src)
+                if target_uid in self._run_media_miss_uids:
+                    self._run_media_miss_uids.discard(target_uid)
+                    self.stats["media_miss"] = max(0, self.stats["media_miss"] - 1)
+            return
+
+        # 5) 存量 voice 脏状态清理 + 可播音频回填 + 语音转文字增量补全
+        if kind == "voice":
+            old_safe = bool(old_mp and self._is_safe_archive_media(old_mp))
+            old_playable = old_safe and _is_playable_audio_file(os.path.join(self.out_dir, old_mp))
+            if old_mp and not old_playable:
+                self._orphan_media_candidates.add(old_mp)
+                self.cur.execute("UPDATE messages SET media_path='', media_kind='' WHERE uid=?", (target_uid,))
+                self.cur.execute("DELETE FROM media WHERE uid=? OR id=?", (target_uid, target_uid))
+                old_mp = ""
+                old_mkind = ""
+            if not old_mp:
+                media_path, media_src = "", ""
+                for m_item in (info.get("media_items") or ()):
+                    mp, ms = self._save_media_meta(
+                        _uid_tag(target_uid), m_item, ts, extra_lookup_keys=extra_keys, forced_kind="voice"
+                    )
+                    if mp:
+                        media_path, media_src = mp, ms
+                        break
+                if media_path:
+                    self.cur.execute(
+                        "UPDATE messages SET media_path=?, media_kind='voice' WHERE uid=?",
+                        (media_path, target_uid),
+                    )
+                    self._record_media_status(target_uid, info, media_path, media_src)
+                else:
+                    if old_mkind:
+                        self.cur.execute("UPDATE messages SET media_kind='' WHERE uid=?", (target_uid,))
+                    self.cur.execute("DELETE FROM media WHERE uid=? OR id=?", (target_uid, target_uid))
+
+            # 语音转文字增量补全
+            new_text = str(info.get("text") or "").strip()
+            if new_text and new_text != "[语音]":
+                trans_body = new_text[len("[语音]"):].strip() if new_text.startswith("[语音]") else new_text
+                merged_text = wecom_parser._merge_voice_transcript(old_text or "[语音]", trans_body)
+                if merged_text != old_text:
+                    self.cur.execute("UPDATE messages SET text=? WHERE uid=?", (merged_text, target_uid))
+                    fts_text = merged_text + ("\n" + old_quoted if old_quoted else "")
+                    self._update_fts_row(msg_rowid, target_uid, target_uid, fts_text, talker_name)
+                    if not target_uid.startswith("wecom:prof:"):
+                        old_fp = _msg_fingerprint(
+                            old_talker, old_sender, old_ts, old_kind, old_text, old_quoted, old_url,
+                        )
+                        new_fp = _msg_fingerprint(
+                            old_talker, old_sender, old_ts, old_kind, merged_text, old_quoted, old_url,
+                        )
+                        if new_fp != old_fp:
+                            if self._data_fp_total[old_fp] > 0:
+                                self._data_fp_total[old_fp] -= 1
+                                self._data_fp_total[new_fp] += 1
+                            if self._prof_dedup_budget[old_fp] > 0:
+                                self._prof_dedup_budget[old_fp] -= 1
+                                self._prof_dedup_budget[new_fp] += 1
+            return
+
+        # 6) 存量 emoji 脏状态清理 + 缓存图片回填
+        if kind == "emoji":
+            old_safe = bool(old_mp and self._is_safe_archive_media(old_mp))
+            if old_mp and not old_safe:
+                self._orphan_media_candidates.add(old_mp)
+                self.cur.execute("UPDATE messages SET media_path='', media_kind='' WHERE uid=?", (target_uid,))
+                self.cur.execute("DELETE FROM media WHERE uid=? OR id=?", (target_uid, target_uid))
+                old_mp = ""
+                old_mkind = ""
+            if not old_mp:
+                media_path, media_src = "", ""
+                for m_item in (info.get("media_items") or ()):
+                    mp, ms = self._save_media_meta(
+                        _uid_tag(target_uid), m_item, ts, extra_lookup_keys=extra_keys, forced_kind="image"
+                    )
+                    if mp:
+                        media_path, media_src = mp, ms
+                        break
+                if media_path:
+                    self.cur.execute(
+                        "UPDATE messages SET media_path=?, media_kind='emoji' WHERE uid=?",
+                        (media_path, target_uid),
+                    )
+                    self._record_media_status(target_uid, info, media_path, media_src)
+                else:
+                    if old_mkind:
+                        self.cur.execute("UPDATE messages SET media_kind='' WHERE uid=?", (target_uid,))
+                    self.cur.execute("DELETE FROM media WHERE uid=? OR id=?", (target_uid, target_uid))
+            return
+
+    def _sanitize_orphan_record_tree(
+        self,
+        rec: Any,
+        depth: int = 0,
+        max_depth: int = 16,
+        _seen: Optional[Set[int]] = None,
+    ) -> bool:
+        if depth >= max_depth or not isinstance(rec, dict):
+            return False
+        rec_id = id(rec)
+        if _seen is None:
+            _seen = set()
+        if rec_id in _seen:
+            return False
+        next_seen = _seen | {rec_id}
+        items = rec.get("items")
+        if not isinstance(items, list):
+            return False
+        changed = False
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            raw_u = str(it.get("url") or "")
+            if raw_u and wecom_parser._is_cdn_url(raw_u):
+                it["url"] = ""
+                changed = True
+            ik = str(it.get("kind") or "")
+            mp = str(it.get("media_path") or "").strip()
+            if ik == "video" and mp:
+                abs_mp = os.path.join(self.out_dir, mp)
+                if not self._is_safe_archive_media(mp) or not _is_valid_video_file(abs_mp):
+                    self._orphan_media_candidates.add(mp)
+                    it.pop("media_path", None)
+                    changed = True
+            elif ik == "voice" and mp:
+                abs_mp = os.path.join(self.out_dir, mp)
+                if not self._is_safe_archive_media(mp) or not _is_playable_audio_file(abs_mp):
+                    self._orphan_media_candidates.add(mp)
+                    it.pop("media_path", None)
+                    changed = True
+            if ik == "record" and isinstance(it.get("record"), dict):
+                if self._sanitize_orphan_record_tree(it["record"], depth + 1, max_depth=max_depth, _seen=next_seen):
+                    changed = True
+        return changed
+
+    def _heal_orphan_db_states(self) -> None:
+        """兜底清理存量 archive.db 中未在本次源库扫描到的脏状态（脏视频首帧、脏语音/表情、残留内部 CDN URL）。"""
+        rows = self.cur.execute(
+            "SELECT uid, kind, url, media_path, media_kind, extra FROM messages"
+            " WHERE kind IN ('video', 'voice', 'emoji', 'record') OR (url IS NOT NULL AND url != '')"
+        ).fetchall()
+        for uid, kind, url, mpath, mkind, extra in rows:
+            uid_s = str(uid or "")
+            kind_s = str(kind or "")
+            url_s = str(url or "")
+            mp_s = str(mpath or "").strip()
+            mk_s = str(mkind or "").strip()
+
+            if url_s and wecom_parser._is_cdn_url(url_s):
+                self.cur.execute("UPDATE messages SET url='' WHERE uid=?", (uid_s,))
+
+            if uid_s in self._healed_uids:
+                continue
+
+            if kind_s == "video" and mp_s:
+                abs_mp = os.path.join(self.out_dir, mp_s)
+                if not self._is_safe_archive_media(mp_s) or not _is_valid_video_file(abs_mp):
+                    self._orphan_media_candidates.add(mp_s)
+                    self.cur.execute(
+                        "UPDATE messages SET media_path='', media_kind='video' WHERE uid=?",
+                        (uid_s,),
+                    )
+                    self.cur.execute(
+                        "INSERT OR REPLACE INTO media(id, uid, kind, name, src, out, size, status)"
+                        " VALUES(?,?,?,?,?,?,?,?)",
+                        (uid_s, uid_s, "video", "", "", "", 0, "missing"),
+                    )
+            elif kind_s == "voice":
+                if mp_s:
+                    abs_mp = os.path.join(self.out_dir, mp_s)
+                    if not self._is_safe_archive_media(mp_s) or not _is_playable_audio_file(abs_mp):
+                        self._orphan_media_candidates.add(mp_s)
+                        self.cur.execute("UPDATE messages SET media_path='', media_kind='' WHERE uid=?", (uid_s,))
+                        self.cur.execute("DELETE FROM media WHERE uid=? OR id=?", (uid_s, uid_s))
+                else:
+                    if mk_s:
+                        self.cur.execute("UPDATE messages SET media_kind='' WHERE uid=?", (uid_s,))
+                    self.cur.execute("DELETE FROM media WHERE (uid=? OR id=?) AND status!='ok'", (uid_s, uid_s))
+            elif kind_s == "emoji" and not mp_s:
+                if mk_s:
+                    self.cur.execute("UPDATE messages SET media_kind='' WHERE uid=?", (uid_s,))
+                self.cur.execute("DELETE FROM media WHERE (uid=? OR id=?) AND status!='ok'", (uid_s, uid_s))
+            elif kind_s == "record" and extra:
+                try:
+                    rec = json.loads(extra)
+                except (TypeError, ValueError, RecursionError):
+                    rec = None
+                if isinstance(rec, dict) and self._sanitize_orphan_record_tree(rec):
+                    self.cur.execute(
+                        "UPDATE messages SET extra=? WHERE uid=?",
+                        (json.dumps(rec, ensure_ascii=False), uid_s),
+                    )
+
+    def _collect_record_media_paths(
+        self,
+        rec: Any,
+        out: Set[str],
+        depth: int = 0,
+        max_depth: int = 16,
+        _seen: Optional[Set[int]] = None,
+    ) -> None:
+        if depth >= max_depth or not isinstance(rec, dict):
+            return
+        rec_id = id(rec)
+        if _seen is None:
+            _seen = set()
+        if rec_id in _seen:
+            return
+        next_seen = _seen | {rec_id}
+        items = rec.get("items")
+        if not isinstance(items, list):
+            return
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            mp = str(it.get("media_path") or "").strip()
+            if mp:
+                out.add(mp)
+            if it.get("kind") == "record" and isinstance(it.get("record"), dict):
+                self._collect_record_media_paths(it["record"], out, depth + 1, max_depth=max_depth, _seen=next_seen)
+
+    def _cleanup_orphan_media(self) -> None:
+        """在事务 commit() 成功后，安全删除引用计数归零且位于 out_dir/media/ 内的非软链常规孤儿文件。"""
+        if not self._orphan_media_candidates:
+            return
+        referenced: Set[str] = set()
+        for mp, extra in self.cur.execute(
+            "SELECT media_path, extra FROM messages"
+            " WHERE (media_path IS NOT NULL AND media_path != '')"
+            " OR (kind='record' AND extra IS NOT NULL AND extra != '')"
+        ):
+            mp_s = str(mp or "").strip()
+            if mp_s:
+                referenced.add(mp_s)
+            if extra:
+                try:
+                    rec = json.loads(extra)
+                except (TypeError, ValueError, RecursionError):
+                    rec = None
+                if isinstance(rec, dict):
+                    self._collect_record_media_paths(rec, referenced)
+        for (out_p,) in self.cur.execute("SELECT out FROM media WHERE out IS NOT NULL AND out != ''"):
+            op_s = str(out_p or "").strip()
+            if op_s:
+                referenced.add(op_s)
+
+        for rel_p in sorted(self._orphan_media_candidates):
+            if rel_p in referenced:
+                continue
+            if not self._is_safe_archive_media(rel_p):
+                continue
+            abs_p = os.path.join(self.out_dir, rel_p)
+            try:
+                st = os.lstat(abs_p)
+                if stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+                    os.unlink(abs_p)
+            except OSError:
+                continue
+        self._orphan_media_candidates.clear()
 
     def _record_media_status(self, uid: str, info: Dict[str, Any],
                              media_path: str, media_src: str) -> None:
@@ -1155,6 +2038,7 @@ class WeComBuilder:
         try:
             self.load_contacts()
             self.load_sessions()
+            self.load_voice_records()
             archive_mod.ensure_fts_aligned(self.cur)
             hints = self.account.conv_name_hints()
 
@@ -1163,6 +2047,7 @@ class WeComBuilder:
             self._ingest_db(prof_msg, "prof", hints)
 
             self._heal_legacy_prof_duplicates()
+            self._heal_orphan_db_states()
             self._sync_talker_names()
             self._rebuild_sessions()
             self.cur.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('platform', 'wecom')")
@@ -1173,9 +2058,11 @@ class WeComBuilder:
                 (datetime.datetime.now().isoformat(timespec="seconds"),),
             )
             self.con.commit()
+            self._cleanup_orphan_media()
             return self.stats
         except BaseException:
             self.con.rollback()
+            self._orphan_media_candidates.clear()
             raise
 
     def export_jsonl(self, path: str, limit: int = 0) -> int:

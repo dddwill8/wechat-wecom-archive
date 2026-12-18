@@ -2800,7 +2800,7 @@ class WeComBuilderDedupAndHealTest(unittest.TestCase):
             Path(prof_msg).write_bytes(b"CORRUPT_INFO_DB" * 20)
 
             # 2) data/message.db：含正常消息表（voice ct=16 + emoji ct=29 + 正常图片）与一张读取报错的坏表
-            voice_bytes = b"#!AMR\n" + b"V" * 100
+            voice_bytes = b"\x00\x00\x00\x18ftypM4A \x00\x00\x00\x00M4A isom" + b"V" * 100
             voice_md5 = hashlib.md5(voice_bytes).hexdigest()
             emoji_bytes = b"GIF89a" + b"E" * 100
             emoji_md5 = hashlib.md5(emoji_bytes).hexdigest()
@@ -2862,7 +2862,8 @@ class WeComBuilderDedupAndHealTest(unittest.TestCase):
                         self.assertTrue(any("复制企业微信媒体失败" in w for w in b1.warnings))
             self.assertEqual(st1["new"], 3)
             self.assertEqual(st1["media_ok"], 0)
-            self.assertEqual(st1["media_miss"], 3)
+            # 新口径：仅 image/video/file 计入 media_miss；未命中的 voice/emoji 不记 missing
+            self.assertEqual(st1["media_miss"], 1)
 
             # ValueError 同样安全降级不中断归档
             with warnings.catch_warnings(record=True):
@@ -2880,15 +2881,18 @@ class WeComBuilderDedupAndHealTest(unittest.TestCase):
 
             acon = sqlite3.connect(archive_db)
             st_map1 = dict(acon.execute("SELECT uid, status FROM media").fetchall())
+            mk_map1 = dict(acon.execute("SELECT uid, media_kind FROM messages").fetchall())
             acon.close()
-            self.assertEqual(st_map1["wecom:R:VE:svr:901"], "missing")
-            self.assertEqual(st_map1["wecom:R:VE:svr:902"], "missing")
+            self.assertNotIn("wecom:R:VE:svr:901", st_map1)
+            self.assertNotIn("wecom:R:VE:svr:902", st_map1)
+            self.assertEqual(mk_map1["wecom:R:VE:svr:901"], "")
+            self.assertEqual(mk_map1["wecom:R:VE:svr:902"], "")
             self.assertEqual(st_map1["wecom:R:VE:svr:903"], "missing")
 
-            # 次轮：voice 与 emoji 缓存落盘，增量回填为 ok
+            # 次轮：可直播音频 (.m4a) 与静态表情 (.gif) 缓存落盘，增量回填为 ok
             voice_dir = os.path.join(acc.profile_dir, "Caches", "Voices", "2023-11")
             os.makedirs(voice_dir, exist_ok=True)
-            Path(os.path.join(voice_dir, voice_md5 + ".amr")).write_bytes(voice_bytes)
+            Path(os.path.join(voice_dir, voice_md5 + ".m4a")).write_bytes(voice_bytes)
             Path(os.path.join(img_dir, emoji_md5 + ".gif")).write_bytes(emoji_bytes)
 
             with warnings.catch_warnings(record=True):
@@ -3186,3 +3190,371 @@ class WeComBuilderDedupAndHealTest(unittest.TestCase):
             os.symlink(fdb_path, os.path.join(sym_dec, "data", "file.db"))
             idx_sym = wecom_media.WeComMediaIndex(acc, decrypted_dir=sym_dec)
             self.assertIsNone(idx_sym.resolve(kind="file", lookup_keys=["wxfile_id_778899"]))
+
+    def test_i71_imunion_lookup_record_hd_upgrade_video_heal_and_voice_transcript(self):
+        """Issue #71 验收 1-4：imunion 剥离+lookup_keys、合并转发/_HD 自愈、视频首帧纠偏、语音口径与转文字。"""
+        from wxarchive import viewer as viewer_mod
+
+        def _enc_varint(v: int) -> bytes:
+            out = bytearray()
+            while True:
+                b = v & 0x7F
+                v >>= 7
+                if v:
+                    out.append(b | 0x80)
+                else:
+                    out.append(b)
+                    break
+            return bytes(out)
+
+        def _pb_varint(fno: int, val: int) -> bytes:
+            return _enc_varint((fno << 3) | 0) + _enc_varint(val)
+
+        def _pb_bytes(fno: int, data: bytes) -> bytes:
+            return _enc_varint((fno << 3) | 2) + _enc_varint(len(data)) + data
+
+        def _pb_str(fno: int, text: str) -> bytes:
+            return _pb_bytes(fno, text.encode("utf-8"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            acc = self._make_account(tmp)
+            dec_dir = os.path.join(tmp, "dec")
+            out_dir = os.path.join(tmp, "out")
+            os.makedirs(out_dir, exist_ok=True)
+            data_msg, prof_msg, _prof_sess = self._init_dec_dirs(dec_dir)
+            archive_db = os.path.join(out_dir, "archive.db")
+
+            # 1) 验收 1：imunion 长链经 CacheMapping / MD5(url) 命中图片，同时顶层与子项 url 均剥离为空
+            imunion_url1 = "https://imunion.weixin.qq.com/cgi-bin/mmae-bin/tpdownloadmedia?param=v1_direct_img"
+            imunion_url2 = "https://imunion.weixin.qq.com/cgi-bin/mmae-bin/tpdownloadmedia?param=v1_fwd_img"
+            img1_bytes = b"\xff\xd8\xff\xe0" + b"A" * 2000
+            img1_dir = os.path.join(acc.profile_dir, "Caches", "Images", "2024-01")
+            os.makedirs(img1_dir, exist_ok=True)
+            img1_fp = os.path.join(img1_dir, "mapped_img1.jpg")
+            Path(img1_fp).write_bytes(img1_bytes)
+
+            cm_dir = os.path.join(dec_dir, "cache_mapping")
+            os.makedirs(cm_dir, exist_ok=True)
+            cm_con = sqlite3.connect(os.path.join(cm_dir, "cm.db"))
+            cm_con.execute("CREATE TABLE mapping(key TEXT, file_name TEXT, file_md5 TEXT)")
+            cm_con.execute("INSERT INTO mapping VALUES(?, ?, ?)", (imunion_url1, img1_fp, ""))
+            cm_con.commit()
+            cm_con.close()
+
+            # 普通图片消息带 imunion URL
+            img1_pb = _pb_str(2, "pic1.jpg") + _pb_varint(4, len(img1_bytes)) + _pb_str(3, imunion_url1)
+
+            # 多层合并转发子图带 imunion URL（首轮未缓存，次轮新增 _HD）
+            fwd_img_pb = _pb_bytes(50, _pb_str(3, imunion_url2))
+            sub1 = _pb_varint(2, 1700001000) + _pb_varint(5, 14) + _pb_str(11, "外部伙伴") + _pb_bytes(15, fwd_img_pb)
+            sub2 = _pb_varint(2, 1700001010) + _pb_varint(5, 0) + _pb_str(11, "我") + _pb_bytes(101, _pb_bytes(1, _pb_bytes(2, _pb_str(1, "转发正文"))))
+            fwd_blob = _pb_bytes(1, sub1) + _pb_bytes(1, sub2) + _pb_str(2, "互通转发")
+
+            # 2) 验收 2：低清缩略图后续升级 _HD 原图
+            up_hash = "aa" * 16
+            low_bytes = b"\x89PNG\r\n\x1a\n" + b"L" * 1200
+            low_dir = os.path.join(acc.profile_dir, "Caches", "Images", up_hash)
+            os.makedirs(low_dir, exist_ok=True)
+            Path(os.path.join(low_dir, "thumb.png")).write_bytes(low_bytes)
+            up_img_pb = _pb_str(10, up_hash) + _pb_varint(4, len(low_bytes))
+
+            # 3) 验收 3：视频消息（首轮无真视频，稍后人为注入首帧封面污染，再测纠偏与升级）
+            vid_hash = "bb" * 16
+            vid_pb = _pb_str(2, "clip.mp4") + _pb_varint(4, 15) + _pb_str(10, vid_hash)
+
+            # 4) 验收 4：语音消息（一条 .silk 不可播 + voice_records.db 转文字；一条 .m4a 可播 + extra_content 转文字）
+            silk_hash = "cc" * 16
+            silk_bytes = b"\x02#!SILK_V3" + b"S" * 120
+            voice_dir = os.path.join(acc.profile_dir, "Caches", "Voices", "2024-01")
+            os.makedirs(voice_dir, exist_ok=True)
+            Path(os.path.join(voice_dir, silk_hash + ".silk")).write_bytes(silk_bytes)
+            voice_silk_pb = _pb_str(10, silk_hash) + _pb_varint(4, len(silk_bytes))
+
+            m4a_hash = "dd" * 16
+            m4a_bytes = b"\x00\x00\x00\x18ftypM4A \x00\x00\x00\x00M4A isom" + b"M" * 200
+            Path(os.path.join(voice_dir, m4a_hash + ".m4a")).write_bytes(m4a_bytes)
+            voice_m4a_pb = _pb_str(10, m4a_hash) + _pb_varint(4, len(m4a_bytes))
+            voice_m4a_extra = json.dumps({"voice_text": "来自extra_content的语音转文字"})
+
+            # XML <img/> 与 raw_extra 携带媒体信息
+            xml_img_hash = "ee" * 16
+            xml_img_bytes = b"\xff\xd8\xff\xe0" + b"X" * 500
+            Path(os.path.join(img1_dir, xml_img_hash + ".jpg")).write_bytes(xml_img_bytes)
+            xml_img_str = f'<msg><img hdmd5="{xml_img_hash}" length="{len(xml_img_bytes)}"/></msg>'
+
+            dcon = self._create_msg_table(data_msg)
+            rows = [
+                (1, "7101", "R:I71", "2001", 1700001001, 14, img1_pb, ""),
+                (2, "7102", "R:I71", "2001", 1700001002, 4, fwd_blob, ""),
+                (3, "7103", "R:I71", "2001", 1700001003, 14, up_img_pb, ""),
+                (4, "7104", "R:I71", "2001", 1700001004, 23, vid_pb, ""),
+                (5, "7105", "R:I71", "2001", 1700001005, 16, voice_silk_pb, ""),
+                (6, "7106", "R:I71", "2001", 1700001006, 16, voice_m4a_pb, voice_m4a_extra),
+                (7, "7107", "R:I71", "2001", 1700001007, 14, xml_img_str, ""),
+            ]
+            dcon.executemany("INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)", rows)
+            dcon.commit()
+            dcon.close()
+
+            # 首轮运行
+            with wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db) as b1:
+                st1 = b1.run()
+            self.assertEqual(st1["new"], 7)
+
+            acon = sqlite3.connect(archive_db)
+            m_rows = {
+                r[0]: r[1:]
+                for r in acon.execute(
+                    "SELECT uid, kind, text, url, media_path, media_kind, extra FROM messages"
+                ).fetchall()
+            }
+            media_rows = {r[0]: r[1:] for r in acon.execute("SELECT uid, kind, out, status FROM media").fetchall()}
+
+            # 验收 1 首轮校验：imunion url 已剥离，CacheMapping 命中落盘，XML <img/> 命中落盘
+            self.assertEqual(m_rows["wecom:R:I71:svr:7101"][2], "")
+            self.assertTrue(m_rows["wecom:R:I71:svr:7101"][3].endswith(".jpg"))
+            self.assertTrue(m_rows["wecom:R:I71:svr:7107"][3].endswith(".jpg"))
+
+            # 验收 4 首轮校验：.silk 语音不落盘、无 media_kind、无 media missing；.m4a 落盘且有 extra_content 转文字
+            self.assertEqual(m_rows["wecom:R:I71:svr:7105"][3], "")
+            self.assertEqual(m_rows["wecom:R:I71:svr:7105"][4], "")
+            self.assertNotIn("wecom:R:I71:svr:7105", media_rows)
+            self.assertTrue(m_rows["wecom:R:I71:svr:7106"][3].endswith(".m4a"))
+            self.assertEqual(media_rows["wecom:R:I71:svr:7106"][2], "ok")
+            self.assertIn("来自extra_content的语音转文字", m_rows["wecom:R:I71:svr:7106"][1])
+
+            # 人为构造旧版存量脏数据：
+            # a) 7102 record 残留 imunion url
+            rec_dirty = json.loads(m_rows["wecom:R:I71:svr:7102"][5])
+            rec_dirty["items"][0]["url"] = imunion_url2
+            acon.execute(
+                "UPDATE messages SET extra=? WHERE uid='wecom:R:I71:svr:7102'",
+                (json.dumps(rec_dirty, ensure_ascii=False),),
+            )
+            # b) 7104 video 误指向首帧封面 .jpg
+            dirty_cover_rel = "media/dirty_video_cover.jpg"
+            dirty_cover_abs = os.path.join(out_dir, dirty_cover_rel)
+            Path(dirty_cover_abs).write_bytes(b"\xff\xd8\xff\xe0" + b"C" * 300)
+            acon.execute(
+                "UPDATE messages SET media_path=?, media_kind='video' WHERE uid='wecom:R:I71:svr:7104'",
+                (dirty_cover_rel,),
+            )
+            acon.execute(
+                "INSERT OR REPLACE INTO media(id, uid, kind, name, src, out, size, status)"
+                " VALUES('wecom:R:I71:svr:7104','wecom:R:I71:svr:7104','video','dirty_video_cover.jpg','',?,304,'ok')",
+                (dirty_cover_rel,),
+            )
+            # c) 7105 voice 误写旧 .silk 附件与 missing/ok 脏状态
+            dirty_silk_rel = "media/dirty_voice.silk"
+            dirty_silk_abs = os.path.join(out_dir, dirty_silk_rel)
+            Path(dirty_silk_abs).write_bytes(silk_bytes)
+            acon.execute(
+                "UPDATE messages SET media_path=?, media_kind='voice' WHERE uid='wecom:R:I71:svr:7105'",
+                (dirty_silk_rel,),
+            )
+            acon.execute(
+                "INSERT OR REPLACE INTO media(id, uid, kind, name, src, out, size, status)"
+                " VALUES('wecom:R:I71:svr:7105','wecom:R:I71:svr:7105','voice','dirty_voice.silk','',?,130,'ok')",
+                (dirty_silk_rel,),
+            )
+            acon.commit()
+            acon.close()
+
+            old_low_rel = m_rows["wecom:R:I71:svr:7103"][3]
+            old_low_abs = os.path.join(out_dir, old_low_rel)
+            self.assertTrue(os.path.isfile(old_low_abs))
+
+            # 次轮前：新增转发子图 _HD（经 MD5(imunion_url2) 命中）、新增普通图片 _HD（JPEG 更大原图）、新增 voice_records.db 转文字
+            url2_md5 = hashlib.md5(imunion_url2.encode("utf-8")).hexdigest()
+            fwd_hd_dir = os.path.join(acc.profile_dir, "Caches", "Images", url2_md5 + "_HD")
+            os.makedirs(fwd_hd_dir, exist_ok=True)
+            Path(os.path.join(fwd_hd_dir, "0")).write_bytes(b"\xff\xd8\xff\xe0" + b"H" * 8000)
+
+            up_hd_dir = os.path.join(acc.profile_dir, "Caches", "Images", up_hash + "_HD")
+            os.makedirs(up_hd_dir, exist_ok=True)
+            hd_jpg_bytes = b"\xff\xd8\xff\xe0" + b"H" * 9000
+            Path(os.path.join(up_hd_dir, "orig.jpg")).write_bytes(hd_jpg_bytes)
+
+            vr_dir = os.path.join(dec_dir, "profile", "VOICE_RECORDS")
+            os.makedirs(vr_dir, exist_ok=True)
+            vcon = sqlite3.connect(os.path.join(vr_dir, "voice_records.db"))
+            vcon.execute("CREATE TABLE voice_trans(server_id TEXT, trans_text TEXT)")
+            vcon.execute("INSERT INTO voice_trans VALUES(?, ?)", ("7105", "这是来自语音库的增量转写正文"))
+            vcon.commit()
+            vcon.close()
+
+            # 次轮同步（此时仍无真视频缓存）
+            with wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db) as b2:
+                st2 = b2.run()
+            self.assertEqual(st2["new"], 0)
+
+            acon = sqlite3.connect(archive_db)
+            total_cnt = acon.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+            self.assertEqual(total_cnt, 7)  # 零重复消息
+
+            # 验收 2：转发子图回填 + imunion 清洗；普通图片升级为 _HD .jpg 且孤儿旧 .png 已被清理
+            rec_healed = json.loads(
+                acon.execute("SELECT extra FROM messages WHERE uid='wecom:R:I71:svr:7102'").fetchone()[0]
+            )
+            self.assertEqual(rec_healed["items"][0]["url"], "")
+            self.assertTrue(rec_healed["items"][0].get("media_path", "").endswith(".jpg"))
+
+            new_hd_rel = acon.execute("SELECT media_path FROM messages WHERE uid='wecom:R:I71:svr:7103'").fetchone()[0]
+            self.assertTrue(new_hd_rel.endswith(".jpg"))
+            self.assertEqual(os.path.getsize(os.path.join(out_dir, new_hd_rel)), len(hd_jpg_bytes))
+            self.assertFalse(os.path.exists(old_low_abs))
+
+            # 验收 3①：无真视频缓存时，首帧封面污染被清空、恢复 missing 且删除孤儿首帧图
+            v_mp, v_mk = acon.execute(
+                "SELECT media_path, media_kind FROM messages WHERE uid='wecom:R:I71:svr:7104'"
+            ).fetchone()
+            v_st, v_out = acon.execute("SELECT status, out FROM media WHERE uid='wecom:R:I71:svr:7104'").fetchone()
+            self.assertEqual((v_mp, v_mk, v_st, v_out), ("", "video", "missing", ""))
+            self.assertFalse(os.path.exists(dirty_cover_abs))
+
+            # 验收 4：.silk 脏状态清理 + 孤儿 .silk 删除 + voice_records.db 增量转文字写入 messages.text 与 msg_fts
+            s_text, s_mp, s_mk = acon.execute(
+                "SELECT text, media_path, media_kind FROM messages WHERE uid='wecom:R:I71:svr:7105'"
+            ).fetchone()
+            self.assertEqual((s_mp, s_mk), ("", ""))
+            self.assertIn("这是来自语音库的增量转写正文", s_text)
+            self.assertIsNone(acon.execute("SELECT 1 FROM media WHERE uid='wecom:R:I71:svr:7105'").fetchone())
+            self.assertFalse(os.path.exists(dirty_silk_abs))
+            fts_hit = acon.execute(
+                "SELECT uid FROM msg_fts WHERE msg_fts MATCH '\"增量转写正文\"'"
+            ).fetchall()
+            self.assertEqual([r[0] for r in fts_hit], ["wecom:R:I71:svr:7105"])
+            acon.close()
+
+            # 第三轮：新增真 .mp4 视频缓存，验证自动升级为真视频，并用 viewer.build 验证输出
+            vid_dir = os.path.join(acc.profile_dir, "Caches", "Videos", vid_hash)
+            os.makedirs(vid_dir, exist_ok=True)
+            real_mp4_bytes = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp41" + b"V" * 4096
+            Path(os.path.join(vid_dir, "clip.mp4")).write_bytes(real_mp4_bytes)
+
+            with wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db) as b3:
+                st3 = b3.run()
+            self.assertEqual(st3["new"], 0)
+
+            acon = sqlite3.connect(archive_db)
+            v_mp3, v_mk3 = acon.execute(
+                "SELECT media_path, media_kind FROM messages WHERE uid='wecom:R:I71:svr:7104'"
+            ).fetchone()
+            v_st3 = acon.execute("SELECT status FROM media WHERE uid='wecom:R:I71:svr:7104'").fetchone()[0]
+            acon.close()
+            self.assertTrue(v_mp3.endswith(".mp4"))
+            self.assertEqual((v_mk3, v_st3), ("video", "ok"))
+
+            # viewer.build 验证：不含 imunion 长链、不含 .silk、视频为 .mp4、音频为 .m4a、语音无 media_kind
+            html_out = os.path.join(out_dir, "index.html")
+            viewer_mod.build(archive_db, html_out)
+            html_text = Path(html_out).read_text(encoding="utf-8")
+            self.assertNotIn("imunion.weixin.qq.com", html_text)
+            self.assertNotIn(".silk", html_text)
+            self.assertIn("<video src=", html_text)
+            self.assertIn("<audio src=", html_text)
+            self.assertIn(v_mp3, html_text)
+            self.assertIn(m_rows["wecom:R:I71:svr:7106"][3], html_text)
+
+    def test_i71_voice_records_rejects_intermediate_dir_symlink_escape(self):
+        """BLOCKER-01 回归：voice_records.db 任一中间目录为外部软链时必须拒绝读取。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            acc = self._make_account(tmp)
+            out_dir = os.path.join(tmp, "out")
+            os.makedirs(out_dir, exist_ok=True)
+            archive_db = os.path.join(out_dir, "archive.db")
+
+            # 外部目标目录及其 voice_records.db
+            outside_vr = os.path.join(tmp, "outside_vr")
+            os.makedirs(outside_vr, exist_ok=True)
+            ext_db = os.path.join(outside_vr, "voice_records.db")
+            vcon = sqlite3.connect(ext_db)
+            vcon.execute("CREATE TABLE voice_trans(server_id TEXT, trans_text TEXT)")
+            vcon.execute("INSERT INTO voice_trans VALUES(?, ?)", ("8101", "外部敏感转文字"))
+            vcon.commit()
+            vcon.close()
+
+            # 场景 A：decrypted/profile/VOICE_RECORDS 为指向外部的目录软链
+            dec_a = os.path.join(tmp, "dec_a")
+            os.makedirs(os.path.join(dec_a, "profile"), exist_ok=True)
+            os.symlink(outside_vr, os.path.join(dec_a, "profile", "VOICE_RECORDS"))
+            with wecom_builder.WeComBuilder(acc, dec_a, out_dir, archive_db) as ba:
+                ba.load_voice_records()
+                self.assertEqual(ba._voice_transcripts, {})
+
+            # 场景 B：decrypted/profile 本身为指向外部的目录软链
+            outside_prof = os.path.join(tmp, "outside_prof")
+            os.makedirs(os.path.join(outside_prof, "VOICE_RECORDS"), exist_ok=True)
+            ext_db_b = os.path.join(outside_prof, "VOICE_RECORDS", "voice_records.db")
+            vcon = sqlite3.connect(ext_db_b)
+            vcon.execute("CREATE TABLE voice_trans(server_id TEXT, trans_text TEXT)")
+            vcon.execute("INSERT INTO voice_trans VALUES(?, ?)", ("8102", "外部目录转文字"))
+            vcon.commit()
+            vcon.close()
+
+            dec_b = os.path.join(tmp, "dec_b")
+            os.makedirs(dec_b, exist_ok=True)
+            os.symlink(outside_prof, os.path.join(dec_b, "profile"))
+            with wecom_builder.WeComBuilder(acc, dec_b, out_dir, archive_db) as bb:
+                bb.load_voice_records()
+                self.assertEqual(bb._voice_transcripts, {})
+
+    def test_i71_voice_heal_migrates_prof_dedup_budget_without_duplicate(self):
+        """SHOULD_FIX-01 回归：存量语音增量补全转文字后迁移指纹预算，prof 无 svrid 副本不重复入库。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            acc = self._make_account(tmp)
+            dec_dir = os.path.join(tmp, "dec")
+            out_dir = os.path.join(tmp, "out")
+            os.makedirs(out_dir, exist_ok=True)
+            data_msg, prof_msg, _ = self._init_dec_dirs(dec_dir)
+            archive_db = os.path.join(out_dir, "archive.db")
+
+            voice_md5 = "dd" * 16
+            voice_pb = bytes([(10 << 3) | 2, len(voice_md5)]) + voice_md5.encode("utf-8")
+            # 首轮：主库入库一条尚无转文字的语音消息
+            dcon = self._create_msg_table(data_msg)
+            dcon.execute(
+                "INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)",
+                (101, "9101", "R:VHEAL", "2001", 1700002000, 16, voice_pb, ""),
+            )
+            dcon.commit()
+            dcon.close()
+
+            with wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db) as b1:
+                st1 = b1.run()
+            self.assertEqual(st1["new"], 1)
+
+            acon = sqlite3.connect(archive_db)
+            row1 = acon.execute("SELECT uid, text FROM messages").fetchall()
+            acon.close()
+            self.assertEqual(row1, [("wecom:R:VHEAL:svr:9101", "[语音]")])
+
+            # 次轮：新增 voice_records.db（按 voice_md5 命中转文字）+ prof/Info.db 无 svrid 副本
+            vr_dir = os.path.join(dec_dir, "profile", "VOICE_RECORDS")
+            os.makedirs(vr_dir, exist_ok=True)
+            vcon = sqlite3.connect(os.path.join(vr_dir, "voice_records.db"))
+            vcon.execute("CREATE TABLE voice_trans(file_md5 TEXT, trans_text TEXT)")
+            vcon.execute("INSERT INTO voice_trans VALUES(?, ?)", (voice_md5, "跨库去重增量转写正文"))
+            vcon.commit()
+            vcon.close()
+
+            pcon = self._create_msg_table(prof_msg)
+            pcon.execute(
+                "INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)",
+                (501, "", "R:VHEAL", "2001", 1700002000, 16, voice_pb, ""),
+            )
+            pcon.commit()
+            pcon.close()
+
+            with wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db) as b2:
+                st2 = b2.run()
+            self.assertEqual(st2["new"], 0)
+
+            acon = sqlite3.connect(archive_db)
+            rows2 = acon.execute("SELECT uid, text FROM messages").fetchall()
+            fts_hit = acon.execute(
+                "SELECT uid FROM msg_fts WHERE msg_fts MATCH '\"跨库去重增量转写正文\"'"
+            ).fetchall()
+            acon.close()
+            self.assertEqual(rows2, [("wecom:R:VHEAL:svr:9101", "[语音]\n跨库去重增量转写正文")])
+            self.assertEqual([r[0] for r in fts_hit], ["wecom:R:VHEAL:svr:9101"])
