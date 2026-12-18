@@ -3558,3 +3558,192 @@ class WeComBuilderDedupAndHealTest(unittest.TestCase):
             acon.close()
             self.assertEqual(rows2, [("wecom:R:VHEAL:svr:9101", "[语音]\n跨库去重增量转写正文")])
             self.assertEqual([r[0] for r in fts_hit], ["wecom:R:VHEAL:svr:9101"])
+
+    def test_i74_file_table4_metadata_bridge_and_direct_path_resolution(self):
+        """Issue #74：file_table4 无路径列元数据桥接（imunion 长链 BLOB/TEXT、306a fileid、info_extension f2+f8、msgid）与共享 Downloads 隔离。"""
+        def _enc_varint(v: int) -> bytes:
+            out = bytearray()
+            while True:
+                b = v & 0x7F
+                v >>= 7
+                if v:
+                    out.append(b | 0x80)
+                else:
+                    out.append(b)
+                    break
+            return bytes(out)
+
+        def _pb_bytes(fno: int, data: bytes) -> bytes:
+            return _enc_varint((fno << 3) | 2) + _enc_varint(len(data)) + data
+
+        with tempfile.TemporaryDirectory() as tmp:
+            acc = self._make_account(tmp)
+            dec_dir = os.path.join(tmp, "dec")
+            os.makedirs(os.path.join(dec_dir, "data"), exist_ok=True)
+            os.makedirs(os.path.join(acc.container, "Downloads"), exist_ok=True)
+
+            # 1) Cache/Image/2026-03/<f2>_283 无后缀 JPEG（经 690+ 字节 imunion BLOB 长链、info_extension f2+f8 与 msgid:1001:0 / msgid:1001 命中）
+            cache_img_dir = os.path.join(acc.cache_dir, "Image", "2026-03")
+            os.makedirs(cache_img_dir, exist_ok=True)
+            img1_cache_hash = "11223344556677889900aabbccddeeff"
+            img1_bytes = b"\xff\xd8\xff\xe0" + b"J" * 3200
+            img1_md5 = hashlib.md5(img1_bytes).hexdigest()
+            img1_fp = os.path.join(cache_img_dir, f"{img1_cache_hash}_283")
+            Path(img1_fp).write_bytes(img1_bytes)
+            imunion_blob_url = (
+                "https://imunion.weixin.qq.com/cgi-bin/mmae-bin/tpdownloadmedia?param=v1_"
+                + ("A" * 640)
+            )
+            self.assertGreater(len(imunion_blob_url), 690)
+            info_ext_1 = _pb_bytes(2, img1_cache_hash.encode("ascii")) + _pb_bytes(8, img1_md5.encode("ascii"))
+
+            # 2) Profile/Caches/Images/<hash>_HD 原图（经 690+ 字节 imunion TEXT 长链与 msgid:1002:1 命中，且不注册 msgid:1002）
+            img2_hash = "aabbccddeeff00112233445566778899"
+            img2_mid_dir = os.path.join(acc.profile_dir, "Caches", "Images", img2_hash)
+            img2_hd_dir = os.path.join(acc.profile_dir, "Caches", "Images", img2_hash + "_HD")
+            os.makedirs(img2_mid_dir, exist_ok=True)
+            os.makedirs(img2_hd_dir, exist_ok=True)
+            img2_mid_bytes = b"\xff\xd8\xff\xe0" + b"M" * 1500
+            img2_hd_bytes = b"\xff\xd8\xff\xe0" + b"H" * 7000
+            Path(os.path.join(img2_mid_dir, "0")).write_bytes(img2_mid_bytes)
+            img2_hd_fp = os.path.join(img2_hd_dir, "orig.jpg")
+            Path(img2_hd_fp).write_bytes(img2_hd_bytes)
+            imunion_text_url = (
+                "https://imunion.weixin.qq.com/cgi-bin/mmae-bin/tpdownloadmedia?param=v1_"
+                + ("B" * 650)
+            )
+            self.assertGreater(len(imunion_text_url), 690)
+            info_ext_2 = _pb_bytes(2, img2_hash.encode("ascii"))
+
+            # 3) Profile/Caches/Files/<f2>/spec.pdf（经 214 字节 306a... fileid BLOB 命中）
+            pdf_cache_hash = "0f1e2d3c4b5a69788796a5b4c3d2e1f0"
+            pdf_dir = os.path.join(acc.profile_dir, "Caches", "Files", pdf_cache_hash)
+            os.makedirs(pdf_dir, exist_ok=True)
+            pdf_bytes = b"%PDF-1.7\n" + b"P" * 4500
+            pdf_md5 = hashlib.md5(pdf_bytes).hexdigest()
+            pdf_fp = os.path.join(pdf_dir, "spec.pdf")
+            Path(pdf_fp).write_bytes(pdf_bytes)
+            fileid_306a = "306a020100046330610201000204" + ("9a" * 93)
+            self.assertEqual(len(fileid_306a), 214)
+            info_ext_3 = _pb_bytes(2, pdf_cache_hash.encode("ascii")) + _pb_bytes(8, pdf_md5.encode("ascii"))
+
+            # 4) 共享 Downloads/ 隔离校验：未校验同名/同哈希文件绝不串号；精确 size + 内容 MD5 才允许命中
+            dl_dir = os.path.join(acc.container, "Downloads")
+            dl_fake_hash = "deadbeefdeadbeefdeadbeefdeadbeef"
+            dl_fake_bytes = b"\xff\xd8\xff\xe0" + b"F" * 5120
+            dl_fake_fp = os.path.join(dl_dir, f"{dl_fake_hash}.jpg")
+            Path(dl_fake_fp).write_bytes(dl_fake_bytes)
+
+            dl_ok_bytes = b"\xff\xd8\xff\xe0" + b"V" * 5120
+            dl_ok_md5 = hashlib.md5(dl_ok_bytes).hexdigest()
+            dl_ok_fp = os.path.join(dl_dir, "verified_shared.jpg")
+            Path(dl_ok_fp).write_bytes(dl_ok_bytes)
+
+            # 构建真实的 file_table4（18 列，无本地磁盘路径列）
+            fdb_path = os.path.join(dec_dir, "data", "file.db")
+            con = sqlite3.connect(fdb_path)
+            con.execute(
+                """CREATE TABLE file_table4 (
+                    origin INTEGER, message_id INTEGER, file_index INTEGER,
+                    message_type INTEGER, extension_type INTEGER,
+                    server_id BLOB, server_type INTEGER,
+                    name TEXT, size INTEGER, receive_time INTEGER,
+                    sender_id INTEGER, conversation_id INTEGER, collection_id INTEGER,
+                    info_extension BLOB, url BLOB, flags INTEGER,
+                    md5 BLOB, last_modify_time INTEGER
+                )"""
+            )
+            con.execute(
+                "INSERT INTO file_table4 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    1, 1001, 0, 14, 0,
+                    b"", 0,
+                    "photo_1.jpg", len(img1_bytes), 1700000100,
+                    2001, 3001, 0,
+                    info_ext_1, imunion_blob_url.encode("utf-8"), 0,
+                    img1_md5.encode("ascii"), 1700000100,
+                ),
+            )
+            con.execute(
+                "INSERT INTO file_table4 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    1, 1002, 1, 14, 0,
+                    b"", 0,
+                    "photo_2.jpg", len(img2_mid_bytes), 1700000200,
+                    2001, 3001, 0,
+                    info_ext_2, imunion_text_url, 0,
+                    b"", 1700000200,
+                ),
+            )
+            con.execute(
+                "INSERT INTO file_table4 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    1, 1003, 0, 15, 0,
+                    fileid_306a.encode("ascii"), 1,
+                    "spec.pdf", len(pdf_bytes), 1700000300,
+                    2001, 3001, 0,
+                    info_ext_3, b"", 0,
+                    pdf_md5.encode("ascii"), 1700000300,
+                ),
+            )
+            # 共享 Downloads 伪造串号行：仅含文件名哈希与 size，但真实内容 MD5 不匹配
+            con.execute(
+                "INSERT INTO file_table4 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    1, 1004, 0, 14, 0,
+                    b"shared_fake_key", 1,
+                    f"{dl_fake_hash}.jpg", len(dl_fake_bytes), 1700000400,
+                    2001, 3001, 0,
+                    _pb_bytes(2, dl_fake_hash.encode("ascii")), b"", 0,
+                    b"0" * 32, 1700000400,
+                ),
+            )
+            # 共享 Downloads 精确校验行：size + 真实内容 MD5 一致
+            con.execute(
+                "INSERT INTO file_table4 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    1, 1005, 0, 14, 0,
+                    b"shared_ok_key", 1,
+                    "verified_shared.jpg", len(dl_ok_bytes), 1700000500,
+                    2001, 3001, 0,
+                    b"", b"", 0,
+                    dl_ok_md5.encode("ascii"), 1700000500,
+                ),
+            )
+            con.commit()
+            con.close()
+
+            idx = wecom_media.WeComMediaIndex(acc, decrypted_dir=dec_dir)
+
+            # 1) 690+ 字节 imunion BLOB 长链 + msgid:1001:0 / msgid:1001 命中无后缀 JPEG
+            self.assertEqual(idx.resolve(kind="image", lookup_keys=[imunion_blob_url]), img1_fp)
+            self.assertEqual(idx.resolve(kind="image", lookup_keys=["msgid:1001:0"]), img1_fp)
+            self.assertEqual(idx.resolve(kind="image", lookup_keys=["msgid:1001"]), img1_fp)
+
+            # 2) 690+ 字节 imunion TEXT 长链 + msgid:1002:1 命中 _HD 原图，且不误注册 msgid:1002
+            self.assertEqual(idx.resolve(kind="image", lookup_keys=[imunion_text_url]), img2_hd_fp)
+            self.assertEqual(idx.resolve(kind="image", lookup_keys=["msgid:1002:1"]), img2_hd_fp)
+            self.assertIsNone(idx.resolve(kind="image", lookup_keys=["msgid:1002"]))
+
+            # 3) 214 字节 306a... fileid BLOB 命中 Profile/Caches/Files 原文件
+            self.assertEqual(idx.resolve(kind="file", lookup_keys=[fileid_306a]), pdf_fp)
+
+            # 4) 共享 Downloads/ 隔离：未校验串号返回 None；精确 size + 内容 MD5 校验通过才返回
+            self.assertIsNone(idx.resolve(kind="image", lookup_keys=["shared_fake_key"]))
+            self.assertEqual(idx.resolve(kind="image", lookup_keys=["shared_ok_key"]), dl_ok_fp)
+
+            # 5) lookup_keys 本机路径优先采纳与安全拦截（白名单外/软链/kind 冲突/未校验共享 Downloads 一律拒绝）
+            self.assertEqual(idx.resolve(kind="image", lookup_keys=[img1_fp]), img1_fp)
+            self.assertIsNone(idx.resolve(kind="video", lookup_keys=[img1_fp]))
+            outside_img = os.path.join(tmp, "outside.jpg")
+            Path(outside_img).write_bytes(img1_bytes)
+            self.assertIsNone(idx.resolve(kind="image", lookup_keys=[outside_img]))
+            sym_img = os.path.join(cache_img_dir, "sym_escape.jpg")
+            os.symlink(outside_img, sym_img)
+            self.assertIsNone(idx.resolve(kind="image", lookup_keys=[sym_img]))
+            # 共享 Downloads 直接路径：缺少 size+MD5 校验拒绝，提供精确 size+MD5 通过
+            self.assertIsNone(idx.resolve(kind="image", lookup_keys=[dl_ok_fp]))
+            self.assertEqual(
+                idx.resolve(size=len(dl_ok_bytes), hashes=[dl_ok_md5], kind="image", lookup_keys=[dl_ok_fp]),
+                dl_ok_fp,
+            )
