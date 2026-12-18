@@ -653,6 +653,129 @@ class WeComParserIssue71MediaAndExtraTest(unittest.TestCase):
         r_ex_voice_pb = wecom_parser.parse_message(16, b"\x08\x01", raw_extra=extra_voice_pb)
         self.assertIn("来自PB扩展字段的语音转文字", r_ex_voice_pb["text"])
 
+    def test_long_lookup_key_real_video_pb_and_voice_duration_multi_extra(self) -> None:
+        # 1) 超 512 字节非 URL 查找键不截断
+        long_fileid = "306a02010004633061" + ("AbCdEf0123456789" * 45)
+        self.assertGreater(len(long_fileid), 512)
+        img_pb = _pb_str(2, long_fileid) + _pb_varint(4, 24576)
+        r_long = wecom_parser.parse_message(14, img_pb)
+        self.assertEqual(r_long["kind"], "image")
+        self.assertEqual(len(r_long["media_items"]), 1)
+        self.assertIn(long_fileid, r_long["media_items"][0]["lookup_keys"])
+
+        # 2) 真实 ct=23 视频 PB：f1 前导/移动端路径、f2 长 fileid、f3/f204 真实体积、f4 时长、f5/f6 宽高、f8 封面/f9 真视频 MD5、f202 macOS 容器路径
+        cover_md5 = "11111111111111111111111111111111"
+        video_md5 = "99999999999999999999999999999999"
+        mac_sandbox_path = (
+            "/Users/alice/Library/Containers/com.tencent.WeWorkMac/Data/"
+            "Documents/Profiles/ABCDEF0123456789ABCDEF0123456789/Caches/Videos/clip_real.mp4"
+        )
+        real_video_pb = (
+            _pb_str(1, "/storage/emulated/0/DCIM/WeixinWork/mmexport17000001.mp4")
+            + _pb_str(2, long_fileid)
+            + _pb_varint(3, 10838472)
+            + _pb_varint(4, 28)
+            + _pb_varint(5, 1920)
+            + _pb_varint(6, 1080)
+            + _pb_str(8, cover_md5)
+            + _pb_str(9, video_md5)
+            + _pb_str(202, mac_sandbox_path)
+            + _pb_varint(204, 10838472)
+        )
+        r_vid = wecom_parser.parse_message(23, real_video_pb)
+        self.assertEqual(r_vid["kind"], "video")
+        self.assertEqual(len(r_vid["media_items"]), 1)
+        vm = r_vid["media_items"][0]
+        self.assertEqual(vm["name"], "mmexport17000001.mp4")
+        self.assertEqual(vm["size"], 10838472)
+        self.assertEqual(vm["hashes"][0], video_md5)
+        self.assertIn(cover_md5, vm["hashes"])
+        self.assertIn(long_fileid, vm["lookup_keys"])
+        self.assertIn(mac_sandbox_path, vm["lookup_keys"])
+
+        # 仅含 f204（无 f3）与前导斜杠文件名 /video_xxx.mp4，且 f5=1920 不被误当 size
+        vid_f204_pb = (
+            _pb_str(1, "/video_only_f204.mp4")
+            + _pb_varint(4, 12)
+            + _pb_varint(5, 1920)
+            + _pb_varint(6, 1080)
+            + _pb_str(9, video_md5)
+            + _pb_varint(204, 524288)
+        )
+        r_v204 = wecom_parser.parse_message(23, vid_f204_pb)
+        self.assertEqual(r_v204["media_items"][0]["name"], "video_only_f204.mp4")
+        self.assertEqual(r_v204["media_items"][0]["size"], 524288)
+
+        # 无 f3/f204 时，f5=1920 像素宽度不得被误取为视频字节大小
+        vid_no_size_pb = (
+            _pb_str(1, "/video_no_size.mp4")
+            + _pb_varint(4, 9)
+            + _pb_varint(5, 1920)
+            + _pb_varint(6, 1080)
+            + _pb_str(9, video_md5)
+        )
+        r_vns = wecom_parser.parse_message(23, vid_no_size_pb)
+        self.assertEqual(r_vns["media_items"][0]["size"], 0)
+
+        # 沙盒路径与前导斜杠媒体路径绝不作为聊天正文噪声输出
+        self.assertTrue(wecom_parser._is_sandbox_path(mac_sandbox_path))
+        self.assertTrue(wecom_parser._is_sandbox_path("/storage/emulated/0/DCIM/WeixinWork/mmexport1.mp4"))
+        self.assertTrue(wecom_parser._is_sandbox_path("/video_xxx.mp4"))
+        self.assertEqual(wecom_parser._deep_pb_strings(_pb_str(1, mac_sandbox_path)), [])
+
+        # 3) 真实 ct=16 语音时长 f7 与多列 raw_extra 合并去重
+        voice_pb = _pb_varint(7, 6) + _pb_str(10, "a" * 32)
+        r_v_only = wecom_parser.parse_message(16, voice_pb)
+        self.assertEqual(r_v_only["kind"], "voice")
+        self.assertEqual(r_v_only["text"], "[语音 6″]")
+
+        r_v_multi = wecom_parser.parse_message(
+            16,
+            voice_pb,
+            raw_extra=(
+                json.dumps({"file_md5": "b" * 32}),
+                _pb_str(1, "今天下午三点评审"),
+                "今天下午三点评审",
+            ),
+        )
+        self.assertEqual(r_v_multi["text"], "[语音 6″]\n今天下午三点评审")
+        self.assertIn("b" * 32, r_v_multi["media_items"][0]["hashes"])
+
+        # 非法时长（0 或 >86400）回退为无时长 [语音]
+        self.assertEqual(wecom_parser.parse_message(16, _pb_varint(7, 999999))["text"], "[语音]")
+
+        # 4) 合并转发顶层子项记录原始 file_index 且语音子项提取时长
+        sub0 = _make_forward_sub(
+            1700000200,
+            14,
+            sender="甲",
+            media_blob=_make_media_pb(name="later.jpg", size=2048, md5_hex="c" * 32),
+        )
+        sub1 = _make_forward_sub(
+            1700000100,
+            14,
+            sender="乙",
+            media_blob=_make_media_pb(name="earlier.jpg", size=4096, md5_hex="d" * 32),
+        )
+        sub2 = _make_forward_sub(
+            1700000300,
+            16,
+            sender="丙",
+            media_blob=_pb_varint(7, 14) + _pb_str(10, "e" * 32),
+        )
+        fwd_res = wecom_parser.parse_message(4, _make_forward_card("项目讨论", [sub0, sub1, sub2]))
+        self.assertEqual(fwd_res["kind"], "record")
+        items = fwd_res["record"]["items"]
+        self.assertEqual(len(items), 3)
+        # 按时间排序后 sub1 在前、sub0 在后，但各自保留原始 file_index
+        self.assertEqual(items[0]["title"], "earlier.jpg")
+        self.assertEqual(items[0]["media_meta"]["file_index"], 1)
+        self.assertEqual(items[1]["title"], "later.jpg")
+        self.assertEqual(items[1]["media_meta"]["file_index"], 0)
+        self.assertEqual(items[2]["kind"], "voice")
+        self.assertEqual(items[2]["text"], "[语音 14″]")
+        self.assertEqual(items[2]["media_meta"]["file_index"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3747,3 +3747,327 @@ class WeComBuilderDedupAndHealTest(unittest.TestCase):
                 idx.resolve(size=len(dl_ok_bytes), hashes=[dl_ok_md5], kind="image", lookup_keys=[dl_ok_fp]),
                 dl_ok_fp,
             )
+
+    def test_issue75_video_f202_msgid_bridge_voice_heal_and_corp_name(self) -> None:
+        """Issue #75 端到端回归：f202 白名单/越界校验、file_table4 msgid 桥接与子图自愈、三附加列语音时长/转文字自愈、meta['corp_name'] 落盘。"""
+        import base64
+
+        def _enc_varint(v: int) -> bytes:
+            out = bytearray()
+            while True:
+                b = v & 0x7F
+                v >>= 7
+                if v:
+                    out.append(b | 0x80)
+                else:
+                    out.append(b)
+                    break
+            return bytes(out)
+
+        def _pb_varint(fno: int, val: int) -> bytes:
+            return _enc_varint((fno << 3) | 0) + _enc_varint(val)
+
+        def _pb_bytes(fno: int, data: bytes) -> bytes:
+            return _enc_varint((fno << 3) | 2) + _enc_varint(len(data)) + data
+
+        def _pb_str(fno: int, s: str) -> bytes:
+            return _pb_bytes(fno, s.encode("utf-8"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            container = os.path.join(tmp, "Library", "Containers", "com.tencent.WeWorkMac", "Data")
+            vid = "1688850000007501"
+            pid = "1234567890ABCDEF1234567890ABCDEF"
+            data_root = os.path.join(container, "Library", "Application Support", "WXWork", "Data", vid)
+            profile_dir = os.path.join(container, "Documents", "Profiles", pid)
+            cache_img_dir = os.path.join(profile_dir, "Caches", "Images", "2026-12")
+            cache_vid_dir = os.path.join(profile_dir, "Caches", "Videos", "2026-12")
+            dec_dir = os.path.join(tmp, "decrypted")
+            dec_data_dir = os.path.join(dec_dir, "data")
+            out_dir = os.path.join(tmp, "out")
+            for d in (data_root, cache_img_dir, cache_vid_dir, dec_data_dir, out_dir):
+                os.makedirs(d, exist_ok=True)
+
+            # 写入 io_data.json 含 corp_info
+            corp_pb = _pb_str(1, "星辰科技有限公司")
+            Path(os.path.join(profile_dir, "io_data.json")).write_text(
+                json.dumps({"corp_info": base64.b64encode(corp_pb).decode("ascii")}),
+                encoding="utf-8",
+            )
+
+            # 合成媒体文件
+            mp4_allowed_bytes = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2" + b"V" * 6000
+            mp4_allowed_fp = os.path.join(cache_vid_dir, "allowed_clip.mp4")
+            Path(mp4_allowed_fp).write_bytes(mp4_allowed_bytes)
+
+            mp4_outside_bytes = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2" + b"O" * 6500
+            mp4_outside_fp = os.path.join(tmp, "outside_clip.mp4")
+            Path(mp4_outside_fp).write_bytes(mp4_outside_bytes)
+
+            img_top_bytes = b"\xff\xd8\xff\xe0" + b"T" * 5000
+            img_top_md5 = hashlib.md5(img_top_bytes).hexdigest()
+            img_top_fp = os.path.join(cache_img_dir, "top_no_ext")
+            Path(img_top_fp).write_bytes(img_top_bytes)
+
+            fwd_img0_bytes = b"\xff\xd8\xff\xe0" + b"0" * 5100
+            fwd_img0_md5 = hashlib.md5(fwd_img0_bytes).hexdigest()
+            Path(os.path.join(cache_img_dir, "fwd_img0")).write_bytes(fwd_img0_bytes)
+
+            fwd_img1_bytes = b"\xff\xd8\xff\xe0" + b"1" * 5200
+            fwd_img1_md5 = hashlib.md5(fwd_img1_bytes).hexdigest()
+            Path(os.path.join(cache_img_dir, "fwd_img1")).write_bytes(fwd_img1_bytes)
+
+            # 合成 file.db (file_table4) 桥接顶层图片 (msgid=501, file_index=0) 与合并转发子图 (msgid=502, file_index=0/1)
+            file_db = os.path.join(dec_data_dir, "file.db")
+            fcon = sqlite3.connect(file_db)
+            fcon.execute(
+                "CREATE TABLE file_table4 ("
+                "message_id INTEGER, file_index INTEGER, name TEXT, size INTEGER, md5 BLOB)"
+            )
+            fcon.execute(
+                "INSERT INTO file_table4 VALUES (?,?,?,?,?)",
+                (501, 0, "top_photo.jpg", len(img_top_bytes), img_top_md5.encode("ascii")),
+            )
+            fcon.execute(
+                "INSERT INTO file_table4 VALUES (?,?,?,?,?)",
+                (502, 0, "fwd_zero.jpg", len(fwd_img0_bytes), fwd_img0_md5.encode("ascii")),
+            )
+            fcon.execute(
+                "INSERT INTO file_table4 VALUES (?,?,?,?,?)",
+                (502, 1, "fwd_one.jpg", len(fwd_img1_bytes), fwd_img1_md5.encode("ascii")),
+            )
+            fcon.commit()
+            fcon.close()
+
+            # 合成 message.db（含三附加列：extra_content、local_extra_content、local_extra_content_translate_info）
+            msg_db = os.path.join(dec_data_dir, "message.db")
+            mcon = sqlite3.connect(msg_db)
+            mcon.execute(
+                "CREATE TABLE message_table ("
+                "message_id INTEGER, server_id INTEGER, conversation_id TEXT, sender_id TEXT,"
+                " send_time INTEGER, content_type INTEGER, content BLOB,"
+                " extra_content BLOB, local_extra_content BLOB, local_extra_content_translate_info BLOB)"
+            )
+            # msg 501: 顶层图片（消息体不含 md5/size，仅靠 file_table4 msgid:501:0 桥接找回）
+            img_top_pb = _pb_str(2, "306a_long_img_key_" + ("x" * 600))
+            mcon.execute(
+                "INSERT INTO message_table VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (501, 9501, "conv_75", "peer_1", 1700001001, 14, img_top_pb, None, None, None),
+            )
+            # msg 502: 合并转发含 2 张子图，sub0 时间晚于 sub1（排序后位置对调，校验 file_index 不串图）
+            sub0 = (
+                _pb_varint(2, 1700001020)
+                + _pb_varint(5, 14)
+                + _pb_str(11, "甲")
+                + _pb_bytes(15, _pb_str(2, "306a_fwd_sub0_" + ("a" * 550)))
+            )
+            sub1 = (
+                _pb_varint(2, 1700001010)
+                + _pb_varint(5, 14)
+                + _pb_str(11, "乙")
+                + _pb_bytes(15, _pb_str(2, "306a_fwd_sub1_" + ("b" * 550)))
+            )
+            fwd_blob = _pb_bytes(1, sub0) + _pb_bytes(1, sub1) + _pb_str(2, "转发图片组")
+            mcon.execute(
+                "INSERT INTO message_table VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (502, 9502, "conv_75", "peer_1", 1700001002, 4, fwd_blob, None, None, None),
+            )
+            # msg 503: 真实 ct=23 视频（f202 指向合法容器白名单路径）
+            vid_ok_pb = (
+                _pb_str(1, "/video_allowed.mp4")
+                + _pb_varint(4, 10)
+                + _pb_varint(5, 720)
+                + _pb_varint(6, 1280)
+                + _pb_str(202, mp4_allowed_fp)
+            )
+            mcon.execute(
+                "INSERT INTO message_table VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (503, 9503, "conv_75", "peer_1", 1700001003, 23, vid_ok_pb, None, None, None),
+            )
+            # msg 504: 真实 ct=23 视频（f202 指向白名单外越界路径，必须拒绝）
+            vid_bad_pb = (
+                _pb_str(1, "/video_outside.mp4")
+                + _pb_varint(4, 10)
+                + _pb_str(202, mp4_outside_fp)
+            )
+            mcon.execute(
+                "INSERT INTO message_table VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (504, 9504, "conv_75", "peer_1", 1700001004, 23, vid_bad_pb, None, None, None),
+            )
+            # msg 505: 语音 ct=16（f7=8 秒，转文字在第三列 local_extra_content_translate_info）
+            voice_pb = _pb_varint(7, 8) + _pb_str(10, "f" * 32)
+            mcon.execute(
+                "INSERT INTO message_table VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (
+                    505, 9505, "conv_75", "peer_1", 1700001005, 16, voice_pb,
+                    b"", None, _pb_str(1, "请把合同发到邮箱"),
+                ),
+            )
+            mcon.commit()
+            mcon.close()
+
+            acc = WeComAccount(
+                vid=vid,
+                container=container,
+                data_root=data_root,
+                profile_id=pid,
+                profile_dir=profile_dir,
+            )
+            archive_db = os.path.join(out_dir, "archive.db")
+
+            # 预先写入存量脏/缺记录，验证原地自愈闭环
+            from wxarchive import archive as archive_mod
+
+            pre_con = sqlite3.connect(archive_db)
+            pre_con.executescript(archive_mod.SCHEMA)
+            # 1) 存量普通图片缺失 media_path
+            pre_con.execute(
+                "INSERT INTO messages(uid, talker, talker_name, sender, sender_name, is_self, ts,"
+                " local_type, kind, text, url, quoted, media_path, media_kind, src_table, extra)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    "wecom:conv_75:svr:9501", "conv_75", "conv_75", "peer_1", "peer_1", 0, 1700001001,
+                    14, "image", "[图片]", "", "", "", "image", "data:message_table", "",
+                ),
+            )
+            # 2) 存量合并转发子图均缺 media_path
+            pre_rec = {
+                "title": "转发图片组",
+                "items": [
+                    {"sender": "乙", "time": "", "kind": "image", "title": "", "text": "[图片]", "url": ""},
+                    {"sender": "甲", "time": "", "kind": "image", "title": "", "text": "[图片]", "url": ""},
+                ],
+            }
+            pre_con.execute(
+                "INSERT INTO messages(uid, talker, talker_name, sender, sender_name, is_self, ts,"
+                " local_type, kind, text, url, quoted, media_path, media_kind, src_table, extra)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    "wecom:conv_75:svr:9502", "conv_75", "conv_75", "peer_1", "peer_1", 0, 1700001002,
+                    4, "record", "[聊天记录] 转发图片组", "", "", "", "", "data:message_table",
+                    json.dumps(pre_rec, ensure_ascii=False),
+                ),
+            )
+            # 3) 存量无时长 [语音]
+            pre_con.execute(
+                "INSERT INTO messages(uid, talker, talker_name, sender, sender_name, is_self, ts,"
+                " local_type, kind, text, url, quoted, media_path, media_kind, src_table, extra)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    "wecom:conv_75:svr:9505", "conv_75", "conv_75", "peer_1", "peer_1", 0, 1700001005,
+                    16, "voice", "[语音]", "", "", "", "", "data:message_table", "",
+                ),
+            )
+            for rid, uid_s, txt_s in pre_con.execute("SELECT rowid, uid, text FROM messages"):
+                pre_con.execute(
+                    "INSERT INTO msg_fts(rowid, text, talker_name, uid) VALUES(?,?,?,?)",
+                    (rid, txt_s, "conv_75", uid_s),
+                )
+            pre_con.commit()
+            pre_con.close()
+
+            with wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db) as b:
+                b.run()
+
+            vcon = sqlite3.connect(archive_db)
+            try:
+                rows = {
+                    r[0]: r[1:]
+                    for r in vcon.execute("SELECT uid, kind, text, media_path, extra FROM messages")
+                }
+                # 顶层图片自愈回填成功
+                img_mp = rows["wecom:conv_75:svr:9501"][2]
+                self.assertTrue(img_mp.startswith("media/"))
+                self.assertEqual(
+                    hashlib.md5(Path(os.path.join(out_dir, img_mp)).read_bytes()).hexdigest(),
+                    img_top_md5,
+                )
+
+                # 合并转发子图按 file_index 精准自愈不串图（items[0] 是 sub1 -> fwd_img1, items[1] 是 sub0 -> fwd_img0）
+                healed_rec = json.loads(rows["wecom:conv_75:svr:9502"][3])
+                mp_first = healed_rec["items"][0]["media_path"]
+                mp_second = healed_rec["items"][1]["media_path"]
+                self.assertEqual(
+                    hashlib.md5(Path(os.path.join(out_dir, mp_first)).read_bytes()).hexdigest(),
+                    fwd_img1_md5,
+                )
+                self.assertEqual(
+                    hashlib.md5(Path(os.path.join(out_dir, mp_second)).read_bytes()).hexdigest(),
+                    fwd_img0_md5,
+                )
+
+                # f202 白名单视频直取成功；越界路径被拒绝
+                vid_ok_mp = rows["wecom:conv_75:svr:9503"][2]
+                self.assertTrue(vid_ok_mp.startswith("media/") and vid_ok_mp.endswith(".mp4"))
+                self.assertEqual(
+                    Path(os.path.join(out_dir, vid_ok_mp)).read_bytes(),
+                    mp4_allowed_bytes,
+                )
+                self.assertEqual(rows["wecom:conv_75:svr:9504"][2], "")
+
+                # 存量无时长 [语音] 自愈升级为 [语音 8″] + 转文字，且 FTS5 可检索
+                self.assertEqual(rows["wecom:conv_75:svr:9505"][1], "[语音 8″]\n请把合同发到邮箱")
+                fts_hits = vcon.execute(
+                    "SELECT uid FROM msg_fts WHERE msg_fts MATCH '合同发'"
+                ).fetchall()
+                self.assertEqual([r[0] for r in fts_hits], ["wecom:conv_75:svr:9505"])
+
+                # meta['corp_name'] 写入来自 account.corp_name()
+                meta = dict(vcon.execute("SELECT k, v FROM meta"))
+                self.assertEqual(meta.get("corp_name"), "星辰科技有限公司")
+            finally:
+                vcon.close()
+
+            # 重跑一次且 io_data.json 缺失时，保留存量 meta['corp_name']，语音不重复拼接
+            os.unlink(os.path.join(profile_dir, "io_data.json"))
+            with wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db) as b2:
+                b2.run()
+            vcon2 = sqlite3.connect(archive_db)
+            try:
+                meta2 = dict(vcon2.execute("SELECT k, v FROM meta"))
+                self.assertEqual(meta2.get("corp_name"), "星辰科技有限公司")
+                vtxt = vcon2.execute(
+                    "SELECT text FROM messages WHERE uid='wecom:conv_75:svr:9505'"
+                ).fetchone()[0]
+                self.assertEqual(vtxt, "[语音 8″]\n请把合同发到邮箱")
+            finally:
+                vcon2.close()
+
+            # 兜底测试：无 corp_name() 方法的测试桩对象，从 decrypted/data/user.db 的 corp 业务表提取企业名
+            user_db = os.path.join(dec_data_dir, "user.db")
+            ucon = sqlite3.connect(user_db)
+            ucon.execute("CREATE TABLE corp_info_table (corp_id INTEGER, corp_name TEXT)")
+            ucon.execute("INSERT INTO corp_info_table VALUES (1970324999, '银河数据有限公司')")
+            ucon.commit()
+            ucon.close()
+
+            class _StubAccount:
+                def __init__(self, real_acc):
+                    self.vid = real_acc.vid
+                    self.profile_id = real_acc.profile_id
+                    self.container = real_acc.container
+                    self.data_root = real_acc.data_root
+                    self.profile_dir = real_acc.profile_dir
+                    self.cache_dir = real_acc.cache_dir
+                    self.emotion_dir = real_acc.emotion_dir
+
+                def is_me(self, s):
+                    return str(s) == self.vid
+
+                def conv_name_hints(self):
+                    return {}
+
+                def media_roots(self):
+                    return []
+
+                def cache_mapping_dbs(self):
+                    return []
+
+            archive_db_stub = os.path.join(out_dir, "archive_stub.db")
+            with wecom_builder.WeComBuilder(_StubAccount(acc), dec_dir, out_dir, archive_db_stub) as b3:
+                b3.run()
+            vcon3 = sqlite3.connect(archive_db_stub)
+            try:
+                meta3 = dict(vcon3.execute("SELECT k, v FROM meta"))
+                self.assertEqual(meta3.get("corp_name"), "银河数据有限公司")
+            finally:
+                vcon3.close()

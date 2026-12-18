@@ -27,6 +27,7 @@ from .. import media as media_mod
 from ..markdown import md_inline_code, md_safe_url, md_single_line
 from . import media as wecom_media
 from . import parser as wecom_parser
+from . import paths as wecom_paths
 from . import pb as wecom_pb
 
 _POS_INT_RE = re.compile(r"[1-9][0-9]*")
@@ -50,6 +51,42 @@ _VR_TEXT_COLS = frozenset({
     "translate", "asr_text", "asrtext", "voice_text", "voicetext",
     "result", "recognition", "msg_text",
 })
+
+
+_CORP_NAME_COL_CANDS = (
+    "corp_name", "corpname", "short_name", "shortname",
+    "full_name", "fullname", "company_name", "company",
+    "name", "display_name", "title",
+)
+_CORP_TABLE_MAX_ROWS = 200
+
+
+def _top_media_lookup_keys(svrid: str, msgid: str) -> Tuple[str, ...]:
+    keys: List[str] = []
+    if svrid:
+        keys.append(svrid)
+    if msgid:
+        keys.append(msgid)
+        keys.append("msgid:%s:0" % msgid)
+        keys.append("msgid:%s" % msgid)
+    return tuple(dict.fromkeys(keys))
+
+
+def _record_item_lookup_keys(
+    base_keys: Tuple[str, ...],
+    depth: int,
+    msgid: str,
+    meta: Any,
+    idx: int,
+) -> Tuple[str, ...]:
+    if depth != 0 or not msgid:
+        return base_keys
+    raw_fidx = meta.get("file_index", idx) if isinstance(meta, dict) else idx
+    fidx = raw_fidx if (isinstance(raw_fidx, int) and not isinstance(raw_fidx, bool) and raw_fidx >= 0) else idx
+    bridge_key = "msgid:%s:%d" % (msgid, fidx)
+    if bridge_key in base_keys:
+        return base_keys
+    return (*base_keys, bridge_key)
 
 
 def _is_playable_audio_file(path: str) -> bool:
@@ -795,6 +832,7 @@ class WeComBuilder:
         max_depth: int = 16,
         _seen: Optional[Set[int]] = None,
         extra_lookup_keys: Tuple[str, ...] = (),
+        msgid: str = "",
     ) -> None:
         if depth >= max_depth or not isinstance(rec, dict):
             return
@@ -827,11 +865,12 @@ class WeComBuilder:
             meta = it.pop("media_meta", None)
             if meta:
                 item_kind = str(it.get("kind") or meta.get("kind") or "")
+                item_extra_keys = _record_item_lookup_keys(extra_lookup_keys, depth, msgid, meta, idx)
                 rel_p, _src = self._save_media_meta(
                     "%s_r%s" % (_uid_tag(uid), idx_key),
                     meta,
                     ts,
-                    extra_lookup_keys=extra_lookup_keys,
+                    extra_lookup_keys=item_extra_keys,
                     forced_kind=item_kind,
                 )
                 if rel_p:
@@ -851,6 +890,7 @@ class WeComBuilder:
         max_depth: int = 16,
         _seen: Optional[Set[Tuple[int, int]]] = None,
         extra_lookup_keys: Tuple[str, ...] = (),
+        msgid: str = "",
     ) -> None:
         """存量合并转发自愈：保留健康旧子项媒体、回填缺失媒体、升级高清图片、纠偏视频首帧污染并清洗内部 CDN URL。"""
         if depth >= max_depth or not isinstance(new_rec, dict):
@@ -892,6 +932,7 @@ class WeComBuilder:
 
             meta = new_it.pop("media_meta", None)
             item_kind = str(new_it.get("kind") or (meta.get("kind") if isinstance(meta, dict) else "") or "")
+            item_extra_keys = _record_item_lookup_keys(extra_lookup_keys, depth, msgid, meta, idx)
             old_mp = str(old_it.get("media_path") or "").strip() if same_kind else ""
             old_safe = bool(old_mp and self._is_safe_archive_media(old_mp))
             if item_kind == "video":
@@ -909,7 +950,7 @@ class WeComBuilder:
                         "%s_r%s" % (_uid_tag(uid), idx_key),
                         meta,
                         ts,
-                        extra_lookup_keys=extra_lookup_keys,
+                        extra_lookup_keys=item_extra_keys,
                         forced_kind=item_kind,
                     )
                     if rel_p:
@@ -918,7 +959,7 @@ class WeComBuilder:
             else:
                 if item_kind == "image" and isinstance(meta, dict):
                     cand_src = self._resolve_media_source(
-                        meta, ts, extra_lookup_keys=extra_lookup_keys, forced_kind="image"
+                        meta, ts, extra_lookup_keys=item_extra_keys, forced_kind="image"
                     )
                     if cand_src and self._is_better_image(cand_src, old_mp):
                         rel_p, _src = self._copy_resolved_media(
@@ -1031,19 +1072,22 @@ class WeComBuilder:
 
         is_self = 1 if self.account.is_me(sender_id) else 0
         sname = self._display_sender(sender_id)
-        extra_keys = tuple(k for k in (svrid, msgid) if k)
+        record_extra_keys = tuple(k for k in (svrid, msgid) if k)
+        top_extra_keys = _top_media_lookup_keys(svrid, msgid)
 
         is_required_media = info["kind"] in _REQUIRED_MEDIA_KINDS
         media_path, media_src = "", ""
         extra_json = ""
         if info["kind"] == "record" and info.get("record"):
-            self._resolve_record_tree_media(uid, ts, info["record"], extra_lookup_keys=extra_keys)
+            self._resolve_record_tree_media(
+                uid, ts, info["record"], extra_lookup_keys=record_extra_keys, msgid=msgid
+            )
             extra_json = json.dumps(info["record"], ensure_ascii=False)
         elif info.get("media_items"):
             forced_kind = "image" if info["kind"] == "emoji" else info["kind"]
             for m_item in info["media_items"]:
                 mp, ms = self._save_media_meta(
-                    _uid_tag(uid), m_item, ts, extra_lookup_keys=extra_keys, forced_kind=forced_kind
+                    _uid_tag(uid), m_item, ts, extra_lookup_keys=top_extra_keys, forced_kind=forced_kind
                 )
                 if mp:
                     media_path, media_src = mp, ms
@@ -1196,7 +1240,24 @@ class WeComBuilder:
                     msgid_c = _pick_col(tcols, ("message_id", "msg_id", "msgid", "local_id", "id"))
                     svrid_c = _pick_col(tcols, ("server_id", "svrid", "remote_id"))
                     ctype_c = _pick_col(tcols, ("content_type", "msg_type", "message_type", "type"))
-                    extra_c = _pick_col(tcols, ("extra_content", "local_extra_content", "extra"))
+                    low_cols = {c.lower(): c for c in tcols}
+                    extra_cols: List[str] = []
+                    for cand in (
+                        "extra_content",
+                        "local_extra_content",
+                        "local_extra_content_translate_info",
+                        "extra",
+                    ):
+                        orig = low_cols.get(cand)
+                        if orig and orig not in extra_cols:
+                            extra_cols.append(orig)
+                    if not extra_cols:
+                        fb_extra = _pick_col(
+                            tcols,
+                            ("extra_content", "local_extra_content", "local_extra_content_translate_info", "extra"),
+                        )
+                        if fb_extra:
+                            extra_cols.append(fb_extra)
                     tbl_tag = _table_tag(tbl)
 
                     select_cols = [
@@ -1208,8 +1269,9 @@ class WeComBuilder:
                         ("%s AS _msgid" % _quote_ident(msgid_c)) if msgid_c else "rowid AS _msgid",
                         ("%s AS _svrid" % _quote_ident(svrid_c)) if svrid_c else "'' AS _svrid",
                         ("%s AS _ctype" % _quote_ident(ctype_c)) if ctype_c else "0 AS _ctype",
-                        ("%s AS _extra" % _quote_ident(extra_c)) if extra_c else "NULL AS _extra",
                     ]
+                    for idx_e, ec in enumerate(extra_cols):
+                        select_cols.append("%s AS _extra_%d" % (_quote_ident(ec), idx_e))
                     query = "SELECT %s FROM %s ORDER BY %s ASC, rowid ASC" % (
                         ", ".join(select_cols), _quote_ident(tbl), _quote_ident(time_c)
                     )
@@ -1253,6 +1315,14 @@ class WeComBuilder:
                     svrid = _valid_server_id(row["_svrid"])
                     valid_msgid = _valid_server_id(row["_msgid"])
                     msgid_part = valid_msgid if valid_msgid else ("r%s" % row["_rowid"])
+                    extra_vals = tuple(
+                        row["_extra_%d" % idx_e]
+                        for idx_e in range(len(extra_cols))
+                        if row["_extra_%d" % idx_e] is not None
+                        and row["_extra_%d" % idx_e] != ""
+                        and row["_extra_%d" % idx_e] != b""
+                    )
+                    raw_extra: Any = extra_vals if extra_vals else None
 
                     uid = (
                         "wecom:%s:svr:%s" % (talker, svrid)
@@ -1273,7 +1343,7 @@ class WeComBuilder:
                             or target_uid in self._heal_candidate_uids
                         )
                         if source_tag == "prof" or need_heal:
-                            info = wecom_parser.parse_message(ctype, row["_content"], row["_extra"])
+                            info = wecom_parser.parse_message(ctype, row["_content"], raw_extra)
                             self._apply_voice_transcript(info, svrid=svrid, msgid=valid_msgid)
                             if source_tag == "prof":
                                 fp = _msg_fingerprint(
@@ -1295,7 +1365,7 @@ class WeComBuilder:
                             or existing_uid in self._heal_candidate_uids
                         )
                         if source_tag == "prof" or need_heal:
-                            info = wecom_parser.parse_message(ctype, row["_content"], row["_extra"])
+                            info = wecom_parser.parse_message(ctype, row["_content"], raw_extra)
                             self._apply_voice_transcript(info, svrid=svrid, msgid=valid_msgid)
                             if source_tag == "prof":
                                 fp = _msg_fingerprint(
@@ -1316,13 +1386,13 @@ class WeComBuilder:
                     if source_tag == "prof":
                         deferred_prof_rows.append((
                             tbl, talker, talker_name, sender_id, ts, ctype,
-                            svrid, uid, legacy_uid, row["_content"], row["_extra"], valid_msgid,
+                            svrid, uid, legacy_uid, row["_content"], raw_extra, valid_msgid,
                         ))
                         continue
 
                     added += self._process_new_or_upgrade_row(
                         source_tag, tbl, talker, talker_name, sender_id, ts, ctype,
-                        svrid, uid, row["_content"], row["_extra"], msgid=valid_msgid,
+                        svrid, uid, row["_content"], raw_extra, msgid=valid_msgid,
                     )
 
             # prof 第二阶段：确定性命中已扣完主库预算后，再对剩余行按指纹预算去重并入库
@@ -1425,7 +1495,8 @@ class WeComBuilder:
         old_extra = str(row[11] or "")
 
         kind = str(info.get("kind") or old_kind)
-        extra_keys = tuple(k for k in (svrid, msgid) if k)
+        record_extra_keys = tuple(k for k in (svrid, msgid) if k)
+        extra_keys = _top_media_lookup_keys(svrid, msgid)
 
         # 0) 清洗存量顶层内部 CDN 长链
         if old_url and wecom_parser._is_cdn_url(old_url):
@@ -1442,7 +1513,8 @@ class WeComBuilder:
                 except (TypeError, ValueError, RecursionError):
                     old_rec = None
             self._merge_record_media_heal(
-                target_uid, ts, info["record"], old_rec, extra_lookup_keys=extra_keys
+                target_uid, ts, info["record"], old_rec,
+                extra_lookup_keys=record_extra_keys, msgid=msgid,
             )
             new_extra = json.dumps(info["record"], ensure_ascii=False)
             if new_extra != old_extra:
@@ -1629,11 +1701,10 @@ class WeComBuilder:
                         self.cur.execute("UPDATE messages SET media_kind='' WHERE uid=?", (target_uid,))
                     self.cur.execute("DELETE FROM media WHERE uid=? OR id=?", (target_uid, target_uid))
 
-            # 语音转文字增量补全
+            # 语音时长与转文字增量补全
             new_text = str(info.get("text") or "").strip()
             if new_text and new_text != "[语音]":
-                trans_body = new_text[len("[语音]"):].strip() if new_text.startswith("[语音]") else new_text
-                merged_text = wecom_parser._merge_voice_transcript(old_text or "[语音]", trans_body)
+                merged_text = wecom_parser._merge_voice_text(old_text or "[语音]", new_text)
                 if merged_text != old_text:
                     self.cur.execute("UPDATE messages SET text=? WHERE uid=?", (merged_text, target_uid))
                     fts_text = merged_text + ("\n" + old_quoted if old_quoted else "")
@@ -2029,6 +2100,106 @@ class WeComBuilder:
                 (tk, sname, cnt, first_ts, last_ts),
             )
 
+    def _resolve_corp_name(self) -> str:
+        """优先从 account.corp_name() 获取企业名称，缺失时只读扫描 decrypted/data/user.db 中的 corp 业务表兜底。"""
+        corp_fn = getattr(self.account, "corp_name", None)
+        if callable(corp_fn):
+            try:
+                cand = str(corp_fn() or "").strip()
+            except Exception:  # noqa: BLE001
+                cand = ""
+            if cand:
+                return cand
+
+        u_db = os.path.join(self.dec, "data", "user.db")
+        if not media_mod._is_safe_regular_file(u_db, self.dec):
+            return ""
+        con = None
+        try:
+            uri = Path(u_db).resolve().as_uri() + "?mode=ro&immutable=1"
+            con = sqlite3.connect(uri, uri=True)
+            con.text_factory = lambda b: b.decode("utf-8", "replace")
+            master_rows = con.execute(
+                "SELECT name, sql FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        except (sqlite3.Error, OSError):
+            if con is not None:
+                try:
+                    con.close()
+                except sqlite3.Error:
+                    pass
+            return ""
+
+        try:
+            virtual_tables: Set[str] = set()
+            for name, sql in master_rows:
+                if isinstance(name, str) and isinstance(sql, str):
+                    if sql.lstrip().upper().startswith("CREATE VIRTUAL TABLE"):
+                        virtual_tables.add(name)
+
+            corp_tables: List[str] = []
+            for name, sql in master_rows:
+                if not isinstance(name, str) or not name or name.startswith("sqlite_"):
+                    continue
+                if name in virtual_tables:
+                    continue
+                if not isinstance(sql, str) or sql.lstrip().upper().startswith("CREATE VIRTUAL TABLE"):
+                    continue
+                if any(
+                    name.startswith(vt) and name[len(vt):] in _FTS_SHADOW_SUFFIXES
+                    for vt in virtual_tables
+                ):
+                    continue
+                if "corp" in name.lower():
+                    corp_tables.append(name)
+
+            for tbl in corp_tables:
+                try:
+                    tcols = _cols(con, tbl)
+                except (sqlite3.Error, ValueError):
+                    continue
+                low_map = {c.lower(): c for c in tcols}
+                picked_cols: List[str] = []
+                for cand_col in _CORP_NAME_COL_CANDS:
+                    orig = low_map.get(cand_col)
+                    if orig and orig not in picked_cols:
+                        picked_cols.append(orig)
+                for c in tcols:
+                    cl = c.lower()
+                    if c in picked_cols:
+                        continue
+                    if "name" in cl and not any(bad in cl for bad in ("id", "url", "logo", "icon", "avatar", "path", "file")):
+                        picked_cols.append(c)
+                if not picked_cols:
+                    continue
+                sel = ", ".join(_quote_ident(c) for c in picked_cols)
+                try:
+                    rows = con.execute(
+                        "SELECT %s FROM %s LIMIT ?" % (sel, _quote_ident(tbl)),
+                        (_CORP_TABLE_MAX_ROWS,),
+                    ).fetchall()
+                except (sqlite3.Error, ValueError):
+                    continue
+                for row in rows:
+                    for val in row:
+                        if val is None or isinstance(val, (int, float, bool)):
+                            continue
+                        raw_bytes = val.encode("utf-8", "replace") if isinstance(val, str) else bytes(val)
+                        cleaned = wecom_paths._clean_corp_name_candidate(raw_bytes, strict_non_noise=True)
+                        if (
+                            cleaned
+                            and cleaned.lower() not in ("null", "none")
+                            and not wecom_parser._is_noise_string(cleaned)
+                        ):
+                            return cleaned
+        finally:
+            if con is not None:
+                try:
+                    con.close()
+                except sqlite3.Error:
+                    pass
+        return ""
+
     def run(self) -> Dict[str, int]:
         data_msg = os.path.join(self.dec, "data", "message.db")
         prof_msg = os.path.join(self.dec, "profile", "Messages1", "Info.db")
@@ -2053,6 +2224,9 @@ class WeComBuilder:
             self.cur.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('platform', 'wecom')")
             self.cur.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('wxid', ?)", (self.account.vid,))
             self.cur.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('profile_id', ?)", (self.account.profile_id,))
+            corp_name = self._resolve_corp_name()
+            if corp_name:
+                self.cur.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('corp_name', ?)", (corp_name,))
             self.cur.execute(
                 "INSERT OR REPLACE INTO meta(k, v) VALUES('built_at', ?)",
                 (datetime.datetime.now().isoformat(timespec="seconds"),),
