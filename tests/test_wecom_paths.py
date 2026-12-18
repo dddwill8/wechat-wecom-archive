@@ -1,8 +1,10 @@
 """企业微信 paths.py 多账号 Profile 绑定、句柄安全与容器路径容错纯离线单测。"""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import sqlite3
 import struct
 import tempfile
 import unittest
@@ -425,6 +427,133 @@ class TestWeComPathsHardening(unittest.TestCase):
                     prefer_keys={vid1: "k1"},
                 )
             self.assertEqual(picked.vid, vid1)
+
+    def test_bind_profiles_multi_signal_recovery_and_media_roots_expansion(self) -> None:
+        """Issue #70 验收 1：CacheMapping 反推、MD5(vid)、复合键定界令牌、单剩余真实 Profile 兜底与零错绑；扩展 media_roots。"""
+        vid_cm = "1688856000000001"
+        vid_md5 = "1688856000000002"
+        vid_tok = "1688856000000003"
+        vid_fb = "1688856000000004"
+
+        pid_cm = "1" * 31 + "A"
+        pid_md5 = hashlib.md5(vid_md5.encode("utf-8")).hexdigest().upper()
+        pid_tok = "3" * 31 + "C"
+        pid_fb = "4" * 31 + "D"
+        pid_empty = "5" * 31 + "E"
+        pid_snap_only = "6" * 31 + "F"
+        pid_corrupt = "7" * 31 + "0"
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            wxdata = root / "Library" / "Application Support" / "WXWork" / "Data"
+            profs = root / "Documents" / "Profiles"
+
+            for v in (vid_cm, vid_md5, vid_tok, vid_fb):
+                _make_vid_account_dir(root, v)
+
+            # 1) CacheMapping 路径反推绑定 pid_cm（同时放一个软链 .db 指向外部，确保被安全跳过）
+            p_cm = _make_profile_dir(root, pid_cm)
+            (p_cm / "Caches").mkdir(parents=True, exist_ok=True)
+            cm_dir = wxdata / vid_cm / "CacheMapping"
+            cm_dir.mkdir(parents=True, exist_ok=True)
+            con = sqlite3.connect(str(cm_dir / "map.db"))
+            con.execute("CREATE TABLE mapping(key TEXT, file_name TEXT, file_md5 TEXT)")
+            con.execute(
+                "INSERT INTO mapping VALUES(?, ?, ?)",
+                ("k1", f"/Users/demo/Documents/Profiles/{pid_cm.lower()}/Caches/Images/a.jpg", "a" * 32),
+            )
+            con.commit()
+            con.close()
+
+            # 软链 .db 试图污染 pid_empty，应被拒绝
+            ext_db = root / "ext_cm.db"
+            econ = sqlite3.connect(str(ext_db))
+            econ.execute("CREATE TABLE mapping(key TEXT, file_name TEXT, file_md5 TEXT)")
+            econ.execute(
+                "INSERT INTO mapping VALUES(?, ?, ?)",
+                ("k2", f"/Users/demo/Documents/Profiles/{pid_empty}/Caches/Images/b.jpg", "b" * 32),
+            )
+            econ.commit()
+            econ.close()
+            (wxdata / vid_fb / "CacheMapping").mkdir(parents=True, exist_ok=True)
+            os.symlink(ext_db, wxdata / vid_fb / "CacheMapping" / "sym.db")
+
+            # 2) MD5(vid) 目录名确定性绑定 pid_md5
+            _make_profile_dir(root, pid_md5)
+
+            # 3) 复合键定界数字令牌绑定 pid_tok
+            p_tok = _make_profile_dir(root, pid_tok)
+            (p_tok / "setting.json").write_text(
+                json.dumps({"session_key": f"prefix_{vid_tok}_suffix", "ts": 1700000000}),
+                encoding="utf-8",
+            )
+
+            # 4) 单剩余真实非空 Profile（含 Messages1/Info.db）兜底绑定 pid_fb
+            p_fb = _make_profile_dir(root, pid_fb)
+            (p_fb / "Messages1").mkdir(parents=True, exist_ok=True)
+            (p_fb / "Messages1" / "Info.db").write_bytes(b"info")
+
+            # 5) 空目录、纯 conv_snapshot、损坏 JSON 不干扰且绝不盲绑
+            _make_profile_dir(root, pid_empty)
+            p_snap = _make_profile_dir(root, pid_snap_only)
+            (p_snap / "conv_snapshot").write_bytes(b"snap")
+            p_bad = _make_profile_dir(root, pid_corrupt)
+            (p_bad / "Caches").mkdir(parents=True, exist_ok=True)
+            (p_bad / "setting.json").write_bytes(b'{"broken": ')
+
+            accts = {a.vid: a for a in wecom_paths.find_accounts(str(root))}
+            self.assertEqual(accts[vid_cm].profile_id, pid_cm)
+            self.assertEqual(accts[vid_md5].profile_id, pid_md5)
+            self.assertEqual(accts[vid_tok].profile_id, pid_tok)
+            self.assertEqual(accts[vid_fb].profile_id, pid_fb)
+
+            # 单独验证：仅含 Caches/ 的单剩余真实 Profile 也可兜底绑定
+            profs_caches_only = root / "profs_caches_only"
+            pc = profs_caches_only / ("9" * 32)
+            (pc / "Caches").mkdir(parents=True, exist_ok=True)
+            self.assertEqual(
+                wecom_paths._bind_profiles([vid_fb], str(profs_caches_only)),
+                {vid_fb: "9" * 32},
+            )
+
+            # 单独验证：长短 vid 前缀包含（无外部长 vid 结构化字段时）仍严格拒绝
+            vid_short = "168885123456"
+            vid_long = "1688851234567890"
+            profs_prefix = root / "profs_prefix"
+            pp = profs_prefix / ("8" * 32)
+            pp.mkdir(parents=True, exist_ok=True)
+            (pp / "setting.json").write_text(
+                json.dumps({"compound": f"user_{vid_long}_tag"}),
+                encoding="utf-8",
+            )
+            self.assertEqual(wecom_paths._bind_profiles([vid_short], str(profs_prefix)), {})
+
+            # 单独验证：MD5(vid) 目录若 JSON 明确指向另一 vid 则拒绝错绑
+            profs_md5_conflict = root / "profs_md5_conflict"
+            pmc = profs_md5_conflict / pid_md5
+            pmc.mkdir(parents=True, exist_ok=True)
+            (pmc / "setting.json").write_text(
+                json.dumps({"vid": vid_cm}),
+                encoding="utf-8",
+            )
+            self.assertEqual(wecom_paths._bind_profiles([vid_md5], str(profs_md5_conflict)), {})
+
+            # 验证 WeComAccount.media_roots() 覆盖 Caches 整树与 WXWork/Data/<vid> 常规附件目录，排除 Data/Backup/CacheMapping
+            data_root = wxdata / vid_cm
+            for d in ("Cache", "Video", "Files", "Voice", "Attachment", "Temp", "Backup"):
+                (data_root / d).mkdir(parents=True, exist_ok=True)
+            roots_map = dict(accts[vid_cm].media_roots())
+            self.assertIn(str(p_cm / "Caches"), roots_map)
+            self.assertIn(str(data_root / "Cache"), roots_map)
+            self.assertEqual(roots_map[str(data_root / "Cache")], "file")
+            self.assertEqual(roots_map[str(data_root / "Video")], "video")
+            self.assertEqual(roots_map[str(data_root / "Files")], "file")
+            self.assertEqual(roots_map[str(data_root / "Voice")], "voice")
+            self.assertEqual(roots_map[str(data_root / "Attachment")], "file")
+            self.assertEqual(roots_map[str(data_root / "Temp")], "file")
+            self.assertNotIn(str(data_root / "Data"), roots_map)
+            self.assertNotIn(str(data_root / "Backup"), roots_map)
+            self.assertNotIn(str(data_root / "CacheMapping"), roots_map)
 
 
 if __name__ == "__main__":
