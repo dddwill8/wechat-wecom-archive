@@ -885,6 +885,123 @@ console.log('HARDEN_JSON:' + JSON.stringify(cliSamples));
                 self.assertEqual(args.date_to or "", sample["to"])
                 self.assertEqual(args.keyword or "", sample["kw"])
 
+    def test_wecom_viewer_corp_name_title_and_stat_rendering(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            db_with = tmp_dir / "wecom_with_corp.db"
+            db_without = tmp_dir / "wecom_without_corp.db"
+            html_with = tmp_dir / "with_corp.html"
+            html_without = tmp_dir / "without_corp.html"
+
+            for db_path, corp_val in (
+                (db_with, "\x1b[31m星辰</script>\n科技"),
+                (db_without, None),
+            ):
+                _create_archive_db(db_path, with_media_status=True)
+                con = sqlite3.connect(str(db_path))
+                con.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('platform', 'wecom')")
+                con.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('wxid', '1688850099998888')")
+                if corp_val is not None:
+                    con.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('corp_name', ?)", (corp_val,))
+                con.execute(
+                    "insert into sessions(talker,name,msg_count,first_ts,last_ts) values (?,?,?,?,?)",
+                    ("g1", "研发群", 2, 1700000000, 1700000100),
+                )
+                con.executemany(
+                    "insert into messages(uid,talker,talker_name,sender_name,is_self,ts,kind,text,url,media_path,quoted,extra) "
+                    "values (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    [
+                        ("u1", "g1", "研发群", "张三", 0, 1700000000, "text", "你好", "", "", "", ""),
+                        ("u2", "g1", "研发群", "李四", 1, 1700000100, "text", "收到", "", "", "", ""),
+                    ],
+                )
+                con.commit()
+                con.close()
+
+            data_with = viewer.collect(str(db_with), base_dir=str(tmp_dir))
+            self.assertEqual(data_with["corp_name"], "星辰</script>科技")
+            data_without = viewer.collect(str(db_without), base_dir=str(tmp_dir))
+            self.assertEqual(data_without["corp_name"], "")
+
+            viewer.build(str(db_with), str(html_with))
+            viewer.build(str(db_without), str(html_without))
+            text_with = html_with.read_text(encoding="utf-8")
+            text_without = html_without.read_text(encoding="utf-8")
+            self.assertNotIn("星辰</script>", text_with)
+            self.assertIn(r"\u003c/script>", text_with)
+            self.assertIn("wecomCorpName", text_with)
+
+            node_bin = shutil.which("node")
+            if node_bin:
+                def _run_init(html_content: str) -> dict:
+                    dm = re.search(
+                        r'<script id="payload" type="application/json">(.*?)</script>',
+                        html_content,
+                        re.S,
+                    )
+                    self.assertIsNotNone(dm)
+                    assert dm is not None
+                    scripts = re.findall(r"<script>(.*?)</script>", html_content, re.S)
+                    self.assertTrue(scripts)
+                    script = scripts[-1]
+                    js_runner = (
+                        "const RAW_DATA_TEXT = " + json.dumps(dm.group(1)) + ";\n"
+                        + r"""
+const elements = {};
+function makeEl(id){
+  if (!elements[id]){
+    elements[id] = {
+      id, textContent: id === 'payload' ? RAW_DATA_TEXT : '', innerHTML: '', value: '', style: {}, dataset: {},
+      children: [],
+      classList: { toggle(){}, add(){}, remove(){}, contains(){ return false; } },
+      addEventListener(){}, appendChild(c){ this.children.push(c); },
+      closest(){ return null; },
+    };
+  }
+  return elements[id];
+}
+const h1El = { textContent: '微信聊天归档' };
+global.document = {
+  title: '微信聊天归档',
+  body: { classList: { toggle(){} } },
+  getElementById: makeEl,
+  querySelector(sel){ return sel === 'header h1' ? h1El : makeEl(sel); },
+  querySelectorAll(){ return []; },
+  createElement(tag){ return { tag, className: '', innerHTML: '', textContent: '', dataset: {}, classList: { toggle(){} } }; },
+  addEventListener(){},
+};
+"""
+                        + script
+                        + r"""
+console.log('VIEWER_RES:' + JSON.stringify({
+  title: document.title,
+  h1: h1El.textContent,
+  stat: makeEl('stat').textContent,
+}));
+"""
+                    )
+                    proc = subprocess.run(
+                        [node_bin, "-e", js_runner],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(proc.returncode, 0, msg=proc.stderr + "\n" + proc.stdout)
+                    rm = re.search(r"VIEWER_RES:(\{.*\})", proc.stdout)
+                    self.assertIsNotNone(rm, msg=proc.stdout)
+                    assert rm is not None
+                    return json.loads(rm.group(1))
+
+                res_with = _run_init(text_with)
+                self.assertEqual(res_with["title"], "企业微信聊天归档 · 星辰</script>科技")
+                self.assertEqual(res_with["h1"], "企业微信聊天归档 · 星辰</script>科技")
+                self.assertEqual(res_with["stat"], "星辰</script>科技 · 账号 1688850099998888 · 2 条 · 1 个会话")
+
+                res_without = _run_init(text_without)
+                self.assertEqual(res_without["title"], "企业微信聊天归档 · 1688850099998888")
+                self.assertEqual(res_without["h1"], "企业微信聊天归档")
+                self.assertEqual(res_without["stat"], "账号 1688850099998888 · 2 条 · 1 个会话")
+
 
 if __name__ == "__main__":
     unittest.main()

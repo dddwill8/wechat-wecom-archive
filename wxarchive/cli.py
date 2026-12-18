@@ -439,6 +439,22 @@ def _wx_run(args) -> int:
 
 # ================================================================== 企业微信子命令
 
+def _wecom_corp_name(acc) -> str:
+    fn = getattr(acc, "corp_name", None)
+    if not callable(fn):
+        return ""
+    try:
+        return _clean_term_line(fn() or "")
+    except (OSError, ValueError):
+        return ""
+
+
+def _wecom_acc_label(acc) -> str:
+    vid = _clean_term_line(getattr(acc, "vid", ""))
+    cname = _wecom_corp_name(acc)
+    return "%s（%s）" % (vid, cname) if cname else vid
+
+
 def _wecom_merge_captured_keys(root_base: str, captured: dict) -> dict:
     keys = load_keys(root_base)
     now_str = time.strftime("%Y-%m-%d %H:%M:%S")
@@ -514,7 +530,9 @@ def _wecom_doctor(args) -> int:
                 if con is not None:
                     con.close()
 
-        print("  vid=%s%s%s" % (a.vid, active_tag, pick_tag))
+        corp_name = _wecom_corp_name(a)
+        corp_tag = "（%s）" % corp_name if corp_name else ""
+        print("  vid=%s%s%s%s" % (a.vid, corp_tag, active_tag, pick_tag))
         print("      Profile    %s（会话名快照 %d 个）" % (a.profile_id or "未绑定", len(a.conv_name_hints())))
         print("      消息库体积 %.2f MB · 最近活跃 %s" % (a.msg_storage_size() / 1e6, mtime_s))
         print("      密钥状态   %s" % key_status)
@@ -615,7 +633,7 @@ def _wecom_export(args) -> int:
     rc = 0
     any_ok = False
     for acc in accts:
-        print("== 归档导出企业账号 %s ==" % acc.vid)
+        print("== 归档导出企业账号 %s ==" % _wecom_acc_label(acc))
         adir = wecom_account_dir(root_base, acc.vid)
         if _wecom_export_one(acc, adir, args.max_media_mb, viewer_limit=args.viewer_limit) != 0:
             rc = 1
@@ -1093,31 +1111,32 @@ def _sync_wecom(
     fail_cnt = 0
     skip_cnt = 0
     for acc in accts:
+        acc_label = _wecom_acc_label(acc)
         if acc.vid not in keys:
-            print("账号 %s 未在 keys.json 中记录（未解锁），已跳过。" % _clean_term_line(acc.vid))
+            print("账号 %s 未在 keys.json 中记录（未解锁），已跳过。" % acc_label)
             skip_cnt += 1
             continue
         rec = keys.get(acc.vid)
         if not wecom_crypto.account_has_valid_key(acc, rec):
-            print("告警：企业微信账号 %s 缓存密钥失效或格式非法，已跳过。" % _clean_term_line(acc.vid))
+            print("告警：企业微信账号 %s 缓存密钥失效或格式非法，已跳过。" % acc_label)
             fail_cnt += 1
             continue
         try:
             adir = wecom_account_dir(wc_dir, acc.vid)
-            print("同步企业账号 %s…" % _clean_term_line(acc.vid))
+            print("同步企业账号 %s…" % acc_label)
             ok, failed = wecom_crypto.decrypt_account(acc, os.path.join(adir, "decrypted"), rec)
             print("  解密完成：%d 个成功，%d 个未解开" % (ok, len(failed)))
             if not ok:
-                print("告警：企业微信账号 %s 没有任何数据库成功解密。" % _clean_term_line(acc.vid))
+                print("告警：企业微信账号 %s 没有任何数据库成功解密。" % acc_label)
                 fail_cnt += 1
                 continue
             if _wecom_export_one(acc, adir, max_media_mb, viewer_limit=viewer_limit) != 0:
-                print("告警：企业微信账号 %s 归档导出失败。" % _clean_term_line(acc.vid))
+                print("告警：企业微信账号 %s 归档导出失败。" % acc_label)
                 fail_cnt += 1
                 continue
             ok_cnt += 1
         except (OSError, sqlite3.Error, ValueError, SystemExit) as exc:
-            print("告警：企业微信账号 %s 同步失败：%s" % (_clean_term_line(acc.vid), _clean_term_line(exc)))
+            print("告警：企业微信账号 %s 同步失败：%s" % (acc_label, _clean_term_line(exc)))
             fail_cnt += 1
 
     summary = "企业微信：成功 %d 个，失败 %d 个，未解锁跳过 %d 个" % (ok_cnt, fail_cnt, skip_cnt)

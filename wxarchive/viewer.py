@@ -9,6 +9,7 @@ from __future__ import annotations
 import datetime
 import json
 import os
+import re
 import sqlite3
 from typing import Dict
 from urllib.parse import quote
@@ -17,6 +18,14 @@ from . import archive as archive_mod
 from .media import normalize_ts
 
 MAX_MESSAGES = 0      # 0 表示导出全部消息；前端按会话/时间过滤并分批渲染
+_CTRL_ALL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def _clean_meta_text(val) -> str:
+    if val is None:
+        return ""
+    s = archive_mod.sanitize_terminal_text(str(val))
+    return _CTRL_ALL_RE.sub("", s).strip()
 
 
 def _fmt_ts(ts: int) -> str:
@@ -86,6 +95,7 @@ def collect(archive_db: str, limit: int = MAX_MESSAGES, base_dir: str = "") -> D
     return {
         "platform": meta.get("platform", "wechat"),
         "wxid": meta.get("wxid", ""),
+        "corp_name": _clean_meta_text(meta.get("corp_name", "")),
         "sessions": sessions,
         "messages": rows,
         "base_dir": base_dir,
@@ -1229,13 +1239,21 @@ document.addEventListener('keydown', e => {
 });
 
 document.getElementById('q').addEventListener('input', e=>{ kw = e.target.value.trim(); visibleCount = PAGE_SIZE; renderStream(); });
+const wecomCorpName = DATA.platform === 'wecom'
+  ? asText(DATA.corp_name).replace(/[\x00-\x1f\x7f-\x9f]/g, '').trim()
+  : '';
 if (DATA.platform === 'wecom'){
-  const titleText = '企业微信聊天归档' + (DATA.wxid ? (' · ' + DATA.wxid) : '');
+  const titleText = wecomCorpName
+    ? ('企业微信聊天归档 · ' + wecomCorpName)
+    : ('企业微信聊天归档' + (DATA.wxid ? (' · ' + DATA.wxid) : ''));
   document.title = titleText;
   const h1 = document.querySelector('header h1');
-  if (h1) h1.textContent = '企业微信聊天归档';
+  if (h1) h1.textContent = wecomCorpName ? ('企业微信聊天归档 · ' + wecomCorpName) : '企业微信聊天归档';
 }
-document.getElementById('stat').textContent = (DATA.wxid && DATA.platform === 'wecom' ? ('账号 ' + DATA.wxid + ' · ') : '') + (Array.isArray(DATA.messages) ? DATA.messages.length : 0) + ' 条 · ' + (Array.isArray(DATA.sessions) ? DATA.sessions.length : 0) + ' 个会话';
+const statPrefix = DATA.platform === 'wecom'
+  ? ((wecomCorpName ? (wecomCorpName + ' · ') : '') + (DATA.wxid ? ('账号 ' + DATA.wxid + ' · ') : ''))
+  : '';
+document.getElementById('stat').textContent = statPrefix + (Array.isArray(DATA.messages) ? DATA.messages.length : 0) + ' 条 · ' + (Array.isArray(DATA.sessions) ? DATA.sessions.length : 0) + ' 个会话';
 document.getElementById('foot').textContent = '生成于 ' + asText(DATA.generated) + ' · 数据仅存在于本机，请勿上传到公开渠道';
 renderSessions(); renderStream();
 </script>
