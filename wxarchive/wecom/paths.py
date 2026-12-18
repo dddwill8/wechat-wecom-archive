@@ -21,6 +21,8 @@ macOS 版企业微信的数据位于沙盒容器 ``~/Library/Containers/com.tenc
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import json
 import os
@@ -52,10 +54,23 @@ _PROFILE_PATH_RE = re.compile(
     re.IGNORECASE,
 )
 
-_PROFILE_JSON_MAX_BYTES = 4 * 1024 * 1024
-_JSON_MAX_NODES = 100_000
+_PROFILE_JSON_MAX_BYTES = 16 * 1024 * 1024
+_JSON_MAX_NODES = 500_000
 _CONV_SNAPSHOT_MAX_BYTES = 32 * 1024 * 1024
 _CACHE_MAPPING_SCAN_LIMIT = 200_000
+_CORP_INFO_SCAN_MAX_BYTES = 64 * 1024 * 1024
+_CORP_INFO_CHUNK_BYTES = 1024 * 1024
+_CORP_INFO_OVERLAP_BYTES = 20 * 1024
+_CORP_INFO_B64_RE = re.compile(rb'"corp_info"\s*:\s*"([A-Za-z0-9+/=_-]{4,16384})"')
+_EXPLICIT_VID_KEYS = frozenset({
+    "vid",
+    "current_vid",
+    "my_vid",
+    "self_vid",
+    "login_vid",
+    "account_vid",
+    "user_vid",
+})
 
 _EXTRA_DATA_MEDIA_DIRS: Tuple[Tuple[str, str], ...] = (
     ("File", "file"),
@@ -134,9 +149,10 @@ def _is_safe_dir(path: str) -> bool:
     return stat.S_ISDIR(st.st_mode)
 
 
-def _read_regular_bytes(path: str, max_bytes: int) -> Optional[bytes]:
+def _read_regular_bytes_checked(path: str, max_bytes: int) -> Tuple[str, Optional[bytes]]:
+    """安全只读常规文件（O_NOFOLLOW + O_NONBLOCK），区分 ok / too_large / invalid。"""
     if not path:
-        return None
+        return "invalid", None
     flags = (
         os.O_RDONLY
         | getattr(os, "O_NOFOLLOW", 0)
@@ -146,25 +162,33 @@ def _read_regular_bytes(path: str, max_bytes: int) -> Optional[bytes]:
     try:
         fd = os.open(path, flags)
     except OSError:
-        return None
+        return "invalid", None
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+        if not stat.S_ISREG(st.st_mode):
             os.close(fd)
-            return None
+            return "invalid", None
+        if st.st_size > max_bytes:
+            os.close(fd)
+            return "too_large", None
         with os.fdopen(fd, "rb") as f:
             fd = -1
             data = f.read(max_bytes + 1)
         if len(data) > max_bytes:
-            return None
-        return data
+            return "too_large", None
+        return "ok", data
     except OSError:
         if fd >= 0:
             try:
                 os.close(fd)
             except OSError:
                 pass
-        return None
+        return "invalid", None
+
+
+def _read_regular_bytes(path: str, max_bytes: int) -> Optional[bytes]:
+    status, data = _read_regular_bytes_checked(path, max_bytes)
+    return data if status == "ok" else None
 
 
 def _file_latest_mtime(path: str) -> float:
@@ -435,6 +459,10 @@ class WeComAccount:
     def conv_name_hints(self) -> Dict[str, str]:
         return _parse_conv_snapshot_hints(self.conv_snapshot_path)
 
+    def corp_name(self) -> str:
+        """纯离线从 Profile 的 io_data.json['corp_info'] 提取企业名称。"""
+        return _extract_profile_corp_name(self.profile_dir)
+
 
 def _extract_json_vids(obj: Any, max_nodes: int = _JSON_MAX_NODES) -> Optional[Set[str]]:
     """迭代遍历 JSON 对象，提取全部精确匹配 _VID_RE 的字符串、纯整数与字典键。"""
@@ -491,6 +519,186 @@ def _extract_json_token_hits(
     return found
 
 
+def _clean_corp_name_candidate(raw: Any, *, strict_non_noise: bool = False) -> str:
+    from . import pb
+
+    s = pb.decode_utf8(raw, min_len=1)
+    if s is None:
+        return ""
+    cleaned = "".join(ch for ch in s if ord(ch) >= 0x20 and ord(ch) != 0x7F).strip()
+    if not cleaned or len(cleaned) > 200:
+        return ""
+    if strict_non_noise:
+        if cleaned.isdigit():
+            return ""
+        if _HEX32_RE.match(cleaned):
+            return ""
+        low = cleaned.lower()
+        if low.startswith(("http://", "https://")):
+            return ""
+    return cleaned
+
+
+def _decode_corp_info_pb(b64_bytes: bytes) -> str:
+    b64_norm = b64_bytes.replace(b"-", b"+").replace(b"_", b"/")
+    rem = len(b64_norm) % 4
+    if rem == 1:
+        return ""
+    if rem:
+        b64_norm += b"=" * (4 - rem)
+    try:
+        raw_pb = base64.b64decode(b64_norm, validate=True)
+    except (binascii.Error, ValueError):
+        return ""
+    if not raw_pb:
+        return ""
+
+    from . import pb
+
+    fmap = pb.safe_fields_map(raw_pb)
+    if not fmap:
+        return ""
+    for val in fmap.get(1, ()):
+        name = _clean_corp_name_candidate(val, strict_non_noise=False)
+        if name:
+            return name
+    for fno in (2, 3):
+        for val in fmap.get(fno, ()):
+            name = _clean_corp_name_candidate(val, strict_non_noise=True)
+            if name:
+                return name
+    return ""
+
+
+def _extract_profile_corp_name(profile_dir: str) -> str:
+    """纯离线只读 Profile/io_data.json，定界流式提取 corp_info Base64 Protobuf 中的企业名称。"""
+    if not profile_dir or not _is_safe_dir(profile_dir):
+        return ""
+    io_path = os.path.join(profile_dir, "io_data.json")
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        fd = os.open(io_path, flags)
+    except OSError:
+        return ""
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+            os.close(fd)
+            return ""
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            scanned = 0
+            tail = b""
+            while scanned < _CORP_INFO_SCAN_MAX_BYTES:
+                to_read = min(_CORP_INFO_CHUNK_BYTES, _CORP_INFO_SCAN_MAX_BYTES - scanned)
+                chunk = f.read(to_read)
+                if not chunk:
+                    break
+                scanned += len(chunk)
+                buf = tail + chunk
+                for m in _CORP_INFO_B64_RE.finditer(buf):
+                    name = _decode_corp_info_pb(m.group(1))
+                    if name:
+                        return name
+                tail = buf[-_CORP_INFO_OVERLAP_BYTES:] if len(buf) > _CORP_INFO_OVERLAP_BYTES else buf
+        return ""
+    except OSError:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        return ""
+
+
+def _extract_explicit_json_vids(obj: Any, max_nodes: int = _JSON_MAX_NODES) -> Optional[Set[str]]:
+    """迭代遍历 JSON 对象，提取显式账号 vid 键（如 vid/current_vid）下的精确匹配数字。"""
+    found: Set[str] = set()
+    stack: List[Any] = [obj]
+    visited = 0
+    while stack:
+        visited += 1
+        if visited > max_nodes:
+            return None
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            for k, v in cur.items():
+                if isinstance(k, str) and k.strip().lower() in _EXPLICIT_VID_KEYS:
+                    if isinstance(v, str) and _VID_RE.match(v):
+                        found.add(v)
+                    elif isinstance(v, int) and not isinstance(v, bool):
+                        s = str(v)
+                        if _VID_RE.match(s):
+                            found.add(s)
+                stack.append(v)
+        elif isinstance(cur, list):
+            stack.extend(cur)
+    return found
+
+
+def _is_prefix_conflict_vid(tok: str, vid_set: Set[str], min_vid_len: int) -> bool:
+    if tok in vid_set:
+        return False
+    for v in vid_set:
+        if tok.startswith(v):
+            return True
+        if len(tok) >= min_vid_len and v.startswith(tok):
+            return True
+    return False
+
+
+def _analyze_single_profile_json(
+    fpath: str,
+    vid_set: Set[str],
+    vid_token_re: re.Pattern,
+    min_vid_len: int,
+) -> Tuple[Set[str], Set[str], Set[str], str]:
+    """独立解析单个 Profile JSON 文件，返回 (exact_hits, other_exact_vids, token_hits, status)。
+
+    status:
+      - "missing": 文件不存在
+      - "skipped": 文件超体积或超节点上限（仅跳过提取，不标记损坏）
+      - "corrupt": 软链/非常规文件/读取异常/UTF-8 解码失败/JSON 语法损坏
+      - "ok": 解析成功
+    """
+    if not os.path.lexists(fpath):
+        return set(), set(), set(), "missing"
+    status, raw = _read_regular_bytes_checked(fpath, _PROFILE_JSON_MAX_BYTES)
+    if status == "too_large":
+        return set(), set(), set(), "skipped"
+    if status != "ok" or raw is None:
+        return set(), set(), set(), "corrupt"
+    try:
+        text = raw.decode("utf-8-sig")
+        parsed = json.loads(text)
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return set(), set(), set(), "corrupt"
+
+    extracted = _extract_json_vids(parsed)
+    if extracted is None:
+        return set(), set(), set(), "skipped"
+    explicit_vids = _extract_explicit_json_vids(parsed)
+    if explicit_vids is None:
+        return set(), set(), set(), "skipped"
+    toks = _extract_json_token_hits(parsed, vid_token_re)
+    if toks is None:
+        return set(), set(), set(), "skipped"
+
+    exact_hits = extracted & vid_set
+    other_exact_vids = {
+        tok for tok in extracted
+        if _is_prefix_conflict_vid(tok, vid_set, min_vid_len)
+    }
+    other_exact_vids.update(tok for tok in explicit_vids if tok not in vid_set)
+    token_hits = toks & vid_set
+    return exact_hits, other_exact_vids, token_hits, "ok"
+
+
 @dataclass
 class _ProfileJsonSignals:
     exact_hits: Set[str]
@@ -505,7 +713,7 @@ def _analyze_profile_json(
     vid_token_re: re.Pattern,
     min_vid_len: int,
 ) -> _ProfileJsonSignals:
-    """分析 setting.json 与 io_data.json，返回结构化精确命中、外部长 vid、定界令牌命中与损坏标记。"""
+    """独立分析 setting.json 与 io_data.json，返回结构化精确命中、冲突 vid、定界令牌命中与损坏标记。"""
     exact_hits: Set[str] = set()
     other_exact_vids: Set[str] = set()
     token_hits: Set[str] = set()
@@ -513,35 +721,17 @@ def _analyze_profile_json(
 
     for fname in ("setting.json", "io_data.json"):
         fpath = os.path.join(profile_dir, fname)
-        if not os.path.lexists(fpath):
-            continue
-        if not _is_safe_regular_file(fpath):
-            has_corrupt_json = True
-            continue
-        raw = _read_regular_bytes(fpath, _PROFILE_JSON_MAX_BYTES)
-        if raw is None:
-            has_corrupt_json = True
-            continue
-        try:
-            text = raw.decode("utf-8-sig")
-            parsed = json.loads(text)
-        except (UnicodeDecodeError, ValueError, RecursionError):
-            has_corrupt_json = True
-            continue
-        extracted = _extract_json_vids(parsed)
-        if extracted is None:
-            has_corrupt_json = True
-            continue
-        exact_hits.update(extracted & vid_set)
-        other_exact_vids.update(
-            tok for tok in extracted
-            if tok not in vid_set and len(tok) >= min_vid_len
+        ex_h, other_h, tok_h, status = _analyze_single_profile_json(
+            fpath, vid_set, vid_token_re, min_vid_len
         )
-        toks = _extract_json_token_hits(parsed, vid_token_re)
-        if toks is None:
+        if status == "corrupt":
             has_corrupt_json = True
             continue
-        token_hits.update(toks & vid_set)
+        if status != "ok":
+            continue
+        exact_hits.update(ex_h)
+        other_exact_vids.update(other_h)
+        token_hits.update(tok_h)
 
     return _ProfileJsonSignals(
         exact_hits=exact_hits,
@@ -549,6 +739,47 @@ def _analyze_profile_json(
         token_hits=token_hits,
         has_corrupt_json=has_corrupt_json,
     )
+
+
+def _scan_conv_snapshot_owner_vids(
+    profile_dir: str,
+    vid_token_bytes_re: re.Pattern,
+) -> Set[str]:
+    """严格校验真实非空 Profile 的 conv_snapshot 头与顶层 Protobuf 后，按定界 ASCII 正则提取归属 vid。"""
+    if not _is_real_profile_dir(profile_dir):
+        return set()
+    snap_path = os.path.join(profile_dir, "conv_snapshot")
+    blob = _read_regular_bytes(snap_path, _CONV_SNAPSHOT_MAX_BYTES)
+    if blob is None or len(blob) < 40:
+        return set()
+    n = struct.unpack_from("<I", blob, 0)[0]
+    if n != 32:
+        return set()
+    hdr = blob[4:36]
+    try:
+        hdr_str = hdr.decode("ascii")
+    except UnicodeDecodeError:
+        return set()
+    if not _HEX32_RE.match(hdr_str):
+        return set()
+    off = 4 + n
+    if off + 4 > len(blob):
+        return set()
+    plen = struct.unpack_from("<I", blob, off)[0]
+    if plen <= 0 or off + 4 + plen != len(blob):
+        return set()
+    payload = blob[off + 4:]
+
+    from . import pb
+
+    try:
+        top_fields = pb.parse_fields(payload)
+    except ValueError:
+        return set()
+    if not top_fields:
+        return set()
+
+    return {m.decode("ascii") for m in vid_token_bytes_re.findall(payload)}
 
 
 def _profile_json_vid_hits(profile_dir: str, vid_set: Set[str]) -> Set[str]:
@@ -784,6 +1015,34 @@ def _bind_profiles(vids: List[str], profiles_root: str, wxdata_root: str = "") -
             elif len(sig.token_hits) > 1:
                 conflicted_profs.add(p)
         _commit_candidates(tier4_cands)
+
+    # 4.5) 真实非空且无损坏 JSON 的 Profile：校验合法 32 位 HEX 头 conv_snapshot 的定界 ASCII 归属 vid
+    if len(vid_to_prof) < len(vid_set):
+        vid_token_bytes_re = re.compile(
+            rb"(?<!\d)(?:"
+            + b"|".join(re.escape(v.encode("ascii")) for v in sorted_vids)
+            + rb")(?!\d)"
+        )
+        tier_snap_cands: Dict[str, List[str]] = {}
+        for p in profs:
+            if p in claimed_profs or p in conflicted_profs:
+                continue
+            sig = json_signals[p]
+            if sig.has_corrupt_json or sig.other_exact_vids:
+                continue
+            pdir = os.path.join(profiles_root, p)
+            if not _is_real_profile_dir(pdir):
+                continue
+            snap_hits = _scan_conv_snapshot_owner_vids(pdir, vid_token_bytes_re)
+            if len(snap_hits) == 1:
+                owner_vid = next(iter(snap_hits))
+                if owner_vid not in vid_to_prof:
+                    tier_snap_cands.setdefault(owner_vid, []).append(p)
+                else:
+                    claimed_profs.add(p)
+            elif len(snap_hits) > 1:
+                conflicted_profs.add(p)
+        _commit_candidates(tier_snap_cands)
 
     # 5) 单剩余账号 + 单剩余非空真实 Profile 兜底
     rem_vids = [v for v in vids if v not in vid_to_prof]

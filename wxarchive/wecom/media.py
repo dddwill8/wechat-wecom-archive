@@ -19,7 +19,7 @@ import re
 import sqlite3
 import stat
 import tempfile
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from wxarchive.media import _is_safe_regular_file
 
@@ -29,7 +29,19 @@ _URL_RE = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
 _SAFE_EXT_RE = re.compile(r"^\.[a-z0-9]{1,12}$")
 
 _FILE_DB_MAX_ROWS_PER_TABLE = 100_000
+_FILE_META_MAX_PER_KEY = 32
 _FTS_SHADOW_SUFFIXES = ("_content", "_segments", "_segdir", "_docsize", "_stat", "_data", "_idx", "_config")
+_FILE_DB_MD5_COLS = frozenset({"md5", "file_md5", "filemd5"})
+_FILE_DB_INFO_EXT_COLS = frozenset({"info_extension", "infoextension"})
+_FILE_DB_SIZE_COLS = frozenset({"size", "file_size", "filesize"})
+_FILE_DB_NAME_COLS = frozenset({"name", "file_name", "filename"})
+_FILE_DB_MSG_ID_COLS = frozenset({"message_id", "msg_id", "msgid"})
+_FILE_DB_FILE_INDEX_COLS = frozenset({"file_index", "fileindex"})
+_FILE_DB_META_KEY_COLS = frozenset({
+    "server_id", "serverid", "url", "download_url", "cdn_url",
+    "file_id", "fileid", "remote_id", "media_id", "object_id",
+    "cache_key", "file_key", "filekey",
+})
 _EXTRA_DATA_MEDIA_DIRS: Tuple[Tuple[str, str], ...] = (
     ("File", "file"),
     ("Files", "file"),
@@ -389,6 +401,65 @@ def _is_file_db_key_col(col_name: str) -> bool:
     return low.endswith(("_id", "fileid", "msgid", "serverid", "_key", "_url", "_md5", "_hash"))
 
 
+def _decode_cell_text(val: Any, max_len: int = 4096) -> str:
+    """将 SQLite TEXT/BLOB 列值安全解码为去首尾空白的 UTF-8 字符串。"""
+    if isinstance(val, str):
+        s = val.strip()
+        return s if s and len(s) <= max_len else ""
+    if isinstance(val, (bytes, bytearray)):
+        raw = bytes(val).rstrip(b"\x00")
+        if not raw or len(raw) > max_len or b"\x00" in raw:
+            return ""
+        try:
+            s = raw.decode("utf-8").strip()
+        except UnicodeDecodeError:
+            return ""
+        return s if s and len(s) <= max_len else ""
+    return ""
+
+
+def _parse_nonneg_int(val: Any) -> Optional[int]:
+    if isinstance(val, int) and not isinstance(val, bool):
+        return val if val >= 0 else None
+    if isinstance(val, str):
+        s = val.strip()
+        if s.isdigit():
+            return int(s)
+    return None
+
+
+def _extract_hex32_from_pb(raw: Any, depth: int = 0) -> List[str]:
+    """从 file.db info_extension Protobuf 中提取全部 32 位 hex（如 f2 缓存哈希、f8 文件 MD5）。"""
+    if depth > 2 or not isinstance(raw, (bytes, bytearray)) or not raw:
+        return []
+    from . import pb
+
+    fmap = pb.safe_fields_map(raw)
+    if not fmap:
+        return []
+    out: List[str] = []
+    seen: Set[str] = set()
+    for vals in fmap.values():
+        for v in vals:
+            if not isinstance(v, (bytes, bytearray)) or not v:
+                continue
+            txt = _decode_cell_text(v, max_len=4096)
+            if txt:
+                if "://" not in txt:
+                    for m in _HEX32_RE.findall(txt):
+                        ml = m.lower()
+                        if ml not in seen:
+                            seen.add(ml)
+                            out.append(ml)
+                continue
+            if depth < 2:
+                for sub_h in _extract_hex32_from_pb(v, depth + 1):
+                    if sub_h not in seen:
+                        seen.add(sub_h)
+                        out.append(sub_h)
+    return out
+
+
 def _infer_subpath_kind_hint(fp: str, root_dir: str, default_hint: str) -> str:
     """按文件相对扫描根的子路径各目录段名称动态细分 kind_hint。"""
     fallback = default_hint or "file"
@@ -481,6 +552,8 @@ class WeComMediaIndex:
         self._shared_paths: set = set()
         # canonical_fp -> prio
         self._path_prio: Dict[str, int] = {}
+        # lookup_key -> [(hashes_tuple, size, name), ...]  (file.db 无本地路径列的元数据桥接表)
+        self._file_meta_by_key: Dict[str, List[Tuple[Tuple[str, ...], int, str]]] = {}
         self.total_indexed = 0
 
         container = getattr(account, "container", "") or ""
@@ -726,6 +799,31 @@ class WeComMediaIndex:
                 extra_keys=tuple(extra_keys),
             )
 
+    def _register_file_meta(
+        self,
+        keys: List[str],
+        hashes: List[str],
+        size: int,
+        name: str,
+    ) -> None:
+        clean_hashes = tuple(dict.fromkeys(
+            h.lower() for h in hashes if isinstance(h, str) and _HEX32_FULL_RE.match(h)
+        ))
+        clean_size = size if isinstance(size, int) and size > 0 else 0
+        clean_name = _extract_last_segment(name) if name else ""
+        if not clean_hashes and clean_size <= 0 and not clean_name:
+            return
+        entry = (clean_hashes, clean_size, clean_name)
+        seen_k: Set[str] = set()
+        for raw_k in keys:
+            nk = _normalize_lookup_key(raw_k)
+            if not nk or nk in seen_k:
+                continue
+            seen_k.add(nk)
+            bucket = self._file_meta_by_key.setdefault(nk, [])
+            if entry not in bucket and len(bucket) < _FILE_META_MAX_PER_KEY:
+                bucket.append(entry)
+
     def _load_decrypted_file_db(
         self,
         decrypted_dir: str,
@@ -781,6 +879,14 @@ class WeComMediaIndex:
                         for d in (cur.description or ())
                     ]
                     key_col_flags = [_is_file_db_key_col(c) for c in col_names]
+                    md5_col_idxs = [i for i, c in enumerate(col_names) if c in _FILE_DB_MD5_COLS]
+                    info_ext_col_idxs = [i for i, c in enumerate(col_names) if c in _FILE_DB_INFO_EXT_COLS]
+                    size_col_idxs = [i for i, c in enumerate(col_names) if c in _FILE_DB_SIZE_COLS]
+                    name_col_idxs = [i for i, c in enumerate(col_names) if c in _FILE_DB_NAME_COLS]
+                    msg_id_col_idxs = [i for i, c in enumerate(col_names) if c in _FILE_DB_MSG_ID_COLS]
+                    file_index_col_idxs = [i for i, c in enumerate(col_names) if c in _FILE_DB_FILE_INDEX_COLS]
+                    meta_key_col_flags = [c in _FILE_DB_META_KEY_COLS for c in col_names]
+
                     while True:
                         batch = cur.fetchmany(2000)
                         if not batch:
@@ -789,56 +895,129 @@ class WeComMediaIndex:
                             row_paths: List[str] = []
                             path_col_idxs: Set[int] = set()
                             for idx_c, val in enumerate(row):
-                                if not isinstance(val, str):
-                                    continue
-                                s = val.strip()
-                                if not s or len(s) > 4096:
+                                s = _decode_cell_text(val, max_len=4096)
+                                if not s:
                                     continue
                                 if s.startswith("/") or s.startswith("~/"):
                                     cand_fp = os.path.expanduser(s)
                                     if self._classify_allowed_file_with_root(cand_fp) is not None:
                                         row_paths.append(cand_fp)
                                         path_col_idxs.add(idx_c)
-                            if not row_paths:
+
+                            if row_paths:
+                                row_hashes: List[str] = []
+                                row_keys: List[str] = []
+                                for idx_c, val in enumerate(row):
+                                    if idx_c in path_col_idxs or val is None:
+                                        continue
+                                    is_key_col = idx_c < len(key_col_flags) and key_col_flags[idx_c]
+                                    if idx_c in info_ext_col_idxs and isinstance(val, (bytes, bytearray)):
+                                        row_hashes.extend(_extract_hex32_from_pb(val))
+                                    s = _decode_cell_text(val, max_len=4096)
+                                    if s:
+                                        if "://" not in s:
+                                            for m in _HEX32_RE.findall(s):
+                                                row_hashes.append(m.lower())
+                                        if s.startswith(("http://", "https://")):
+                                            row_keys.append(s)
+                                        else:
+                                            for u in _URL_RE.findall(s):
+                                                row_keys.append(u)
+                                            if (
+                                                is_key_col
+                                                and not s.startswith(("/", "~/"))
+                                                and len(s) <= 4096
+                                                and s not in ("0", "-1")
+                                            ):
+                                                row_keys.append(s)
+                                    elif isinstance(val, int) and not isinstance(val, bool):
+                                        if is_key_col and val > 0:
+                                            row_keys.append(str(val))
+
+                                if not row_hashes and not row_keys:
+                                    continue
+                                for cand_fp in row_paths:
+                                    self._register_mapped_file(
+                                        cand_fp,
+                                        seen_inodes,
+                                        extra_hashes=tuple(row_hashes),
+                                        extra_keys=tuple(row_keys),
+                                    )
                                 continue
 
-                            row_hashes: List[str] = []
-                            row_keys: List[str] = []
+                            # 无本地路径列：构建 file.db 元数据桥接索引（如 file_table4）
+                            meta_hashes: List[str] = []
+                            for idx_c in md5_col_idxs:
+                                if idx_c < len(row):
+                                    s = _decode_cell_text(row[idx_c], max_len=256)
+                                    if s:
+                                        for m in _HEX32_RE.findall(s):
+                                            meta_hashes.append(m.lower())
+                            for idx_c in info_ext_col_idxs:
+                                if idx_c < len(row):
+                                    meta_hashes.extend(_extract_hex32_from_pb(row[idx_c]))
+
+                            meta_size = 0
+                            for idx_c in size_col_idxs:
+                                if idx_c < len(row):
+                                    parsed_sz = _parse_nonneg_int(row[idx_c])
+                                    if parsed_sz is not None and parsed_sz > 0:
+                                        meta_size = parsed_sz
+                                        break
+
+                            meta_name = ""
+                            for idx_c in name_col_idxs:
+                                if idx_c < len(row):
+                                    s = _decode_cell_text(row[idx_c], max_len=512)
+                                    if s:
+                                        seg = _extract_last_segment(s)
+                                        if seg:
+                                            meta_name = seg
+                                            break
+
+                            if not meta_hashes and meta_size <= 0 and not meta_name:
+                                continue
+
+                            meta_keys: List[str] = []
                             for idx_c, val in enumerate(row):
-                                if idx_c in path_col_idxs or val is None:
+                                if val is None or idx_c >= len(meta_key_col_flags) or not meta_key_col_flags[idx_c]:
                                     continue
-                                is_key_col = idx_c < len(key_col_flags) and key_col_flags[idx_c]
-                                if isinstance(val, str):
-                                    s = val.strip()
-                                    if not s or len(s) > 4096:
-                                        continue
-                                    for m in _HEX32_RE.findall(s):
-                                        row_hashes.append(m.lower())
+                                s = _decode_cell_text(val, max_len=4096)
+                                if s:
                                     if s.startswith(("http://", "https://")):
-                                        row_keys.append(s)
+                                        meta_keys.append(s)
                                     else:
                                         for u in _URL_RE.findall(s):
-                                            row_keys.append(u)
-                                        if (
-                                            is_key_col
-                                            and not s.startswith(("/", "~/"))
-                                            and len(s) <= 2048
-                                            and s not in ("0", "-1")
-                                        ):
-                                            row_keys.append(s)
+                                            meta_keys.append(u)
+                                        if not s.startswith(("/", "~/")) and s not in ("0", "-1"):
+                                            meta_keys.append(s)
                                 elif isinstance(val, int) and not isinstance(val, bool):
-                                    if is_key_col and val > 0:
-                                        row_keys.append(str(val))
+                                    if val > 0:
+                                        meta_keys.append(str(val))
 
-                            if not row_hashes and not row_keys:
-                                continue
-                            for cand_fp in row_paths:
-                                self._register_mapped_file(
-                                    cand_fp,
-                                    seen_inodes,
-                                    extra_hashes=tuple(row_hashes),
-                                    extra_keys=tuple(row_keys),
-                                )
+                            mid_val: Optional[int] = None
+                            for idx_c in msg_id_col_idxs:
+                                if idx_c < len(row):
+                                    parsed_mid = _parse_nonneg_int(row[idx_c])
+                                    if parsed_mid is not None and parsed_mid > 0:
+                                        mid_val = parsed_mid
+                                        break
+                            if mid_val is not None:
+                                fidx_val: Optional[int] = None
+                                for idx_c in file_index_col_idxs:
+                                    if idx_c < len(row):
+                                        parsed_fidx = _parse_nonneg_int(row[idx_c])
+                                        if parsed_fidx is not None:
+                                            fidx_val = parsed_fidx
+                                            break
+                                if fidx_val is None:
+                                    fidx_val = 0
+                                meta_keys.append(f"msgid:{mid_val}:{fidx_val}")
+                                if fidx_val == 0:
+                                    meta_keys.append(f"msgid:{mid_val}")
+
+                            if meta_keys:
+                                self._register_file_meta(meta_keys, meta_hashes, meta_size, meta_name)
                 except sqlite3.Error:
                     continue
         finally:
@@ -940,24 +1119,72 @@ class WeComMediaIndex:
             h.lower() for h in (hashes or [])
             if isinstance(h, str) and _HEX32_FULL_RE.match(h)
         ))
-        h_lookup = set(h_set)
         key_list = list(dict.fromkeys(
             nk for k in (lookup_keys or [])
             if (nk := _normalize_lookup_key(k))
         ))
-        expected_kind = _infer_expected_kind(kind, name)
+
+        # 合并 file.db 元数据桥接表命中的 hashes / size / name
+        bridged_hashes: List[str] = []
+        bridged_sizes: List[int] = []
+        bridged_names: List[str] = []
+        for nk in key_list:
+            for b_hashes, b_size, b_name in self._file_meta_by_key.get(nk) or ():
+                for bh in b_hashes:
+                    if _HEX32_FULL_RE.match(bh):
+                        bridged_hashes.append(bh.lower())
+                if b_size > 0:
+                    bridged_sizes.append(b_size)
+                if b_name:
+                    bridged_names.append(b_name)
+
+        if bridged_hashes:
+            h_set = list(dict.fromkeys(h_set + bridged_hashes))
+        h_lookup = set(h_set)
+        effective_size = size if size > 0 else (bridged_sizes[0] if bridged_sizes else 0)
+        candidate_sizes = list(dict.fromkeys(
+            ([size] if size > 0 else []) + bridged_sizes
+        ))
+        size_set = set(candidate_sizes)
+        effective_name = name or (bridged_names[0] if bridged_names else "")
+        expected_kind = _infer_expected_kind(kind, effective_name)
+
+        # 0) lookup_keys 中显式本机路径：经白名单、防软链与 kind 兼容校验（共享 Downloads/ 须满足 size+MD5 精确一致）后优先采纳
+        for nk in key_list:
+            if not (nk.startswith("/") or nk.startswith("~/")):
+                continue
+            cand_fp = os.path.expanduser(nk)
+            classified = self._classify_allowed_file_with_root(cand_fp)
+            if classified is None:
+                continue
+            inferred_kh, is_shared, _matched_root = classified
+            if not self._is_kind_compatible(expected_kind, cand_fp, inferred_kh, req_name=effective_name):
+                continue
+            try:
+                st = os.lstat(cand_fp)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+                continue
+            if is_shared:
+                if st.st_size not in size_set or not h_lookup or self.file_md5(cand_fp) not in h_lookup:
+                    continue
+            return cand_fp
 
         # 1) size + 真实内容 MD5（先按 kind 兼容过滤，严禁跨类型误命中；允许共享 Downloads/ 精确校验命中）
-        if size > 0 and h_lookup and size in self.by_size:
-            compat_cands = [
-                (mt, fp, kh)
-                for mt, fp, kh in self.by_size[size]
-                if self._is_kind_compatible(expected_kind, fp, kh, req_name=name)
-            ]
-            if len(compat_cands) <= 64:
-                for _mt, fp, _kh in compat_cands:
-                    if self.file_md5(fp) in h_lookup:
-                        return fp
+        if candidate_sizes and h_lookup:
+            for cand_sz in candidate_sizes:
+                if cand_sz <= 0 or cand_sz not in self.by_size:
+                    continue
+                compat_cands = [
+                    (mt, fp, kh)
+                    for mt, fp, kh in self.by_size[cand_sz]
+                    if self._is_kind_compatible(expected_kind, fp, kh, req_name=effective_name)
+                ]
+                if len(compat_cands) <= 64:
+                    for _mt, fp, _kh in compat_cands:
+                        if self.file_md5(fp) in h_lookup:
+                            return fp
 
         # 2) by_key 精确映射键 + by_hash 32 位哈希 + MD5(lookup_key) 派生哈希（全部按 kind 兼容过滤）
         tier2_hashes = list(h_set)
@@ -973,7 +1200,7 @@ class WeComMediaIndex:
             for nk in key_list:
                 for entry in self.by_key.get(nk) or ():
                     prio, sz, fp, kh = entry
-                    if not self._is_kind_compatible(expected_kind, fp, kh, req_name=name):
+                    if not self._is_kind_compatible(expected_kind, fp, kh, req_name=effective_name):
                         continue
                     prev = by_fp.get(fp)
                     if prev is None or (prio, -sz) < (prev[0], -prev[1]):
@@ -981,7 +1208,7 @@ class WeComMediaIndex:
             for h in tier2_hashes:
                 for entry in self.by_hash.get(h) or ():
                     prio, sz, fp, kh = entry
-                    if not self._is_kind_compatible(expected_kind, fp, kh, req_name=name):
+                    if not self._is_kind_compatible(expected_kind, fp, kh, req_name=effective_name):
                         continue
                     prev = by_fp.get(fp)
                     if prev is None or (prio, -sz) < (prev[0], -prev[1]):
@@ -992,11 +1219,11 @@ class WeComMediaIndex:
                     hd_cands = [e for e in all_cands if e[0] == 0]
                     if hd_cands:
                         hd_cands.sort(
-                            key=lambda item: (0 if (size > 0 and item[1] == size) else 1, -item[1])
+                            key=lambda item: (0 if (size_set and item[1] in size_set) else 1, -item[1])
                         )
                         return hd_cands[0][2]
-                if size > 0:
-                    exact_sz = [e for e in all_cands if e[1] == size]
+                if size_set:
+                    exact_sz = [e for e in all_cands if e[1] in size_set]
                     if exact_sz:
                         exact_sz.sort(key=lambda item: (item[0], -item[1]))
                         return exact_sz[0][2]
@@ -1004,16 +1231,16 @@ class WeComMediaIndex:
                 return all_cands[0][2]
 
         # 3) 文件名匹配（size > 0 严格要求尺寸一致；禁止共享 Downloads/ 与不兼容 kind）
-        if name:
-            low = _extract_last_segment(name).lower()
+        if effective_name:
+            low = _extract_last_segment(effective_name).lower()
             entries_n = [
                 e for e in (self.by_name.get(low) or ())
                 if e[2] not in self._shared_paths
-                and self._is_kind_compatible(expected_kind, e[2], e[3], req_name=name)
+                and self._is_kind_compatible(expected_kind, e[2], e[3], req_name=effective_name)
             ]
             if entries_n:
-                if size > 0:
-                    exact = [e for e in entries_n if e[1] == size]
+                if size_set:
+                    exact = [e for e in entries_n if e[1] in size_set]
                     if exact:
                         exact.sort(key=lambda e: abs(e[0] - ts) if ts else 0)
                         return exact[0][2]
@@ -1022,12 +1249,12 @@ class WeComMediaIndex:
                     return entries_n_sorted[0][2]
 
         # 4) 较大文件字节数全局唯一兜底（排除共享 Downloads/、缩略图及不兼容 kind）
-        if size >= 4096 and size in self.by_size:
+        if effective_size >= 4096 and effective_size in self.by_size:
             cands = [
-                c for c in self.by_size[size]
+                c for c in self.by_size[effective_size]
                 if c[1] not in self._shared_paths
                 and not self._is_thumb_candidate(c[1], c[2])
-                and self._is_kind_compatible(expected_kind, c[1], c[2], req_name=name)
+                and self._is_kind_compatible(expected_kind, c[1], c[2], req_name=effective_name)
             ]
             if len(cands) == 1:
                 return cands[0][1]

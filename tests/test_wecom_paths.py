@@ -1,6 +1,7 @@
 """企业微信 paths.py 多账号 Profile 绑定、句柄安全与容器路径容错纯离线单测。"""
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -554,6 +555,186 @@ class TestWeComPathsHardening(unittest.TestCase):
             self.assertNotIn(str(data_root / "Data"), roots_map)
             self.assertNotIn(str(data_root / "Backup"), roots_map)
             self.assertNotIn(str(data_root / "CacheMapping"), roots_map)
+
+    def test_i74_multi_account_binding_noise_isolation_large_io_data_and_conv_snapshot(self) -> None:
+        """Issue #74：corpid/时间戳不毒化、大 io_data.json 独立容错、复合键与合法 32 位 HEX 头 conv_snapshot 一对一绑定。"""
+        vid1 = "1688857000000001"
+        vid2 = "1688857000000002"
+        vid3 = "1688857000000003"
+        pid1 = "1" * 31 + "A"
+        pid2 = "2" * 31 + "B"
+        pid3 = "3" * 31 + "C"
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            profs = root / "Documents" / "Profiles"
+            for v in (vid1, vid2, vid3):
+                _make_vid_account_dir(root, v)
+
+            # 1) pid1：setting.json 含复合键 + 16 位 corpid + 毫秒/微秒时间戳 + 外部会话号；
+            #    io_data.json 超过旧 4MB 上限（约 4.5MB），不触发冲突也不标为损坏
+            p1 = _make_profile_dir(root, pid1)
+            (p1 / "Caches").mkdir(parents=True, exist_ok=True)
+            (p1 / "setting.json").write_text(
+                json.dumps({
+                    "acct_key": f"wecom_{vid1}_main",
+                    "corpid": 1970324900000001,
+                    "ts_ms": 1712345678901,
+                    "ts_us": 1712345678901234,
+                    "ext_conv": "7881300000000001",
+                    "other_conv": 1089300000000001,
+                }),
+                encoding="utf-8",
+            )
+            big_pad = "x" * (4_500_000)
+            (p1 / "io_data.json").write_text(
+                json.dumps({"pad": big_pad, "corpid": "1970324900000001"}),
+                encoding="utf-8",
+            )
+
+            # 2) pid2：真实非空 Profile，仅靠合法 32 位 HEX 头 conv_snapshot 的定界 ASCII 归属 vid 绑定
+            #    聊天对端 vid1 以 varint 编码出现，不应触发冲突
+            p2 = _make_profile_dir(root, pid2)
+            (p2 / "Caches").mkdir(parents=True, exist_ok=True)
+            snap_payload = (
+                _pb_bytes_field(1, _pb_varint_field(1, 9001) + _pb_varint_field(2, int(vid1)) + _pb_bytes_field(3, "研发群".encode("utf-8")))
+                + _pb_bytes_field(2, f"owner:{vid2}:snapshot".encode("ascii"))
+            )
+            hdr32 = ("AB" * 16).encode("ascii")
+            (p2 / "conv_snapshot").write_bytes(
+                struct.pack("<I", 32) + hdr32 + struct.pack("<I", len(snap_payload)) + snap_payload
+            )
+
+            # 3) pid3：setting.json 精确匹配 vid3，io_data.json 含 >100,000 节点（测试放宽上限且不毒化）
+            p3 = _make_profile_dir(root, pid3)
+            (p3 / "Messages1").mkdir(parents=True, exist_ok=True)
+            (p3 / "Messages1" / "Info.db").write_bytes(b"info")
+            (p3 / "setting.json").write_text(
+                json.dumps({"corpid": 1970324900000003, "entry": f"k_{vid3}_v"}),
+                encoding="utf-8",
+            )
+            (p3 / "io_data.json").write_text(
+                json.dumps({"items": list(range(105_000))}),
+                encoding="utf-8",
+            )
+
+            accts = {a.vid: a for a in wecom_paths.find_accounts(str(root))}
+            self.assertEqual(accts[vid1].profile_id, pid1)
+            self.assertEqual(accts[vid2].profile_id, pid2)
+            self.assertEqual(accts[vid3].profile_id, pid3)
+
+            # 验证 io_data.json 超体积或超节点上限时仅跳过自身，绝不污染 setting.json 或将 Profile 标为损坏
+            with mock.patch.object(wecom_paths, "_PROFILE_JSON_MAX_BYTES", 1024):
+                sig_large = wecom_paths._analyze_profile_json(
+                    str(p1), {vid1}, wecom_paths.re.compile(r"(?<!\d)" + vid1 + r"(?!\d)"), len(vid1)
+                )
+            self.assertFalse(sig_large.has_corrupt_json)
+            self.assertEqual(sig_large.token_hits, {vid1})
+
+            with mock.patch.object(wecom_paths, "_JSON_MAX_NODES", 100):
+                sig_nodes = wecom_paths._analyze_profile_json(
+                    str(p3), {vid3}, wecom_paths.re.compile(r"(?<!\d)" + vid3 + r"(?!\d)"), len(vid3)
+                )
+            self.assertFalse(sig_nodes.has_corrupt_json)
+            self.assertEqual(sig_nodes.token_hits, {vid3})
+
+            # 验证伪造/异常 conv_snapshot 一律拒绝绑定
+            bad_profs = root / "bad_snap_profs"
+            # a) 非 32 位 HEX 头
+            pa = bad_profs / ("A" * 32)
+            (pa / "Caches").mkdir(parents=True, exist_ok=True)
+            (pa / "conv_snapshot").write_bytes(
+                struct.pack("<I", 3) + b"HDR" + struct.pack("<I", len(snap_payload)) + snap_payload
+            )
+            # b) plen 与总长度不一致（尾部多 1 字节）
+            pb_dir = bad_profs / ("B" * 32)
+            (pb_dir / "Caches").mkdir(parents=True, exist_ok=True)
+            (pb_dir / "conv_snapshot").write_bytes(
+                struct.pack("<I", 32) + hdr32 + struct.pack("<I", len(snap_payload)) + snap_payload + b"\x00"
+            )
+            # c) 合法头但命中多个不同 vid -> 冲突拒绝
+            pc = bad_profs / ("C" * 32)
+            (pc / "Caches").mkdir(parents=True, exist_ok=True)
+            multi_payload = _pb_bytes_field(2, f"a:{vid1}:b:{vid2}".encode("ascii"))
+            (pc / "conv_snapshot").write_bytes(
+                struct.pack("<I", 32) + hdr32 + struct.pack("<I", len(multi_payload)) + multi_payload
+            )
+            # d) 空目录（不满足 _is_real_profile_dir）即使头合法也不绑定
+            pd_dir = bad_profs / ("D" * 32)
+            pd_dir.mkdir(parents=True, exist_ok=True)
+            (pd_dir / "conv_snapshot").write_bytes(
+                struct.pack("<I", 32) + hdr32 + struct.pack("<I", len(snap_payload)) + snap_payload
+            )
+            # e) 含损坏 setting.json 的真实 Profile 即使 conv_snapshot 合法也拒绝
+            pe = bad_profs / ("E" * 32)
+            (pe / "Caches").mkdir(parents=True, exist_ok=True)
+            (pe / "setting.json").write_bytes(b'{"broken":')
+            (pe / "conv_snapshot").write_bytes(
+                struct.pack("<I", 32) + hdr32 + struct.pack("<I", len(snap_payload)) + snap_payload
+            )
+            self.assertEqual(wecom_paths._bind_profiles([vid1, vid2], str(bad_profs)), {})
+
+    def test_i74_corp_name_extraction_and_fault_tolerance(self) -> None:
+        """Issue #74：WeComAccount.corp_name() 从 io_data.json['corp_info'] 提取企业名称与软链/大文件/损坏容错。"""
+        vid = "1688858000000001"
+        pid = "F" * 32
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data_root = _make_vid_account_dir(root, vid)
+            pdir = _make_profile_dir(root, pid)
+            acc = wecom_paths.WeComAccount(
+                vid=vid,
+                container=str(root),
+                data_root=str(data_root),
+                profile_id=pid,
+                profile_dir=str(pdir),
+            )
+
+            # 1) 正常 f1 提取并剥离控制字符与首尾空白
+            pb_f1 = _pb_bytes_field(1, "\x01\t 星辰科技有限公司 \r\n".encode("utf-8"))
+            b64_f1 = base64.b64encode(pb_f1).decode("ascii")
+            (pdir / "io_data.json").write_text(
+                json.dumps({"corp_info": b64_f1}),
+                encoding="utf-8",
+            )
+            self.assertEqual(acc.corp_name(), "星辰科技有限公司")
+
+            # 2) f1 为空时回退 f2/f3 非噪声可读字符串（跳过纯数字与 URL 噪声），兼容 URL-safe Base64 无 padding
+            pb_fb = (
+                _pb_bytes_field(2, b"1970324900000001")
+                + _pb_bytes_field(2, b"https://example.com/logo.png")
+                + _pb_bytes_field(3, "云帆网络".encode("utf-8"))
+            )
+            b64_fb = base64.urlsafe_b64encode(pb_fb).decode("ascii").rstrip("=")
+            (pdir / "io_data.json").write_text(
+                json.dumps({"corp_info": b64_fb}),
+                encoding="utf-8",
+            )
+            self.assertEqual(acc.corp_name(), "云帆网络")
+
+            # 3) 大体积 io_data.json 跨块流式定界提取
+            big_json = '{"noise":"' + ("A" * 10000) + '", "corp_info": "' + b64_f1 + '"}'
+            (pdir / "io_data.json").write_text(big_json, encoding="utf-8")
+            with mock.patch.object(wecom_paths, "_CORP_INFO_CHUNK_BYTES", 2048), mock.patch.object(
+                wecom_paths, "_CORP_INFO_OVERLAP_BYTES", 512
+            ):
+                self.assertEqual(acc.corp_name(), "星辰科技有限公司")
+
+            # 4) 损坏 Base64 / 非法 Protobuf 静默返回 ""
+            (pdir / "io_data.json").write_text('{"corp_info": "!!!not_base64!!!"}', encoding="utf-8")
+            self.assertEqual(acc.corp_name(), "")
+
+            # 5) 软链 io_data.json 严格拒绝并返回 ""
+            outside = root / "outside_io.json"
+            outside.write_text(json.dumps({"corp_info": b64_f1}), encoding="utf-8")
+            (pdir / "io_data.json").unlink()
+            os.symlink(outside, pdir / "io_data.json")
+            self.assertEqual(acc.corp_name(), "")
+
+            # 6) 无 profile_dir 或缺失文件静默返回 ""
+            acc_no_prof = wecom_paths.WeComAccount(vid=vid, container=str(root), data_root=str(data_root))
+            self.assertEqual(acc_no_prof.corp_name(), "")
 
 
 if __name__ == "__main__":
