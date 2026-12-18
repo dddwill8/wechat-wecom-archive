@@ -1,0 +1,693 @@
+"""双端统一导航壳页（archive_hub.html）、别名管理与 sync / hub 命令纯离线测试。"""
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import re
+import sqlite3
+import stat
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+from wxarchive import archive as archive_mod
+from wxarchive import cli, hub, paths
+from wxarchive.archive import SCHEMA
+from wxarchive.wecom.paths import WeComAccount
+
+
+def _make_archive_dir(
+    target_dir: str,
+    *,
+    platform: str = "wechat",
+    wxid: str = "wxid_alice_1a2b",
+    profile_id: str = "",
+    alias: str = "",
+    built_at: str = "2026-12-18T10:00:00",
+    self_contact: tuple[str, str, str] | None = None,
+    messages: list[tuple[str, str, int]] | None = None,
+    sessions: list[tuple[str, str, int, int, int]] | None = None,
+    create_index_html: bool = True,
+) -> str:
+    """在临时目录中构造合成归档目录（archive.db + index.html）。"""
+    os.makedirs(target_dir, exist_ok=True)
+    adb = os.path.join(target_dir, "archive.db")
+    con = sqlite3.connect(adb)
+    try:
+        con.executescript(SCHEMA)
+        con.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('platform', ?)", (platform,))
+        con.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('wxid', ?)", (wxid,))
+        if profile_id:
+            con.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('profile_id', ?)", (profile_id,))
+        if alias:
+            con.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('alias', ?)", (alias,))
+        if built_at:
+            con.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('built_at', ?)", (built_at,))
+        if self_contact is not None:
+            uname, nick, name = self_contact
+            con.execute(
+                "INSERT OR REPLACE INTO contacts(username, name, remark, nick) VALUES(?,?,?,?)",
+                (uname, name, "", nick),
+            )
+        for idx, (talker, text, ts) in enumerate(messages or []):
+            con.execute(
+                "INSERT OR REPLACE INTO messages(uid, talker, talker_name, sender, sender_name, is_self, ts, kind, text)"
+                " VALUES(?,?,?,?,?,?,?,?,?)",
+                (f"u{idx}", talker, talker, wxid, "我", 1, ts, "text", text),
+            )
+        for tk, nm, cnt, fts, lts in (sessions or []):
+            con.execute(
+                "INSERT OR REPLACE INTO sessions(talker, name, msg_count, first_ts, last_ts) VALUES(?,?,?,?,?)",
+                (tk, nm, cnt, fts, lts),
+            )
+        con.commit()
+    finally:
+        con.close()
+    if create_index_html:
+        Path(target_dir, "index.html").write_text("<!doctype html><html><body>ok</body></html>", encoding="utf-8")
+    return target_dir
+
+
+def _extract_hub_json(html_text: str) -> dict:
+    m = re.search(r"const HUB_DATA = (\{.*?\});\n", html_text, re.DOTALL)
+    if not m:
+        raise AssertionError("未在 archive_hub.html 中找到 HUB_DATA JSON")
+    return json.loads(m.group(1))
+
+
+class HubDiscoveryAndBuildTest(unittest.TestCase):
+    """验证只读账号发现、排序、相对路径编码、权限原子写盘与软链防御。"""
+
+    def test_discover_sort_display_fallback_and_build_hub(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wx_dir = os.path.join(tmp, "wxarchive_data")
+            wc_dir = os.path.join(tmp, "wecom_data")
+            hub_path = os.path.join(tmp, "archive_hub.html")
+
+            _make_archive_dir(
+                wx_dir,
+                platform="wechat",
+                wxid="wxid_me_ab12",
+                self_contact=("wxid_me", "小明</script>", "小明全名"),
+                messages=[("t1", "hi", 1700000100)],
+                sessions=[("t1", "朋友A", 1, 1700000100, 1700000100)],
+            )
+            # 企微 A：较新时间戳，设本人昵称，无 alias
+            _make_archive_dir(
+                os.path.join(wc_dir, "1688811112222001"),
+                platform="wecom",
+                wxid="1688811112222001",
+                profile_id="ABCDEF123456",
+                self_contact=("1688811112222001", "张三", "张三"),
+                messages=[("g1", "m1", 1700000500), ("g1", "m2", 1700000600)],
+                sessions=[("g1", "研发群", 2, 1700000500, 1700000600)],
+            )
+            # 企微 B：与 C 同时间戳但消息数更多，设自定义 alias
+            _make_archive_dir(
+                os.path.join(wc_dir, "1688811112222002"),
+                platform="wecom",
+                wxid="1688811112222002",
+                profile_id="999999AABBCC",
+                alias="外部合作企微",
+                messages=[("g2", "m1", 1700000200), ("g2", "m2", 1700000200)],
+                sessions=[("g2", "合作群", 2, 1700000200, 1700000200)],
+            )
+            # 企微 C：无 alias 无 contacts，回退原始 vid
+            _make_archive_dir(
+                os.path.join(wc_dir, "1688811112222003"),
+                platform="wecom",
+                wxid="1688811112222003",
+                messages=[("g3", "m1", 1700000200)],
+                sessions=[("g3", "通知群", 1, 1700000200, 1700000200)],
+            )
+
+            observed_modes: list[int] = []
+            orig_replace = os.replace
+
+            def spy_replace(src: str, dst: str) -> None:
+                observed_modes.append(stat.S_IMODE(os.stat(src).st_mode))
+                orig_replace(src, dst)
+
+            with mock.patch("wxarchive.archive.os.replace", side_effect=spy_replace):
+                out = hub.build_hub(hub_path=hub_path, wechat_dir=wx_dir, wecom_dir=wc_dir)
+
+            self.assertEqual(out, os.path.abspath(hub_path))
+            self.assertEqual(observed_modes, [0o600])
+            self.assertEqual(stat.S_IMODE(os.stat(hub_path).st_mode), 0o600)
+            # 无残留临时文件
+            leftovers = [p for p in os.listdir(tmp) if p.endswith(".tmp")]
+            self.assertEqual(leftovers, [])
+
+            html_text = Path(hub_path).read_text(encoding="utf-8")
+            # 确认无限制性 sandbox 属性
+            self.assertNotIn("sandbox=", html_text)
+            # 确认 </script> 已转义
+            self.assertNotIn("小明</script>", html_text)
+            self.assertIn(r"\u003c/script>", html_text)
+            # 确认 location.hash 恢复逻辑与前端相对路径校验存在
+            self.assertIn("location.hash", html_text)
+            self.assertIn("isSafeRelHtml", html_text)
+
+            data = _extract_hub_json(html_text)
+            accts = data["accounts"]
+            self.assertEqual(
+                [a["id"] for a in accts],
+                ["wxid_me_ab12", "1688811112222001", "1688811112222002", "1688811112222003"],
+            )
+            self.assertEqual(accts[0]["display_name"], "小明</script>")
+            self.assertEqual(accts[1]["display_name"], "张三 (…2001)")
+            self.assertEqual(accts[2]["display_name"], "外部合作企微")
+            self.assertEqual(accts[3]["display_name"], "1688811112222003")
+            self.assertEqual(accts[0]["src"], "wxarchive_data/index.html")
+            self.assertEqual(accts[1]["src"], "wecom_data/1688811112222001/index.html")
+
+    def test_relative_url_encoding_and_missing_dirs_not_created(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wx_dir = os.path.join(tmp, "未创建微信目录")
+            wc_dir = os.path.join(tmp, "企微 目录")
+            _make_archive_dir(
+                os.path.join(wc_dir, "168880001"),
+                platform="wecom",
+                wxid="168880001",
+                messages=[("g1", "hi", 1700000100)],
+                sessions=[("g1", "群", 1, 1700000100, 1700000100)],
+            )
+            hub_dir = os.path.join(tmp, "sub dir")
+            os.makedirs(hub_dir)
+            hub_path = os.path.join(hub_dir, "archive_hub.html")
+
+            out = hub.build_hub(hub_path=hub_path, wechat_dir=wx_dir, wecom_dir=wc_dir)
+            self.assertEqual(out, os.path.abspath(hub_path))
+            # 不存在的微信目录绝不自动创建
+            self.assertFalse(os.path.exists(wx_dir))
+
+            data = _extract_hub_json(Path(hub_path).read_text(encoding="utf-8"))
+            self.assertEqual(len(data["accounts"]), 1)
+            self.assertEqual(data["accounts"][0]["src"], "../%E4%BC%81%E5%BE%AE%20%E7%9B%AE%E5%BD%95/168880001/index.html")
+
+    def test_rejects_symlinks_and_skips_corrupt_db(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wx_dir = os.path.join(tmp, "wx")
+            wc_dir = os.path.join(tmp, "wc")
+            # 健康的企微账号
+            _make_archive_dir(
+                os.path.join(wc_dir, "168880010"),
+                platform="wecom",
+                wxid="168880010",
+                messages=[("g1", "ok", 1700000100)],
+                sessions=[("g1", "群", 1, 1700000100, 1700000100)],
+            )
+            # 软链企微子目录应被拒绝
+            real_ext = _make_archive_dir(
+                os.path.join(tmp, "ext_acct"),
+                platform="wecom",
+                wxid="168889999",
+            )
+            os.symlink(real_ext, os.path.join(wc_dir, "168889999"))
+
+            # 损坏的微信 archive.db 应打印告警并跳过，不阻断健康账号
+            os.makedirs(wx_dir, exist_ok=True)
+            Path(wx_dir, "archive.db").write_bytes(b"not a valid sqlite file")
+            Path(wx_dir, "index.html").write_text("<html></html>", encoding="utf-8")
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                accounts = hub.discover_accounts(wechat_dir=wx_dir, wecom_dir=wc_dir)
+
+            self.assertEqual([a.account_id for a in accounts], ["168880010"])
+            self.assertIn("告警", buf.getvalue())
+
+            # 拒绝覆盖软链接目标 archive_hub.html
+            victim = os.path.join(tmp, "victim.txt")
+            Path(victim).write_text("keep", encoding="utf-8")
+            link_hub = os.path.join(tmp, "link_hub.html")
+            os.symlink(victim, link_hub)
+            with self.assertRaises(OSError):
+                hub.build_hub(hub_path=link_hub, wechat_dir=wx_dir, wecom_dir=wc_dir)
+            self.assertEqual(Path(victim).read_text(encoding="utf-8"), "keep")
+
+
+class AliasAndHubCommandTest(unittest.TestCase):
+    """验证 --alias 读写清除、模糊匹配歧义处理与 wxarchive hub 命令语义。"""
+
+    def test_alias_set_persist_clear_and_error_cases(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wx_dir = os.path.join(tmp, "wx")
+            wc_dir = os.path.join(tmp, "wc")
+            hub_path = os.path.join(tmp, "archive_hub.html")
+
+            _make_archive_dir(
+                wx_dir,
+                platform="wechat",
+                wxid="wxid_alice_1a2b",
+                self_contact=("wxid_alice", "爱丽丝", ""),
+            )
+            _make_archive_dir(
+                os.path.join(wc_dir, "1688811119999"),
+                platform="wecom",
+                wxid="1688811119999",
+                profile_id="AABB11223344",
+                self_contact=("1688811119999", "员工甲", ""),
+            )
+            _make_archive_dir(
+                os.path.join(wc_dir, "1688822229999"),
+                platform="wecom",
+                wxid="1688822229999",
+                profile_id="AABB55667788",
+            )
+
+            # 1) 使用 clean_wxid 和唯一 profile_id 前缀设置别名
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = cli.main([
+                    "hub",
+                    "--hub", hub_path,
+                    "--wechat-dir", wx_dir,
+                    "--wecom-dir", wc_dir,
+                    "--alias", "wxid_alice=我的微信",
+                    "--alias", "aabb1122=A公司",
+                ])
+            self.assertEqual(rc, 0)
+            data = _extract_hub_json(Path(hub_path).read_text(encoding="utf-8"))
+            by_id = {a["id"]: a for a in data["accounts"]}
+            self.assertEqual(by_id["wxid_alice_1a2b"]["display_name"], "我的微信")
+            self.assertEqual(by_id["1688811119999"]["display_name"], "A公司")
+
+            # 2) 模拟增量同步更新 built_at（不删未知 meta 键），确认 alias 保留
+            con = sqlite3.connect(os.path.join(wx_dir, "archive.db"))
+            try:
+                con.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('built_at', '2026-12-19T00:00:00')")
+                con.commit()
+            finally:
+                con.close()
+            accts = hub.discover_accounts(wechat_dir=wx_dir, wecom_dir=wc_dir)
+            self.assertEqual(accts[0].alias, "我的微信")
+
+            # 3) 空值清除别名，回退到本人昵称
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = cli.main([
+                    "hub",
+                    "--hub", hub_path,
+                    "--wechat-dir", wx_dir,
+                    "--wecom-dir", wc_dir,
+                    "--alias", "wxid_alice=",
+                    "--alias", "1688811119999=",
+                ])
+            self.assertEqual(rc, 0)
+            data = _extract_hub_json(Path(hub_path).read_text(encoding="utf-8"))
+            by_id = {a["id"]: a for a in data["accounts"]}
+            self.assertEqual(by_id["wxid_alice_1a2b"]["display_name"], "爱丽丝")
+            self.assertEqual(by_id["1688811119999"]["display_name"], "员工甲 (…9999)")
+
+            # 4) 非法格式 / 含 NUL / 未命中 / 多候选歧义（9999 后缀命中两个企微）均返回 1
+            for bad_alias in ("no_equals_sign", "=empty_id", "wxid_alice=a\x00b", "not_found_id=X", "9999=歧义"):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc = cli.main([
+                        "hub",
+                        "--hub", hub_path,
+                        "--wechat-dir", wx_dir,
+                        "--wecom-dir", wc_dir,
+                        "--alias", bad_alias,
+                    ])
+                self.assertEqual(rc, 1, f"期望 {bad_alias!r} 返回 1")
+
+    def test_hub_empty_returns_1_without_writing_and_rejects_workdir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wx_dir = os.path.join(tmp, "empty_wx")
+            wc_dir = os.path.join(tmp, "empty_wc")
+            hub_path = os.path.join(tmp, "archive_hub.html")
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = cli.main(["hub", "--hub", hub_path, "--wechat-dir", wx_dir, "--wecom-dir", wc_dir])
+            self.assertEqual(rc, 1)
+            self.assertFalse(os.path.exists(hub_path))
+            self.assertFalse(os.path.exists(wx_dir))
+            self.assertFalse(os.path.exists(wc_dir))
+
+            # 误传 -w 拦截
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc_w = cli.main(["-w", tmp, "hub", "--hub", hub_path])
+            self.assertEqual(rc_w, 1)
+            self.assertIn("--wechat-dir", buf.getvalue())
+
+    def test_hub_open_invokes_macos_open(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wx_dir = os.path.join(tmp, "wx")
+            wc_dir = os.path.join(tmp, "wc")
+            hub_path = os.path.join(tmp, "archive_hub.html")
+            _make_archive_dir(wx_dir, platform="wechat", wxid="wxid_open")
+
+            with mock.patch(
+                "wxarchive.hub.subprocess.run",
+                return_value=subprocess.CompletedProcess(["open", hub_path], 0),
+            ) as m_run, contextlib.redirect_stdout(io.StringIO()):
+                rc = cli.main(["hub", "--hub", hub_path, "--wechat-dir", wx_dir, "--wecom-dir", wc_dir, "--open"])
+            self.assertEqual(rc, 0)
+            m_run.assert_called_once_with(["open", os.path.abspath(hub_path)], check=False)
+
+
+class _DummyBuilder:
+    """用于 sync 测试的合成 Builder，直接落盘最小有效 archive.db。"""
+
+    def __init__(self, account, dec_dir, out_dir, adb, media_key=None, max_media_mb=50):
+        self.account = account
+        self.out_dir = out_dir
+        self.adb = adb
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        return None
+
+    def run(self):
+        wxid = getattr(self.account, "wxid", None) or getattr(self.account, "vid", "unknown")
+        platform = "wecom" if hasattr(self.account, "vid") else "wechat"
+        _make_archive_dir(
+            self.out_dir,
+            platform=platform,
+            wxid=wxid,
+            profile_id=getattr(self.account, "profile_id", ""),
+            messages=[("t1", "synced", 1700001000)],
+            sessions=[("t1", "测试会话", 1, 1700001000, 1700001000)],
+            create_index_html=False,
+        )
+        return {"new": 1, "dup": 0, "media_ok": 0, "media_miss": 0, "media_skipped": 0}
+
+    def export_jsonl(self, path):
+        Path(path).write_text("", encoding="utf-8")
+        return 1
+
+    def export_markdown(self, path):
+        Path(path).write_text("# ok\n", encoding="utf-8")
+        return 1
+
+
+class SyncCommandTest(unittest.TestCase):
+    """覆盖 wxarchive sync 全部退出码分支、隔离与安全校验。"""
+
+    def _fake_wx_account(self, tmp: str, wxid: str = "wxid_sync_a1b2") -> paths.Account:
+        root = os.path.join(tmp, "xwechat_files", wxid)
+        os.makedirs(os.path.join(root, "db_storage", "message"), exist_ok=True)
+        Path(root, "db_storage", "message", "message_0.db").write_bytes(b"fake")
+        return paths.Account(root=root, container=tmp, wxid=wxid)
+
+    def _fake_wecom_account(self, tmp: str, vid: str = "1688800011112222", profile_id: str = "PROF1111") -> WeComAccount:
+        data_root = os.path.join(tmp, "wecom_container", vid)
+        os.makedirs(os.path.join(data_root, "Data"), exist_ok=True)
+        Path(data_root, "Data", "message.db").write_bytes(b"fake")
+        return WeComAccount(vid=vid, container=tmp, data_root=data_root, profile_id=profile_id)
+
+    def test_sync_both_platforms_succeed_and_open(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wx_dir = os.path.join(tmp, "wx")
+            wc_dir = os.path.join(tmp, "wc")
+            hub_path = os.path.join(tmp, "archive_hub.html")
+            wx_acc = self._fake_wx_account(tmp, "wxid_ok_1234")
+            wc_acc = self._fake_wecom_account(tmp, "1688800011112222")
+
+            os.makedirs(wx_dir)
+            Path(wx_dir, "keys.json").write_text(
+                json.dumps({wx_acc.wxid: {"db_key": "aa" * 32, "kdf_rounds": 256000}}),
+                encoding="utf-8",
+            )
+            os.makedirs(wc_dir)
+            Path(wc_dir, "keys.json").write_text(
+                json.dumps({wc_acc.vid: {"db_key": "bb" * 16}}),
+                encoding="utf-8",
+            )
+
+            def fake_wecom_decrypt(acc, dec_dir, rec):
+                os.makedirs(os.path.join(dec_dir, "data"), exist_ok=True)
+                Path(dec_dir, "data", "message.db").write_bytes(b"dec")
+                return 1, []
+
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch("wxarchive.cli.paths.find_accounts", return_value=[wx_acc]))
+                stack.enter_context(mock.patch("wxarchive.cli.sqlcipher.test_key", return_value=True))
+                stack.enter_context(mock.patch("wxarchive.cli.sqlcipher.decrypt_storage", return_value=(1, [])))
+                stack.enter_context(mock.patch("wxarchive.cli.media_mod.derive_media_key", return_value=None))
+                stack.enter_context(mock.patch("wxarchive.cli.archive_mod.Builder", _DummyBuilder))
+                stack.enter_context(mock.patch("wxarchive.cli.wecom_paths.find_accounts", return_value=[wc_acc]))
+                stack.enter_context(mock.patch("wxarchive.cli.wecom_crypto.account_has_valid_key", return_value=True))
+                stack.enter_context(mock.patch("wxarchive.cli.wecom_crypto.decrypt_account", side_effect=fake_wecom_decrypt))
+                stack.enter_context(mock.patch("wxarchive.cli.wecom_builder.WeComBuilder", _DummyBuilder))
+                m_open = stack.enter_context(mock.patch(
+                    "wxarchive.hub.subprocess.run",
+                    return_value=subprocess.CompletedProcess(["open", hub_path], 0),
+                ))
+                m_cap_wx = stack.enter_context(mock.patch("wxarchive.cli.keycap.capture"))
+                m_cap_wc = stack.enter_context(mock.patch("wxarchive.cli.wecom_keycap.capture_all"))
+                stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+
+                rc = cli.main([
+                    "sync",
+                    "--hub", hub_path,
+                    "--wechat-dir", wx_dir,
+                    "--wecom-dir", wc_dir,
+                    "--alias", "wxid_ok=个人号",
+                    "--open",
+                ])
+
+            self.assertEqual(rc, 0)
+            m_cap_wx.assert_not_called()
+            m_cap_wc.assert_not_called()
+            m_open.assert_called_once_with(["open", os.path.abspath(hub_path)], check=False)
+            data = _extract_hub_json(Path(hub_path).read_text(encoding="utf-8"))
+            self.assertEqual([a["id"] for a in data["accounts"]], ["wxid_ok_1234", "1688800011112222"])
+            self.assertEqual(data["accounts"][0]["display_name"], "个人号")
+
+    def test_sync_one_platform_unconfigured_skips_without_creating_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wx_dir = os.path.join(tmp, "wx_unconfigured")
+            wc_dir = os.path.join(tmp, "wc")
+            hub_path = os.path.join(tmp, "archive_hub.html")
+            wc_acc = self._fake_wecom_account(tmp, "1688800099998888")
+
+            os.makedirs(wc_dir)
+            Path(wc_dir, "keys.json").write_text(
+                json.dumps({wc_acc.vid: {"db_key": "cc" * 16}}),
+                encoding="utf-8",
+            )
+
+            def fake_wecom_decrypt(acc, dec_dir, rec):
+                os.makedirs(os.path.join(dec_dir, "data"), exist_ok=True)
+                Path(dec_dir, "data", "message.db").write_bytes(b"dec")
+                return 1, []
+
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch("wxarchive.cli.paths.find_accounts", return_value=[]))
+                stack.enter_context(mock.patch("wxarchive.cli.wecom_paths.find_accounts", return_value=[wc_acc]))
+                stack.enter_context(mock.patch("wxarchive.cli.wecom_crypto.account_has_valid_key", return_value=True))
+                stack.enter_context(mock.patch("wxarchive.cli.wecom_crypto.decrypt_account", side_effect=fake_wecom_decrypt))
+                stack.enter_context(mock.patch("wxarchive.cli.wecom_builder.WeComBuilder", _DummyBuilder))
+                stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+
+                rc = cli.main(["sync", "--hub", hub_path, "--wechat-dir", wx_dir, "--wecom-dir", wc_dir])
+
+            self.assertEqual(rc, 0)
+            self.assertFalse(os.path.exists(wx_dir))
+            self.assertTrue(os.path.isfile(hub_path))
+
+    def test_sync_configured_platform_failure_still_syncs_other_and_returns_1(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wx_dir = os.path.join(tmp, "wx")
+            wc_dir = os.path.join(tmp, "wc")
+            hub_path = os.path.join(tmp, "archive_hub.html")
+            wx_acc = self._fake_wx_account(tmp, "wxid_badkey")
+            wc_acc = self._fake_wecom_account(tmp, "1688800077776666")
+
+            os.makedirs(wx_dir)
+            Path(wx_dir, "keys.json").write_text(
+                json.dumps({wx_acc.wxid: {"db_key": "aa" * 32}}),
+                encoding="utf-8",
+            )
+            os.makedirs(wc_dir)
+            Path(wc_dir, "keys.json").write_text(
+                json.dumps({wc_acc.vid: {"db_key": "dd" * 16}}),
+                encoding="utf-8",
+            )
+
+            def fake_wecom_decrypt(acc, dec_dir, rec):
+                os.makedirs(os.path.join(dec_dir, "data"), exist_ok=True)
+                Path(dec_dir, "data", "message.db").write_bytes(b"dec")
+                return 1, []
+
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch("wxarchive.cli.paths.find_accounts", return_value=[wx_acc]))
+                # 个人微信已配密钥但失效
+                stack.enter_context(mock.patch("wxarchive.cli.sqlcipher.test_key", return_value=False))
+                stack.enter_context(mock.patch("wxarchive.cli.wecom_paths.find_accounts", return_value=[wc_acc]))
+                stack.enter_context(mock.patch("wxarchive.cli.wecom_crypto.account_has_valid_key", return_value=True))
+                stack.enter_context(mock.patch("wxarchive.cli.wecom_crypto.decrypt_account", side_effect=fake_wecom_decrypt))
+                stack.enter_context(mock.patch("wxarchive.cli.wecom_builder.WeComBuilder", _DummyBuilder))
+                stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+
+                rc = cli.main(["sync", "--hub", hub_path, "--wechat-dir", wx_dir, "--wecom-dir", wc_dir])
+
+            # 企微照常同步成功且壳页照常刷新，但退出码返回 1
+            self.assertEqual(rc, 1)
+            self.assertTrue(os.path.isfile(hub_path))
+            data = _extract_hub_json(Path(hub_path).read_text(encoding="utf-8"))
+            self.assertEqual([a["id"] for a in data["accounts"]], ["1688800077776666"])
+
+    def test_sync_no_available_accounts_returns_1(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wx_dir = os.path.join(tmp, "wx")
+            wc_dir = os.path.join(tmp, "wc")
+            hub_path = os.path.join(tmp, "archive_hub.html")
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch("wxarchive.cli.paths.find_accounts", return_value=[]))
+                stack.enter_context(mock.patch("wxarchive.cli.wecom_paths.find_accounts", return_value=[]))
+                stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+                rc = cli.main(["sync", "--hub", hub_path, "--wechat-dir", wx_dir, "--wecom-dir", wc_dir])
+            self.assertEqual(rc, 1)
+            self.assertFalse(os.path.exists(hub_path))
+
+    def test_sync_rejects_cross_account_wxid_mix(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wx_dir = os.path.join(tmp, "wx")
+            wc_dir = os.path.join(tmp, "wc")
+            hub_path = os.path.join(tmp, "archive_hub.html")
+            # 已有归档属于 wxid_old
+            _make_archive_dir(wx_dir, platform="wechat", wxid="wxid_old_1111")
+            wx_new = self._fake_wx_account(tmp, "wxid_new_2222")
+            Path(wx_dir, "keys.json").write_text(
+                json.dumps({wx_new.wxid: {"db_key": "aa" * 32}}),
+                encoding="utf-8",
+            )
+
+            buf = io.StringIO()
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch("wxarchive.cli.paths.find_accounts", return_value=[wx_new]))
+                stack.enter_context(mock.patch("wxarchive.cli.wecom_paths.find_accounts", return_value=[]))
+                m_dec = stack.enter_context(mock.patch("wxarchive.cli.sqlcipher.decrypt_storage"))
+                stack.enter_context(contextlib.redirect_stdout(buf))
+                rc = cli.main(["sync", "--hub", hub_path, "--wechat-dir", wx_dir, "--wecom-dir", wc_dir])
+
+            self.assertEqual(rc, 1)
+            m_dec.assert_not_called()
+            self.assertIn("拒绝混写", buf.getvalue())
+
+    def test_sync_top_and_sub_wxid_and_rejects_workdir(self) -> None:
+        p = cli.build_parser()
+        ns_top = p.parse_args(["--wxid", "wxid_top", "sync"])
+        self.assertEqual(ns_top.wxid, "wxid_top")
+        self.assertIsNone(ns_top.sync_wxid)
+        ns_sub = p.parse_args(["sync", "--wxid", "wxid_sub"])
+        self.assertEqual(ns_sub.sync_wxid, "wxid_sub")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = cli.main(["-w", tmp, "sync"])
+            self.assertEqual(rc, 1)
+            self.assertIn("--wechat-dir", buf.getvalue())
+
+
+class SinglePlatformConditionalHubRefreshTest(unittest.TestCase):
+    """验证原有单端 run / export 的条件联动刷新边界。"""
+
+    def test_wx_export_refreshes_only_when_no_workdir_and_default_hub_exists(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wx_dir = os.path.join(tmp, "wx_default")
+            wc_dir = os.path.join(tmp, "wc_default")
+            hub_path = os.path.join(tmp, "archive_hub.html")
+            dec_msg = os.path.join(wx_dir, "decrypted", "message")
+            os.makedirs(dec_msg, exist_ok=True)
+            Path(dec_msg, "message_0.db").write_bytes(b"dec")
+
+            wx_acc = paths.Account(root=os.path.join(tmp, "xwechat_files", "wxid_exp"), container=tmp, wxid="wxid_exp")
+            env_patch = {
+                "WXARCHIVE_DIR": wx_dir,
+                "WECOM_ARCHIVE_DIR": wc_dir,
+                "WXARCHIVE_HUB": hub_path,
+            }
+
+            # 1) 默认壳页不存在时，执行 export 不应新建壳页
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.dict(os.environ, env_patch, clear=False))
+                stack.enter_context(mock.patch("wxarchive.cli.paths.pick_account", return_value=wx_acc))
+                stack.enter_context(mock.patch("wxarchive.cli.media_mod.derive_media_key", return_value=None))
+                stack.enter_context(mock.patch("wxarchive.cli.archive_mod.Builder", _DummyBuilder))
+                stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+                rc1 = cli.main(["export"])
+            self.assertEqual(rc1, 0)
+            self.assertFalse(os.path.exists(hub_path))
+
+            # 2) 默认壳页已存在且未传 -w 时，执行 export 自动刷新壳页
+            Path(hub_path).write_text("old-hub", encoding="utf-8")
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.dict(os.environ, env_patch, clear=False))
+                stack.enter_context(mock.patch("wxarchive.cli.paths.pick_account", return_value=wx_acc))
+                stack.enter_context(mock.patch("wxarchive.cli.media_mod.derive_media_key", return_value=None))
+                stack.enter_context(mock.patch("wxarchive.cli.archive_mod.Builder", _DummyBuilder))
+                stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+                rc2 = cli.main(["export"])
+            self.assertEqual(rc2, 0)
+            data = _extract_hub_json(Path(hub_path).read_text(encoding="utf-8"))
+            self.assertEqual([a["id"] for a in data["accounts"]], ["wxid_exp"])
+
+            # 3) 显式传入 -w 时，即使默认壳页已存在，也不应改写外部壳页
+            custom_dir = os.path.join(tmp, "custom_wx")
+            os.makedirs(os.path.join(custom_dir, "decrypted", "message"), exist_ok=True)
+            Path(custom_dir, "decrypted", "message", "message_0.db").write_bytes(b"dec")
+            Path(hub_path).write_text("sentinel-untouched", encoding="utf-8")
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.dict(os.environ, env_patch, clear=False))
+                stack.enter_context(mock.patch("wxarchive.cli.paths.pick_account", return_value=wx_acc))
+                stack.enter_context(mock.patch("wxarchive.cli.media_mod.derive_media_key", return_value=None))
+                stack.enter_context(mock.patch("wxarchive.cli.archive_mod.Builder", _DummyBuilder))
+                stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+                rc3 = cli.main(["-w", custom_dir, "export"])
+            self.assertEqual(rc3, 0)
+            self.assertEqual(Path(hub_path).read_text(encoding="utf-8"), "sentinel-untouched")
+
+    def test_wecom_run_conditional_refresh(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wx_dir = os.path.join(tmp, "wx_default")
+            wc_dir = os.path.join(tmp, "wc_default")
+            hub_path = os.path.join(tmp, "archive_hub.html")
+            wc_acc = WeComAccount(
+                vid="1688800055554444",
+                container=tmp,
+                data_root=os.path.join(tmp, "wecom_container", "1688800055554444"),
+                profile_id="P5555",
+            )
+            os.makedirs(wc_dir)
+            Path(wc_dir, "keys.json").write_text(json.dumps({wc_acc.vid: {"db_key": "ee" * 16}}), encoding="utf-8")
+            Path(hub_path).write_text("old-hub", encoding="utf-8")
+
+            def fake_wecom_decrypt(acc, dec_dir, rec):
+                os.makedirs(os.path.join(dec_dir, "data"), exist_ok=True)
+                Path(dec_dir, "data", "message.db").write_bytes(b"dec")
+                return 1, []
+
+            env_patch = {
+                "WXARCHIVE_DIR": wx_dir,
+                "WECOM_ARCHIVE_DIR": wc_dir,
+                "WXARCHIVE_HUB": hub_path,
+            }
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.dict(os.environ, env_patch, clear=False))
+                stack.enter_context(mock.patch("wxarchive.cli.wecom_paths.find_accounts", return_value=[wc_acc]))
+                stack.enter_context(mock.patch("wxarchive.cli.wecom_paths.pick_account", return_value=wc_acc))
+                stack.enter_context(mock.patch("wxarchive.cli.wecom_crypto.account_has_valid_key", return_value=True))
+                stack.enter_context(mock.patch("wxarchive.cli.wecom_crypto.decrypt_account", side_effect=fake_wecom_decrypt))
+                stack.enter_context(mock.patch("wxarchive.cli.wecom_builder.WeComBuilder", _DummyBuilder))
+                stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+                rc = cli.main(["-p", "wecom", "run", "--no-capture"])
+
+            self.assertEqual(rc, 0)
+            data = _extract_hub_json(Path(hub_path).read_text(encoding="utf-8"))
+            self.assertEqual([a["id"] for a in data["accounts"]], ["1688800055554444"])
+
+
+if __name__ == "__main__":
+    unittest.main()

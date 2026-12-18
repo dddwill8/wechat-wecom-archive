@@ -30,6 +30,7 @@ import time
 from typing import List, Optional, Tuple
 
 from . import archive as archive_mod
+from . import hub as hub_mod
 from . import keycap, media as media_mod, paths, sqlcipher, viewer
 from .wecom import builder as wecom_builder
 from .wecom import crypto as wecom_crypto
@@ -373,6 +374,7 @@ def _wx_export(args) -> int:
           % (st["new"], st["dup"], st["media_ok"], st["media_miss"], st["media_skipped"]))
     print("导出：%s（%d 条）  %s（%d 个会话）  %s" % (
         os.path.join(base, "export.jsonl"), n, os.path.join(base, "chats.md"), m, html))
+    hub_mod.maybe_refresh_default_hub(explicit_workdir=bool(args.workdir))
     return 0
 
 
@@ -431,6 +433,7 @@ def _wx_run(args) -> int:
     print("  JSONL     %s（%d 条）" % (os.path.join(base, "export.jsonl"), n))
     print("  Markdown  %s（%d 个会话）" % (os.path.join(base, "chats.md"), m))
     print("  数据库    %s" % adb)
+    hub_mod.maybe_refresh_default_hub(explicit_workdir=bool(args.workdir))
     return 0
 
 
@@ -610,11 +613,16 @@ def _wecom_export(args) -> int:
     else:
         accts = [wecom_paths.pick_account(args.wxid, prefer_keys=keys)]
     rc = 0
+    any_ok = False
     for acc in accts:
         print("== 归档导出企业账号 %s ==" % acc.vid)
         adir = wecom_account_dir(root_base, acc.vid)
         if _wecom_export_one(acc, adir, args.max_media_mb, viewer_limit=args.viewer_limit) != 0:
             rc = 1
+        else:
+            any_ok = True
+    if any_ok:
+        hub_mod.maybe_refresh_default_hub(explicit_workdir=bool(args.workdir))
     return rc
 
 
@@ -664,6 +672,8 @@ def _wecom_run(args) -> int:
         print("\n附件匹配与归一化入库…")
         if _wecom_export_one(acc, adir, args.max_media_mb, viewer_limit=args.viewer_limit) == 0:
             any_ok = True
+    if any_ok:
+        hub_mod.maybe_refresh_default_hub(explicit_workdir=bool(args.workdir))
     return 0 if any_ok else 1
 
 
@@ -889,6 +899,306 @@ def cmd_md(args) -> int:
     return 0
 
 
+# ================================================================== 双端统一同步与导航壳页
+
+def _reject_workdir_for_unified(cmd_name: str, args) -> bool:
+    if args.workdir:
+        print(
+            "错误：%s 为双端统一命令，不支持单端参数 -w/--workdir；"
+            "请改用 --wechat-dir / --wecom-dir 指定各端归档目录。" % cmd_name
+        )
+        return True
+    return False
+
+
+def _read_existing_wx_meta_wxid(wx_dir: str) -> str:
+    """只读读取既有 wechat_dir/archive.db 的 meta['wxid']；不存在或异常返回空串。"""
+    adb = os.path.join(wx_dir, "archive.db")
+    if not hub_mod._is_nonlink_dir(wx_dir) or not hub_mod._is_nonlink_regfile(adb):
+        return ""
+    con: Optional[sqlite3.Connection] = None
+    try:
+        con = archive_mod._open_ro_sqlite(adb)
+        row = con.execute("SELECT v FROM meta WHERE k='wxid'").fetchone()
+        return str(row[0] or "").strip() if row else ""
+    except (sqlite3.Error, OSError):
+        return ""
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except sqlite3.Error:
+                pass
+
+
+def _same_wxid(a: str, b: str) -> bool:
+    if not a or not b:
+        return False
+    return a == b or paths.clean_wxid(a) == paths.clean_wxid(b)
+
+
+def _match_wx_account(accts: List[paths.Account], target_wxid: str) -> Tuple[Optional[paths.Account], str]:
+    for a in accts:
+        if a.wxid == target_wxid:
+            return a, ""
+    clean_matches = [a for a in accts if a.wxid_clean == target_wxid]
+    if len(clean_matches) == 1:
+        return clean_matches[0], ""
+    if len(clean_matches) > 1:
+        return None, (
+            "wxid=%s 匹配到多个账号目录：%s，请指定完整目录名"
+            % (_clean_term_line(target_wxid), [a.wxid for a in clean_matches])
+        )
+    return None, (
+        "找不到 wxid=%s，可选：%s"
+        % (_clean_term_line(target_wxid), [a.wxid for a in accts])
+    )
+
+
+def _load_keys_readonly(base: str) -> Tuple[Optional[dict], bool]:
+    """只读读取 base/keys.json（绝不创建目录）。返回 (keys_dict_or_None_if_missing, fatal_error)。"""
+    if not os.path.exists(base):
+        return None, False
+    if os.path.islink(base) or not os.path.isdir(base):
+        print("告警：归档目录路径异常（软链接或非目录）：%s" % _clean_term_line(base))
+        return None, True
+    kp = keys_file(base)
+    if not os.path.lexists(kp):
+        return None, False
+    try:
+        return load_keys(base), False
+    except SystemExit as exc:
+        print("告警：%s" % _clean_term_line(exc))
+        return None, True
+
+
+def _sync_wechat(
+    wx_dir: str,
+    explicit_wxid: Optional[str],
+    max_media_mb: int,
+    viewer_limit: int,
+) -> Tuple[int, bool, str]:
+    """执行个人微信免抓密钥增量同步。返回 (成功数, 是否有失败, 汇总文案)。"""
+    print("\n== [个人微信] ==")
+    accts = paths.find_accounts()
+    keys_opt, keys_fatal = _load_keys_readonly(wx_dir)
+    if keys_fatal:
+        return 0, True, "个人微信：密钥文件异常（失败）"
+
+    keys = keys_opt or {}
+    dict_entries = {k: v for k, v in keys.items() if isinstance(v, dict)}
+
+    if explicit_wxid:
+        if not accts:
+            print("错误：未找到个人微信 4.x 本地账号目录（指定了 --wxid %s）。" % _clean_term_line(explicit_wxid))
+            return 0, True, "个人微信：未找到指定账号（失败）"
+        acc, err_msg = _match_wx_account(accts, explicit_wxid)
+        if acc is None:
+            print("错误：%s" % err_msg)
+            return 0, True, "个人微信：未找到指定账号（失败）"
+    else:
+        if not accts:
+            print("未找到个人微信 4.x 本地账号目录，已跳过。")
+            return 0, False, "个人微信：未启用（无本地目录，已跳过）"
+        if not dict_entries:
+            print("未配置个人微信密钥缓存（%s），已跳过。" % keys_file(wx_dir))
+            return 0, False, "个人微信：未启用（未配密钥，已跳过）"
+
+        existing_wxid = _read_existing_wx_meta_wxid(wx_dir)
+        in_keys = [a for a in accts if a.wxid in dict_entries]
+        acc = None
+        if existing_wxid:
+            for a in in_keys:
+                if _same_wxid(a.wxid, existing_wxid):
+                    acc = a
+                    break
+            if acc is None:
+                for a in accts:
+                    if _same_wxid(a.wxid, existing_wxid):
+                        acc = a
+                        break
+        if acc is None:
+            if not in_keys:
+                print("keys.json 中记录的个人微信账号均不在本机 4.x 目录中，已跳过。")
+                return 0, False, "个人微信：未命中本机账号（已跳过）"
+            acc = max(in_keys, key=lambda a: a.msg_storage_size())
+
+    # 防跨账号混写检查
+    existing_wxid = _read_existing_wx_meta_wxid(wx_dir)
+    if existing_wxid and not _same_wxid(acc.wxid, existing_wxid):
+        print(
+            "错误：归档目录 %s 已属于个人微信账号 %s，拒绝混写账号 %s。"
+            % (_clean_term_line(wx_dir), _clean_term_line(existing_wxid), _clean_term_line(acc.wxid))
+        )
+        return 0, True, "个人微信：跨账号冲突已拒绝（失败）"
+
+    rec = keys.get(acc.wxid)
+    parsed = _parse_wx_key_record(rec)
+    if parsed is None:
+        print("告警：个人微信账号 %s 无有效密钥记录（请先运行 `wxarchive key`）。" % _clean_term_line(acc.wxid))
+        return 0, True, "个人微信：密钥缺失或格式非法（失败）"
+
+    key_bytes, rounds, key_hex = parsed
+    if not sqlcipher.test_key(acc.message_db, key_bytes, rounds):
+        print("告警：个人微信账号 %s 缓存的密钥已失效（%s…），请重新抓取密钥。" % (_clean_term_line(acc.wxid), key_hex[:8]))
+        return 0, True, "个人微信：密钥失效（失败）"
+
+    try:
+        base = workdir(wx_dir)
+        print("账号：%s（复用已保存密钥 %s…）" % (_clean_term_line(acc.wxid), key_hex[:8]))
+        ok, failed = sqlcipher.decrypt_storage(acc.db_storage, os.path.join(base, "decrypted"), key_bytes, rounds)
+        print("  解密完成：%d 个成功，%d 个失败" % (ok, len(failed)))
+        if not ok:
+            print("告警：个人微信账号 %s 没有任何数据库成功解密，已中止导出。" % _clean_term_line(acc.wxid))
+            return 0, True, "个人微信：解密失败"
+
+        mk = media_mod.derive_media_key(acc)
+        print("  媒体密钥：%s" % (("code=%d" % mk.code) if mk else "派生失败"))
+        adb = os.path.join(base, "archive.db")
+        with archive_mod.Builder(acc, os.path.join(base, "decrypted"), base, adb,
+                                 media_key=mk, max_media_mb=max_media_mb) as b:
+            st = b.run()
+            b.export_jsonl(os.path.join(base, "export.jsonl"))
+            b.export_markdown(os.path.join(base, "chats.md"))
+        viewer.build(adb, os.path.join(base, "index.html"), limit=viewer_limit)
+        print("  新增 %d 条，重复 %d 条；媒体命中 %d，缺失 %d，超限未拷贝 %d"
+              % (st["new"], st["dup"], st["media_ok"], st["media_miss"], st["media_skipped"]))
+        return 1, False, "个人微信：成功 1 个（%s，新增 %d 条）" % (acc.wxid, st["new"])
+    except (OSError, sqlite3.Error, ValueError, SystemExit) as exc:
+        print("告警：个人微信账号 %s 同步失败：%s" % (_clean_term_line(acc.wxid), _clean_term_line(exc)))
+        return 0, True, "个人微信：同步异常（失败）"
+
+
+def _sync_wecom(
+    wc_dir: str,
+    max_media_mb: int,
+    viewer_limit: int,
+) -> Tuple[int, bool, str]:
+    """执行企业微信免抓密钥全已解锁账号增量同步。返回 (成功数, 是否有失败, 汇总文案)。"""
+    print("\n== [企业微信] ==")
+    accts = wecom_paths.find_accounts()
+    if not accts:
+        print("未找到企业微信 5.x 本地账号目录，已跳过。")
+        return 0, False, "企业微信：未启用（无本地目录，已跳过）"
+
+    keys_opt, keys_fatal = _load_keys_readonly(wc_dir)
+    if keys_fatal:
+        return 0, True, "企业微信：密钥文件异常（失败）"
+    if not keys_opt:
+        print("未配置企业微信密钥缓存（%s），已跳过。" % keys_file(wc_dir))
+        return 0, False, "企业微信：未启用（未配密钥，已跳过）"
+
+    keys = keys_opt
+    ok_cnt = 0
+    fail_cnt = 0
+    skip_cnt = 0
+    for acc in accts:
+        if acc.vid not in keys:
+            print("账号 %s 未在 keys.json 中记录（未解锁），已跳过。" % _clean_term_line(acc.vid))
+            skip_cnt += 1
+            continue
+        rec = keys.get(acc.vid)
+        if not wecom_crypto.account_has_valid_key(acc, rec):
+            print("告警：企业微信账号 %s 缓存密钥失效或格式非法，已跳过。" % _clean_term_line(acc.vid))
+            fail_cnt += 1
+            continue
+        try:
+            adir = wecom_account_dir(wc_dir, acc.vid)
+            print("同步企业账号 %s…" % _clean_term_line(acc.vid))
+            ok, failed = wecom_crypto.decrypt_account(acc, os.path.join(adir, "decrypted"), rec)
+            print("  解密完成：%d 个成功，%d 个未解开" % (ok, len(failed)))
+            if not ok:
+                print("告警：企业微信账号 %s 没有任何数据库成功解密。" % _clean_term_line(acc.vid))
+                fail_cnt += 1
+                continue
+            if _wecom_export_one(acc, adir, max_media_mb, viewer_limit=viewer_limit) != 0:
+                print("告警：企业微信账号 %s 归档导出失败。" % _clean_term_line(acc.vid))
+                fail_cnt += 1
+                continue
+            ok_cnt += 1
+        except (OSError, sqlite3.Error, ValueError, SystemExit) as exc:
+            print("告警：企业微信账号 %s 同步失败：%s" % (_clean_term_line(acc.vid), _clean_term_line(exc)))
+            fail_cnt += 1
+
+    summary = "企业微信：成功 %d 个，失败 %d 个，未解锁跳过 %d 个" % (ok_cnt, fail_cnt, skip_cnt)
+    return ok_cnt, (fail_cnt > 0), summary
+
+
+def cmd_hub(args) -> int:
+    if _reject_workdir_for_unified("hub", args):
+        return 1
+    wx_dir = hub_mod.default_wechat_dir(args.wechat_dir)
+    wc_dir = hub_mod.default_wecom_dir(args.wecom_dir)
+    hub_path = hub_mod.default_hub_path(args.hub)
+
+    alias_failed = False
+    if args.alias:
+        _updated, err_cnt = hub_mod.apply_aliases(args.alias, wechat_dir=wx_dir, wecom_dir=wc_dir)
+        if err_cnt > 0:
+            alias_failed = True
+
+    accounts = hub_mod.discover_accounts(wechat_dir=wx_dir, wecom_dir=wc_dir)
+    if not accounts:
+        print("未发现任何有效已归档账号（检查目录：%s、%s），未生成导航壳页。" % (wx_dir, wc_dir))
+        return 1
+
+    try:
+        out_hub = hub_mod.build_hub(hub_path=hub_path, wechat_dir=wx_dir, wecom_dir=wc_dir, accounts=accounts)
+    except (OSError, ValueError) as exc:
+        print("错误：生成统一导航壳页失败：%s" % _clean_term_line(exc))
+        return 1
+
+    print("已生成统一导航壳页：%s（共收录 %d 个账号）" % (out_hub, len(accounts)))
+    if args.open_browser and out_hub:
+        hub_mod.open_in_browser(out_hub)
+    return 1 if alias_failed else 0
+
+
+def cmd_sync(args) -> int:
+    if _reject_workdir_for_unified("sync", args):
+        return 1
+    wx_dir = hub_mod.default_wechat_dir(args.wechat_dir)
+    wc_dir = hub_mod.default_wecom_dir(args.wecom_dir)
+    hub_path = hub_mod.default_hub_path(args.hub)
+    explicit_wxid = getattr(args, "sync_wxid", None) or args.wxid
+
+    wx_ok, wx_fail, wx_summary = _sync_wechat(
+        wx_dir, explicit_wxid, args.max_media_mb, args.viewer_limit
+    )
+    wc_ok, wc_fail, wc_summary = _sync_wecom(
+        wc_dir, args.max_media_mb, args.viewer_limit
+    )
+
+    total_ok = wx_ok + wc_ok
+    had_failure = wx_fail or wc_fail
+
+    if args.alias:
+        _updated, err_cnt = hub_mod.apply_aliases(args.alias, wechat_dir=wx_dir, wecom_dir=wc_dir)
+        if err_cnt > 0:
+            had_failure = True
+
+    accounts = hub_mod.discover_accounts(wechat_dir=wx_dir, wecom_dir=wc_dir)
+    out_hub: Optional[str] = None
+    if accounts:
+        try:
+            out_hub = hub_mod.build_hub(hub_path=hub_path, wechat_dir=wx_dir, wecom_dir=wc_dir, accounts=accounts)
+        except (OSError, ValueError) as exc:
+            print("告警：刷新统一导航壳页失败：%s" % _clean_term_line(exc))
+            had_failure = True
+
+    print("\n== 同步汇总 ==")
+    print("  %s" % wx_summary)
+    print("  %s" % wc_summary)
+    if out_hub:
+        print("  统一导航  %s（共 %d 个已归档账号）" % (out_hub, len(accounts)))
+        if args.open_browser:
+            hub_mod.open_in_browser(out_hub)
+    else:
+        print("  统一导航  暂无有效已归档账号，未生成壳页")
+
+    return 0 if (total_ok >= 1 and not had_failure) else 1
+
+
 # ------------------------------------------------------------------ 参数构建
 
 def _positive_int(val: str) -> int:
@@ -957,6 +1267,35 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--out", "-o", help="输出目录或 .md 文件路径（默认生成独立打包目录）")
     sp.add_argument("--no-copy-media", action="store_true", help="不拷贝媒体文件，直接引用原绝对路径")
     sp.set_defaults(func=cmd_md)
+
+    for name, fn, help_text in [
+        ("sync", cmd_sync, "双端日常增量同步（免抓密钥复用缓存）并刷新统一导航壳页"),
+        ("hub", cmd_hub, "更新账号别名并刷新双端统一离线导航壳页（archive_hub.html）"),
+    ]:
+        sp = sub.add_parser(name, help=help_text)
+        sp.add_argument("--hub", help="统一导航壳页输出路径（默认 WXARCHIVE_HUB 或 ./archive_hub.html）")
+        sp.add_argument("--wechat-dir", help="个人微信归档目录（默认 WXARCHIVE_DIR 或 ./wxarchive_data）")
+        sp.add_argument("--wecom-dir", help="企业微信归档根目录（默认 WECOM_ARCHIVE_DIR 或 ./wecom_data）")
+        sp.add_argument(
+            "--alias", action="append", default=[], metavar="ID=NAME",
+            help="为已归档账号设置或清除显示别名（可重复；ID= 为清除）",
+        )
+        sp.add_argument(
+            "--open", dest="open_browser", action="store_true",
+            help="生成/刷新导航壳页后用默认浏览器打开",
+        )
+        sp.set_defaults(func=fn)
+
+    sp_sync = sub.choices["sync"]
+    sp_sync.add_argument("--wxid", dest="sync_wxid", help="指定同步的个人微信 wxid")
+    sp_sync.add_argument(
+        "--max-media-mb", type=_non_negative_int, default=50,
+        help="单个文件/视频超过该体积只记路径不拷贝，0 表示不限（默认 50MB）",
+    )
+    sp_sync.add_argument(
+        "--viewer-limit", type=_non_negative_int, default=0,
+        help="离线 HTML 浏览界面最多嵌入的消息条数，0 表示导出全部（默认 0）",
+    )
 
     # run/key 的额外参数
     for name in ("run", "key"):
