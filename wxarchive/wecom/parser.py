@@ -67,7 +67,17 @@ _SUB_CT_DEFAULT_KIND = {
     23: "video", 103: "video",
     16: "voice", 7: "voice",
 }
-_CDN_URL_HINTS = ("wwcdn.weixin", "qlogo.cn", "qpic.cn")
+_CDN_URL_HINTS = (
+    "wwcdn.weixin",
+    "qlogo.cn",
+    "qpic.cn",
+    "imunion.weixin.qq.com",
+    "/tpdownloadmedia",
+    "/mmae-bin/",
+    "/mmbiz_",
+)
+_LOOKUP_KEY_RE = re.compile(r"^[A-Za-z0-9+/=_\-.:]{16,512}\Z")
+_DIGITS_ONLY_RE = re.compile(r"^[0-9]+\Z")
 _JSON_URL_KEYS = (
     "url", "jump_url", "link_url", "doc_url", "page_url", "href",
     "web_url", "share_url", "target_url", "redirect_url", "pc_url", "mobile_url",
@@ -112,8 +122,15 @@ def _sanitize_json_obj(obj: Any, depth: int = 0) -> Any:
 
 
 def _is_cdn_url(url: str) -> bool:
-    low = url.lower()
+    low = (url or "").lower()
     return any(x in low for x in _CDN_URL_HINTS)
+
+
+def _clean_public_url(url: str) -> str:
+    u = sanitize_http_url(url)
+    if not u or _is_cdn_url(u):
+        return ""
+    return u
 
 
 def extract_urls(text: str, skip_cdn: bool = True) -> List[str]:
@@ -197,7 +214,7 @@ def _is_noise_string(text: str) -> bool:
     s = (text or "").strip()
     if not s:
         return True
-    if s.startswith(("http://", "https://")) and any(x in s.lower() for x in ("qlogo.cn", "qpic.cn", "wwcdn.")):
+    if s.startswith(("http://", "https://")) and _is_cdn_url(s):
         return True
     if _NOISE_HEX_RE.fullmatch(s):
         return True
@@ -216,12 +233,58 @@ def _clean_ctrl(s: str) -> str:
 
 # ------------------------------------------------------------------ 媒体 Payload 提取
 
+def _append_unique(dst: List[str], val: str) -> None:
+    if val and val not in dst:
+        dst.append(val)
+
+
+def _extract_raw_urls_in_bytes(raw: bytes) -> List[str]:
+    if not isinstance(raw, (bytes, bytearray)) or not raw:
+        return []
+    out: List[str] = []
+    for m in _ASCII_URL_BYTES_RE.finditer(raw):
+        cand = m.group(0).decode("ascii", "ignore").rstrip(").,;!?]\"'")
+        u = sanitize_http_url(cand)
+        if u and u not in out:
+            out.append(u)
+    return out
+
+
+def _is_image_or_thumb_media(item: Dict[str, Any]) -> bool:
+    nm = (item.get("name") or "").strip().lower()
+    ext = os.path.splitext(nm)[1].lower() if nm else ""
+    if item.get("kind") == "image" or ext in IMAGE_EXTS:
+        return True
+    if "thumb" in nm and ext not in VIDEO_EXTS:
+        return True
+    return False
+
+
+def _filter_video_media_items(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    if not items:
+        return items
+    non_img = [it for it in items if not _is_image_or_thumb_media(it)]
+    if non_img:
+        return non_img
+    # 若全部被判为缩略图/图片，剔除明确图片后缀项，避免封面图冒充视频
+    out: List[Dict[str, Any]] = []
+    for it in items:
+        nm = (it.get("name") or "").strip().lower()
+        ext = os.path.splitext(nm)[1].lower() if nm else ""
+        if ext in IMAGE_EXTS:
+            continue
+        it_copy = dict(it)
+        it_copy["kind"] = "video"
+        out.append(it_copy)
+    return out
+
+
 def _parse_media_payload(
     blob: bytes,
     default_kind: str = "",
     fmap: Optional[Dict[int, List[Any]]] = None,
 ) -> Optional[Dict[str, Any]]:
-    """从单层媒体 Protobuf 块提取 {name, kind, size, hashes, url}。"""
+    """从单层媒体 Protobuf 块提取 {name, kind, size, hashes, url, lookup_keys}。"""
     if fmap is None:
         fmap = pb.safe_fields_map(blob)
     if not fmap:
@@ -237,34 +300,82 @@ def _parse_media_payload(
         if fname:
             break
 
-    size = pb.first_int(fmap, 4) or pb.first_int(fmap, 19) or pb.first_int(fmap, 5)
-    if size < 0 or size > 20 * 1024 * 1024 * 1024:
-        size = 0
+    ext = os.path.splitext(fname)[1].lower() if fname else ""
+    is_video = (default_kind == "video") or (ext in VIDEO_EXTS)
+
+    size_cands: List[int] = []
+    for fno in (4, 19, 5):
+        v = pb.first_int(fmap, fno)
+        if 0 < v <= 20 * 1024 * 1024 * 1024:
+            size_cands.append(v)
+    if is_video:
+        size = next((v for v in size_cands if v >= 4096), 0)
+        if not size:
+            size = next((v for v in size_cands if v >= 256), 0)
+    else:
+        size = size_cands[0] if size_cands else 0
 
     hashes: List[str] = []
-    for fno in (10, 8, 30, 31, 9, 12):
-        for v in fmap.get(fno, []):
-            s = pb.decode_utf8(v)
-            if s and HEX32_RE.fullmatch(s.strip()):
-                h = s.strip().lower()
-                if h not in hashes:
-                    hashes.append(h)
-
+    lookup_keys: List[str] = []
     url = ""
-    for fno in (3, 26, 7):
+
+    priority_hash_fnos = (10, 8, 30, 31, 9, 12)
+    other_fnos = [fno for fno in sorted(fmap) if fno not in priority_hash_fnos]
+
+    # 1) 优先从常见哈希字段收集完整 32 位 hex，再扫当前层全部其余字段
+    for fno in (*priority_hash_fnos, *other_fnos):
         for v in fmap.get(fno, []):
             s = pb.decode_utf8(v)
-            s_url = sanitize_http_url(s or "")
-            if s_url:
-                url = s_url
-                break
-        if url:
-            break
+            if not s:
+                continue
+            st = s.strip()
+            if HEX32_RE.fullmatch(st):
+                _append_unique(hashes, st.lower())
 
-    if not ((size > 0 and (fname or hashes)) or (fname and hashes)):
+    # 2) 收集原始媒体 URL（含内部 CDN/imunion 供 lookup_keys 反查）、fileid/aeskey 及沙盒路径末段
+    priority_url_fnos = (3, 26, 7)
+    other_url_fnos = [fno for fno in sorted(fmap) if fno not in priority_url_fnos]
+    for fno in (*priority_url_fnos, *other_url_fnos):
+        for v in fmap.get(fno, []):
+            s = pb.decode_utf8(v)
+            if not s:
+                continue
+            st = _clean_ctrl(s)
+            if not st:
+                continue
+            s_url = sanitize_http_url(st)
+            if s_url:
+                _append_unique(lookup_keys, s_url)
+                if not url and not _is_cdn_url(s_url):
+                    url = s_url
+                continue
+            if _is_sandbox_path(st):
+                for m in HEX32_FIND_RE.findall(st):
+                    _append_unique(hashes, m.lower())
+                seg = st.replace("\\", "/").rsplit("/", 1)[-1].strip()
+                if seg and seg not in ("0", "1", ".", "..") and len(seg) >= 4 and not _DIGITS_ONLY_RE.fullmatch(seg):
+                    _append_unique(lookup_keys, seg)
+                continue
+            if HEX32_RE.fullmatch(st):
+                continue
+            if len(st) <= 2048 and not re.search(r"[\u4e00-\u9fff]", st):
+                for m in HEX32_FIND_RE.findall(st):
+                    _append_unique(hashes, m.lower())
+            if (
+                not _is_media_filename(st)
+                and not _DIGITS_ONLY_RE.fullmatch(st)
+                and _LOOKUP_KEY_RE.fullmatch(st)
+            ):
+                _append_unique(lookup_keys, st)
+
+    has_key = bool(hashes or lookup_keys)
+    if not (
+        (size > 0 and (fname or has_key))
+        or (fname and has_key)
+        or (default_kind in ("image", "video", "file", "voice") and has_key)
+    ):
         return None
 
-    ext = os.path.splitext(fname)[1].lower() if fname else ""
     if ext in IMAGE_EXTS:
         kind = "image"
     elif ext in VIDEO_EXTS:
@@ -282,13 +393,14 @@ def _parse_media_payload(
         "size": int(size),
         "hashes": hashes,
         "url": url,
+        "lookup_keys": lookup_keys,
     }
 
 
 def extract_media_list(raw: bytes, default_kind: str = "") -> List[Dict[str, Any]]:
     """递归扫描一条非卡片消息中的全部媒体描述符。"""
     out: List[Dict[str, Any]] = []
-    seen: Set[Tuple[int, Tuple[str, ...], str]] = set()
+    seen: Set[Tuple[int, Tuple[str, ...], str, Tuple[str, ...]]] = set()
     budget = [_PB_NODE_BUDGET]
 
     def _walk(blob: bytes, depth: int) -> None:
@@ -300,7 +412,7 @@ def extract_media_list(raw: bytes, default_kind: str = "") -> List[Dict[str, Any
             return
         item = _parse_media_payload(blob, default_kind=default_kind, fmap=fmap)
         if item:
-            sig = (item["size"], tuple(item["hashes"]), item["name"])
+            sig = (item["size"], tuple(item["hashes"]), item["name"], tuple(item.get("lookup_keys") or ()))
             if sig not in seen:
                 seen.add(sig)
                 out.append(item)
@@ -312,13 +424,44 @@ def extract_media_list(raw: bytes, default_kind: str = "") -> List[Dict[str, Any
                     _walk(bytes(v), depth + 1)
 
     _walk(raw, 0)
-    # 若未扫到结构化 payload，但本身明确是媒体消息，兜底收集全部 32 位 hex hash
-    if not out and default_kind in ("image", "video", "file", "voice"):
-        hs = list(dict.fromkeys(
+
+    if default_kind == "video" and out:
+        out = _filter_video_media_items(out)
+
+    # 全文 32 位 hex 与原始媒体 URL 兜底融合（避免有 fname+size 但 hashes=[] 时漏扫）
+    if default_kind in ("image", "video", "file", "voice") or out:
+        raw_hashes = list(dict.fromkeys(
             m.lower() for m in HEX32_FIND_RE.findall(raw.decode("latin-1", "ignore"))
         ))
-        if hs:
-            out.append({"name": "", "kind": default_kind, "size": 0, "hashes": hs, "url": ""})
+        raw_urls = _extract_raw_urls_in_bytes(raw)
+        if not out and default_kind in ("image", "video", "file", "voice"):
+            if raw_hashes or raw_urls:
+                pub_url = next((u for u in raw_urls if not _is_cdn_url(u)), "")
+                out.append({
+                    "name": "",
+                    "kind": default_kind,
+                    "size": 0,
+                    "hashes": raw_hashes,
+                    "url": pub_url,
+                    "lookup_keys": raw_urls,
+                })
+        elif out and (raw_hashes or raw_urls):
+            covered_h = {h for it in out for h in (it.get("hashes") or ())}
+            covered_k = {k for it in out for k in (it.get("lookup_keys") or ())}
+            extra_h = [h for h in raw_hashes if h not in covered_h]
+            extra_u = [u for u in raw_urls if u not in covered_k]
+            for it in out:
+                if not it.get("hashes") and raw_hashes:
+                    it["hashes"] = list(raw_hashes)
+                if not it.get("lookup_keys") and raw_urls:
+                    it["lookup_keys"] = list(raw_urls)
+            if extra_h or extra_u:
+                target = out[0]
+                for h in extra_h:
+                    _append_unique(target["hashes"], h)
+                target.setdefault("lookup_keys", [])
+                for u in extra_u:
+                    _append_unique(target["lookup_keys"], u)
     return out
 
 
@@ -502,20 +645,27 @@ def _parse_forward_tree(blob: bytes, fallback_title: str = "聊天记录",
                         nested_records.append(sub_rec)
                         skip_fnos.add(fno)
 
-        # 2) 提取子消息中的媒体附件
+        # 2) 提取子消息中的媒体附件（递归扫描深层 PB，避免多层包裹漏提）
         sub_medias: List[Dict[str, Any]] = []
-        seen_m: Set[Tuple[int, Tuple[str, ...], str]] = set()
+        seen_m: Set[Tuple[int, Tuple[str, ...], str, Tuple[str, ...]]] = set()
         for fno in sorted(sf):
             if fno in skip_fnos:
                 continue
             for val in sf[fno]:
                 if isinstance(val, (bytes, bytearray)) and len(val) >= 16:
-                    m = _parse_media_payload(bytes(val), default_kind=sub_default_kind)
-                    if m:
-                        msig = (m["size"], tuple(m["hashes"]), m["name"])
+                    for m in extract_media_list(bytes(val), default_kind=sub_default_kind):
+                        msig = (m["size"], tuple(m["hashes"]), m["name"], tuple(m.get("lookup_keys") or ()))
                         if msig not in seen_m:
                             seen_m.add(msig)
                             sub_medias.append(m)
+        if not sub_medias and sub_ct in _SUB_CT_DEFAULT_KIND and not nested_records:
+            for m in extract_media_list(sub_b, default_kind=sub_default_kind):
+                msig = (m["size"], tuple(m["hashes"]), m["name"], tuple(m.get("lookup_keys") or ()))
+                if msig not in seen_m:
+                    seen_m.add(msig)
+                    sub_medias.append(m)
+        if sub_default_kind == "video" and sub_medias:
+            sub_medias = _filter_video_media_items(sub_medias)
 
         # 3) 提取子消息文本
         text_parts: List[str] = []
@@ -570,7 +720,7 @@ def _parse_forward_tree(blob: bytes, fallback_title: str = "聊天记录",
                     "kind": mk,
                     "title": mtitle,
                     "text": disp,
-                    "url": sanitize_http_url(m.get("url") or ""),
+                    "url": _clean_public_url(m.get("url") or ""),
                     "media_meta": m,
                 }))
         elif body_text:
@@ -853,20 +1003,141 @@ def _is_plausible_pb(data: bytes) -> bool:
     return False
 
 
-def _parse_xml_message(xml_str: str) -> Tuple[str, str, str]:
-    """解析 XML 消息，返回 (kind, text, url)，绝不把原始 XML 标签泄漏进正文。"""
+def _parse_pos_int(val: Any) -> int:
+    if isinstance(val, bool) or val is None:
+        return 0
+    if isinstance(val, int):
+        return val if 0 < val <= 20 * 1024 * 1024 * 1024 else 0
+    s = str(val).strip()
+    if not s or not _DIGITS_ONLY_RE.fullmatch(s):
+        return 0
+    v = int(s)
+    return v if 0 < v <= 20 * 1024 * 1024 * 1024 else 0
+
+
+def _collect_xml_media_fields(
+    root: Optional[ET.Element],
+    cleaned: str,
+    kind: str,
+) -> Dict[str, Any]:
+    """从 XML 属性与子节点提取媒体哈希、lookup_keys、体积与文件名。"""
+    vals: Dict[str, List[str]] = {}
+
+    def _put(k: str, v: Any) -> None:
+        kl = (k or "").strip().lower()
+        if not kl or v is None:
+            return
+        sv = _clean_ctrl(html.unescape(str(v)))
+        if not sv:
+            return
+        lst = vals.setdefault(kl, [])
+        if sv not in lst:
+            lst.append(sv)
+
+    wanted_keys = (
+        "hdmd5", "videomd5", "md5", "thumbmd5", "cdnthumbmd5",
+        "cdnbigimgurl", "cdnmidimgurl", "cdnvideourl", "cdnattachurl", "cdnurl",
+        "fileid", "aeskey", "cdnthumbaeskey",
+        "hdlength", "length", "totallen", "title", "filename", "fileext", "type",
+    )
+
+    if root is not None:
+        for elem in root.iter():
+            tag_l = (elem.tag or "").split("}")[-1].lower()
+            if tag_l in wanted_keys and elem.text and elem.text.strip():
+                _put(tag_l, elem.text)
+            for ak, av in elem.attrib.items():
+                ak_l = (ak or "").split("}")[-1].lower()
+                if ak_l in wanted_keys and av and av.strip():
+                    _put(ak_l, av)
+    else:
+        for tag, val in _extract_xml_tags_linear(cleaned, wanted_keys):
+            val_clean = _clean_ctrl(html.unescape(_XML_TAG_STRIP_RE.sub("", _expand_cdata(val))))
+            if val_clean:
+                _put(tag, val_clean)
+        for tag_name in ("img", "video", "voice", "emoji", "appattach", "appmsg"):
+            for attr_name in wanted_keys:
+                av = _extract_xml_attr_linear(cleaned, tag_name, attr_name)
+                if av:
+                    _put(attr_name, av)
+
+    hashes: List[str] = []
+    hash_keys = (
+        ("videomd5", "md5")
+        if kind == "video"
+        else ("hdmd5", "md5", "videomd5", "thumbmd5", "cdnthumbmd5")
+    )
+    for hk in hash_keys:
+        for sv in vals.get(hk, ()):
+            if HEX32_RE.fullmatch(sv):
+                _append_unique(hashes, sv.lower())
+            else:
+                for m in HEX32_FIND_RE.findall(sv):
+                    _append_unique(hashes, m.lower())
+
+    lookup_keys: List[str] = []
+    lk_keys = (
+        ("cdnvideourl", "cdnurl", "fileid", "aeskey")
+        if kind == "video"
+        else ("cdnbigimgurl", "cdnmidimgurl", "cdnvideourl", "cdnattachurl", "cdnurl", "fileid", "aeskey")
+    )
+    for lk in lk_keys:
+        for sv in vals.get(lk, ()):
+            _append_unique(lookup_keys, sv)
+
+    size = 0
+    for sk in ("hdlength", "length", "totallen"):
+        for sv in vals.get(sk, ()):
+            v = _parse_pos_int(sv)
+            if v > 0:
+                if kind == "video" and v < 256:
+                    continue
+                size = v
+                break
+        if size > 0:
+            break
+
+    fname = ""
+    for nk in ("filename", "title"):
+        for sv in vals.get(nk, ()):
+            if _is_media_filename(sv):
+                fname = _clean_filename(sv)
+                break
+            elif kind == "file" and not fname:
+                fname = _clean_filename(sv)
+        if fname:
+            break
+    if fname and kind == "file" and not os.path.splitext(fname)[1]:
+        fext = (vals.get("fileext") or [""])[0].strip().lstrip(".")
+        if fext and re.fullmatch(r"[A-Za-z0-9]{1,12}", fext):
+            fname = "%s.%s" % (fname, fext)
+
+    if not (hashes or lookup_keys or size > 0 or fname):
+        return {}
+    return {
+        "name": fname,
+        "kind": kind if kind in ("image", "video", "file", "voice") else "image",
+        "size": size,
+        "hashes": hashes,
+        "url": "",
+        "lookup_keys": lookup_keys,
+    }
+
+
+def _parse_xml_message_full(xml_str: str) -> Tuple[str, str, str, str, List[Dict[str, Any]]]:
+    """解析 XML 消息，返回 (kind, text, url, title, media_items)，绝不把原始 XML 标签泄漏进正文。"""
     if not xml_str or len(xml_str) > _MAX_XML_LEN:
-        return "text", "[消息]", ""
+        return "text", "[消息]", "", "", []
     cleaned = _strip_xml_decl(_sanitize_surrogates(xml_str)).strip()
     if not cleaned:
-        return "text", "[消息]", ""
+        return "text", "[消息]", "", "", []
 
-    title, desc, url = "", "", ""
+    title, desc, url, app_type = "", "", "", ""
     root: Optional[ET.Element] = None
     try:
         root = _safe_xml_fromstring(cleaned)
     except _XmlSecurityError:
-        return "text", "[消息]", ""
+        return "text", "[消息]", "", "", []
     except (expat.ExpatError, ET.ParseError):
         root = None
 
@@ -884,8 +1155,13 @@ def _parse_xml_message(xml_str: str) -> Tuple[str, str, str]:
         u_node = root.find(".//url")
         if u_node is not None and u_node.text and u_node.text.strip():
             url = _clean_ctrl(html.unescape(u_node.text.strip()))
+        type_node = root.find(".//appmsg/type")
+        if type_node is None and root.tag.lower() == "appmsg":
+            type_node = root.find("type")
+        if type_node is not None and type_node.text and type_node.text.strip():
+            app_type = type_node.text.strip()
     else:
-        for tag, val in _extract_xml_tags_linear(cleaned, ("title", "des", "content", "url")):
+        for tag, val in _extract_xml_tags_linear(cleaned, ("title", "des", "content", "url", "type")):
             val_clean = _clean_ctrl(html.unescape(_XML_TAG_STRIP_RE.sub("", _expand_cdata(val))))
             if tag == "title" and not title:
                 title = val_clean
@@ -893,8 +1169,10 @@ def _parse_xml_message(xml_str: str) -> Tuple[str, str, str]:
                 desc = val_clean
             elif tag == "url" and not url:
                 url = val_clean
+            elif tag == "type" and not app_type:
+                app_type = val_clean
 
-    url = sanitize_http_url(url)
+    url = _clean_public_url(url)
 
     if root is not None:
         rtag = root.tag.lower()
@@ -919,20 +1197,30 @@ def _parse_xml_message(xml_str: str) -> Tuple[str, str, str]:
     if is_sys:
         body = desc or title or _XML_TAG_STRIP_RE.sub(" ", _expand_cdata(cleaned)).strip()
         body = _clean_ctrl(html.unescape(re.sub(r"\s+", " ", body)))
-        return "system", body[:300] or "[系统消息]", ""
+        return "system", body[:300] or "[系统消息]", "", "", []
     if is_appmsg:
+        if app_type == "6":
+            m_item = _collect_xml_media_fields(root, cleaned, "file")
+            fname = (m_item.get("name") if m_item else "") or title or "未命名文件"
+            if m_item and not m_item.get("name"):
+                m_item["name"] = fname
+            return "file", "[文件] " + fname, url, fname, ([m_item] if m_item else [])
         body = ("[链接] " if url else "[卡片] ") + (title or desc or "应用消息")
         if title and desc and desc != title and "<" not in desc:
             body += "\n" + desc[:300]
-        return ("link" if url else "app"), body.strip(), url
+        return ("link" if url else "app"), body.strip(), url, title, []
     if is_img:
-        return "image", "[图片]", ""
+        m_item = _collect_xml_media_fields(root, cleaned, "image")
+        return "image", "[图片]", "", (m_item.get("name", "") if m_item else ""), ([m_item] if m_item else [])
     if is_video:
-        return "video", "[视频]", ""
+        m_item = _collect_xml_media_fields(root, cleaned, "video")
+        return "video", "[视频]", "", (m_item.get("name", "") if m_item else ""), ([m_item] if m_item else [])
     if is_voice:
-        return "voice", "[语音]", ""
+        m_item = _collect_xml_media_fields(root, cleaned, "voice")
+        return "voice", "[语音]", "", (m_item.get("name", "") if m_item else ""), ([m_item] if m_item else [])
     if is_emoji:
-        return "emoji", "[表情]", ""
+        m_item = _collect_xml_media_fields(root, cleaned, "image")
+        return "emoji", "[表情]", "", (m_item.get("name", "") if m_item else ""), ([m_item] if m_item else [])
     if is_location:
         loc_parts: List[str] = []
         if root is not None:
@@ -951,22 +1239,231 @@ def _parse_xml_message(xml_str: str) -> Tuple[str, str, str]:
             if p and p not in loc_parts:
                 loc_parts.append(p)
         loc_text = ("[位置] " + " ".join(loc_parts)) if loc_parts else "[位置]"
-        return "location", loc_text, ""
+        return "location", loc_text, "", "", []
     if url:
         body = "[链接] " + (title or desc or "应用消息")
         if title and desc and desc != title and "<" not in desc:
             body += "\n" + desc[:300]
-        return "link", body.strip(), url
+        return "link", body.strip(), url, title, []
     plain = _XML_TAG_STRIP_RE.sub(" ", _expand_cdata(cleaned))
     plain = _clean_ctrl(html.unescape(re.sub(r"\s+", " ", plain)))
-    return "text", (plain[:1000] if plain else "[消息]"), url
+    return "text", (plain[:1000] if plain else "[消息]"), url, title, []
 
 
-def _finalize_result(out: Dict[str, Any]) -> Dict[str, Any]:
+def _parse_xml_message(xml_str: str) -> Tuple[str, str, str]:
+    """解析 XML 消息，返回 (kind, text, url)，绝不把原始 XML 标签泄漏进正文。"""
+    kind, text, url, _title, _medias = _parse_xml_message_full(xml_str)
+    return kind, text, url
+
+
+_EXTRA_VOICE_JSON_KEYS = (
+    "voice_text", "voicetext", "trans_text", "transtext", "transcript",
+    "translate", "asr_text", "asrtext", "recognition", "text", "content", "result",
+)
+_EXTRA_HASH_JSON_KEYS = ("hdmd5", "videomd5", "md5", "file_md5", "filemd5", "audio_md5")
+_EXTRA_LOOKUP_JSON_KEYS = (
+    "url", "download_url", "cdn_url", "cdnbigimgurl", "cdnmidimgurl", "cdnvideourl",
+    "fileid", "file_id", "aeskey", "aes_key", "media_id", "mediaid", "cache_key",
+)
+_EXTRA_NAME_JSON_KEYS = ("file_name", "filename", "name", "title")
+_EXTRA_SIZE_JSON_KEYS = ("hdlength", "file_size", "filesize", "size", "length", "totallen")
+
+
+def _extract_from_extra_json(
+    obj: Any,
+    kind: str,
+    hashes: List[str],
+    lookup_keys: List[str],
+    names: List[str],
+    sizes: List[int],
+    transcripts: List[str],
+    depth: int = 0,
+) -> None:
+    if depth > 8:
+        return
+    if isinstance(obj, list):
+        for item in obj[:64]:
+            _extract_from_extra_json(item, kind, hashes, lookup_keys, names, sizes, transcripts, depth + 1)
+        return
+    if not isinstance(obj, dict):
+        return
+    for raw_k, v in obj.items():
+        kl = str(raw_k or "").strip().lower()
+        if isinstance(v, (dict, list)):
+            _extract_from_extra_json(v, kind, hashes, lookup_keys, names, sizes, transcripts, depth + 1)
+            continue
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            if kl in _EXTRA_SIZE_JSON_KEYS:
+                iv = _parse_pos_int(int(v))
+                if iv > 0 and not (kind == "video" and iv < 256):
+                    sizes.append(iv)
+            continue
+        if not isinstance(v, str):
+            continue
+        sv = _clean_ctrl(v)
+        if not sv:
+            continue
+        if kl in _EXTRA_HASH_JSON_KEYS:
+            for m in HEX32_FIND_RE.findall(sv):
+                _append_unique(hashes, m.lower())
+        elif kl in _EXTRA_LOOKUP_JSON_KEYS:
+            _append_unique(lookup_keys, sv)
+            for m in HEX32_FIND_RE.findall(sv):
+                _append_unique(hashes, m.lower())
+        elif kl in _EXTRA_NAME_JSON_KEYS:
+            if _is_media_filename(sv):
+                _append_unique(names, _clean_filename(sv))
+        elif kl in _EXTRA_SIZE_JSON_KEYS:
+            iv = _parse_pos_int(sv)
+            if iv > 0 and not (kind == "video" and iv < 256):
+                sizes.append(iv)
+        if kind == "voice" and kl in _EXTRA_VOICE_JSON_KEYS:
+            if not _is_noise_string(sv) and not _is_media_filename(sv) and not _DIGITS_ONLY_RE.fullmatch(sv):
+                _append_unique(transcripts, sv)
+
+
+def _merge_voice_transcript(current_text: str, transcript: str) -> str:
+    trans = _clean_ctrl(transcript)
+    if not trans or _is_noise_string(trans) or _is_media_filename(trans) or _DIGITS_ONLY_RE.fullmatch(trans):
+        return current_text
+    cur = (current_text or "").strip()
+    if not cur or cur == "[语音]":
+        return "[语音]\n" + trans
+    if trans in cur:
+        return cur
+    return cur + "\n" + trans
+
+
+def _apply_raw_extra(out: Dict[str, Any], ctype: int, raw_extra: Any) -> None:
+    if raw_extra is None:
+        return
+    if isinstance(raw_extra, str):
+        raw_str = _sanitize_surrogates(raw_extra)
+        raw_bytes = raw_str.encode("utf-8", "replace")
+    elif isinstance(raw_extra, (bytes, bytearray)):
+        raw_bytes = bytes(raw_extra)
+        raw_str = pb.decode_utf8(raw_bytes, min_ratio=0.85) or ""
+    elif isinstance(raw_extra, memoryview):
+        raw_bytes = raw_extra.tobytes()
+        raw_str = pb.decode_utf8(raw_bytes, min_ratio=0.85) or ""
+    else:
+        return
+
+    if not raw_bytes:
+        return
+
+    kind = str(out.get("kind") or "")
+    is_voice = (ctype in (16, 7)) or (kind == "voice")
+    is_media = kind in ("image", "video", "file", "voice", "emoji")
+    if not is_voice and not is_media:
+        return
+
+    hashes: List[str] = []
+    lookup_keys: List[str] = []
+    names: List[str] = []
+    sizes: List[int] = []
+    transcripts: List[str] = []
+
+    stripped = raw_str.strip() if raw_str else ""
+
+    # 1) JSON 形态（纯 JSON 或内嵌 JSON）
+    jobj: Optional[Dict[str, Any]] = None
+    if stripped.startswith("{") and len(stripped) <= _JSON_MAX_TOTAL_BYTES:
+        try:
+            parsed = json.loads(stripped)
+            if isinstance(parsed, dict):
+                jobj = _sanitize_json_obj(parsed)
+        except Exception:  # noqa: BLE001
+            jobj = None
+    if jobj is None and b"{" in raw_bytes:
+        jobj = _extract_embedded_json(raw_bytes)
+    if jobj is not None:
+        _extract_from_extra_json(jobj, "voice" if is_voice else kind, hashes, lookup_keys, names, sizes, transcripts)
+
+    # 2) XML 形态
+    if stripped and _looks_like_xml_message(stripped, strict_for_text=False):
+        xml_m = _collect_xml_media_fields(None, stripped, "image" if kind == "emoji" else kind)
+        if xml_m:
+            for h in xml_m.get("hashes") or ():
+                _append_unique(hashes, h)
+            for lk in xml_m.get("lookup_keys") or ():
+                _append_unique(lookup_keys, lk)
+            if xml_m.get("name"):
+                _append_unique(names, xml_m["name"])
+            if xml_m.get("size"):
+                sizes.append(int(xml_m["size"]))
+        if is_voice:
+            for _tag, val in _extract_xml_tags_linear(stripped, ("voicetrans", "translate", "transcript", "text", "content", "result")):
+                vc = _clean_ctrl(html.unescape(_XML_TAG_STRIP_RE.sub("", _expand_cdata(val))))
+                if vc and not _is_noise_string(vc) and not _is_media_filename(vc) and not _DIGITS_ONLY_RE.fullmatch(vc):
+                    _append_unique(transcripts, vc)
+    elif raw_bytes:
+        # 3) Protobuf / 字节流形态
+        if jobj is None and pb.looks_like_pb(raw_bytes):
+            pb_medias = extract_media_list(raw_bytes, default_kind="image" if kind == "emoji" else kind)
+            for pm in pb_medias:
+                for h in pm.get("hashes") or ():
+                    _append_unique(hashes, h)
+                for lk in pm.get("lookup_keys") or ():
+                    _append_unique(lookup_keys, lk)
+                if pm.get("name"):
+                    _append_unique(names, pm["name"])
+                if pm.get("size"):
+                    sizes.append(int(pm["size"]))
+            if is_voice:
+                for s in _deep_pb_strings(raw_bytes):
+                    if s and not _is_noise_string(s) and not _is_media_filename(s) and not _DIGITS_ONLY_RE.fullmatch(s):
+                        _append_unique(transcripts, s)
+        else:
+            # 普通文本或裸字节兜底
+            for m in HEX32_FIND_RE.findall(raw_bytes.decode("latin-1", "ignore")):
+                _append_unique(hashes, m.lower())
+            for u in _extract_raw_urls_in_bytes(raw_bytes):
+                _append_unique(lookup_keys, u)
+            if is_voice and stripped and jobj is None and not stripped.startswith("<"):
+                cs = _clean_ctrl(stripped)
+                if cs and not _is_noise_string(cs) and not _is_media_filename(cs) and not _DIGITS_ONLY_RE.fullmatch(cs):
+                    _append_unique(transcripts, cs)
+
+    # 合并媒体补充特征
+    if is_media and (hashes or lookup_keys or names or sizes):
+        media_items = out.setdefault("media_items", [])
+        if not media_items:
+            media_items.append({
+                "name": names[0] if names else "",
+                "kind": "image" if kind == "emoji" else kind,
+                "size": sizes[0] if sizes else 0,
+                "hashes": list(hashes),
+                "url": "",
+                "lookup_keys": list(lookup_keys),
+            })
+        else:
+            target = media_items[0]
+            target.setdefault("hashes", [])
+            target.setdefault("lookup_keys", [])
+            for h in hashes:
+                _append_unique(target["hashes"], h)
+            for lk in lookup_keys:
+                _append_unique(target["lookup_keys"], lk)
+            if not target.get("name") and names:
+                target["name"] = names[0]
+            if not target.get("size") and sizes:
+                target["size"] = sizes[0]
+        if not out.get("title") and names:
+            out["title"] = names[0]
+
+    # 合并语音转文字
+    if is_voice and transcripts:
+        out["text"] = _merge_voice_transcript(out.get("text") or "[语音]", "\n".join(transcripts))
+
+
+def _finalize_result(out: Dict[str, Any], ctype: int = 0, raw_extra: Any = None) -> Dict[str, Any]:
+    if raw_extra is not None:
+        _apply_raw_extra(out, ctype, raw_extra)
     out["text"] = _sanitize_surrogates(out.get("text") or "")
     out["title"] = _sanitize_surrogates(out.get("title") or "")
     out["quoted"] = _sanitize_surrogates(out.get("quoted") or "")
-    out["url"] = sanitize_http_url(out.get("url") or "")
+    out["url"] = _clean_public_url(out.get("url") or "")
     return out
 
 
@@ -1026,32 +1523,36 @@ def parse_message(ctype: int, raw_content: Any, raw_extra: Any = None) -> Dict[s
                 out["kind"] = "image"
                 out["text"] = items[0].get("text") or "[图片]"
                 out["title"] = items[0].get("title") or ""
-                out["url"] = sanitize_http_url(items[0].get("url") or "")
+                out["url"] = _clean_public_url(items[0].get("url") or "")
                 out["media_items"] = [items[0]["media_meta"]]
-                return _finalize_result(out)
+                return _finalize_result(out, ctype=ctype, raw_extra=raw_extra)
             out["kind"] = "record"
             out["title"] = rec["title"]
             out["record"] = rec
             out["text"] = format_record_summary(rec)
-            return _finalize_result(out)
+            return _finalize_result(out, ctype=ctype, raw_extra=raw_extra)
 
     # 2) 纯 UTF-8 / XML 形态
     direct_str = pb.decode_utf8(blob, min_ratio=0.95)
     if direct_str is not None and (blob[0] >= 0x20 or direct_str.lstrip().startswith("<")):
         stripped = _sanitize_surrogates(direct_str).strip()
         if _looks_like_xml_message(stripped, strict_for_text=(ctype in (0, 2, 80))):
-            kind, txt, url = _parse_xml_message(stripped)
+            kind, txt, url, xml_title, xml_medias = _parse_xml_message_full(stripped)
             out["kind"] = kind
             out["text"] = txt
-            out["url"] = sanitize_http_url(url)
-            return _finalize_result(out)
+            out["url"] = _clean_public_url(url)
+            if xml_title:
+                out["title"] = xml_title
+            if xml_medias:
+                out["media_items"] = xml_medias
+            return _finalize_result(out, ctype=ctype, raw_extra=raw_extra)
         if (
             (ctype in SYSTEM_CTYPES and _GROUP_UID_LIST_RE.fullmatch(stripped))
             or (ctype != 0 and _LONG_UID_LIST_RE.fullmatch(stripped))
         ):
             out["kind"] = "system"
             out["text"] = "[群成员变动]"
-            return _finalize_result(out)
+            return _finalize_result(out, ctype=ctype, raw_extra=raw_extra)
         is_json_card = (ctype == 13 or ctype in CARD_CTYPES) and stripped.startswith("{")
         if not is_json_card and (ctype in (0, 2, 80) or not pb.looks_like_pb(blob)):
             out["kind"] = "system" if ctype in SYSTEM_CTYPES else "text"
@@ -1059,7 +1560,7 @@ def parse_message(ctype: int, raw_content: Any, raw_extra: Any = None) -> Dict[s
             urls = extract_urls(stripped)
             if urls:
                 out["url"] = urls[0]
-            return _finalize_result(out)
+            return _finalize_result(out, ctype=ctype, raw_extra=raw_extra)
 
     # 3) 图片 / 文件 / 视频 / 语音 / 表情
     if ctype in (14, 101):
@@ -1068,7 +1569,7 @@ def parse_message(ctype: int, raw_content: Any, raw_extra: Any = None) -> Dict[s
         out["media_items"] = medias
         out["title"] = medias[0]["name"] if (medias and medias[0].get("name")) else ""
         out["text"] = "[图片]"
-        return _finalize_result(out)
+        return _finalize_result(out, ctype=ctype, raw_extra=raw_extra)
 
     if ctype in (15, 20):
         medias = extract_media_list(blob, default_kind="file")
@@ -1082,14 +1583,14 @@ def parse_message(ctype: int, raw_content: Any, raw_extra: Any = None) -> Dict[s
         out["title"] = fname or "未命名文件"
         out["text"] = "[文件] " + out["title"]
         out["media_items"] = medias
-        return _finalize_result(out)
+        return _finalize_result(out, ctype=ctype, raw_extra=raw_extra)
 
     if ctype in (23, 103):
         medias = extract_media_list(blob, default_kind="video")
         out["kind"] = "video"
         out["media_items"] = medias
         out["text"] = "[视频]"
-        return _finalize_result(out)
+        return _finalize_result(out, ctype=ctype, raw_extra=raw_extra)
 
     if ctype in (16, 7):
         medias = extract_media_list(blob, default_kind="voice")
@@ -1098,13 +1599,13 @@ def parse_message(ctype: int, raw_content: Any, raw_extra: Any = None) -> Dict[s
         out["kind"] = "voice"
         out["media_items"] = medias
         out["text"] = ("[语音]\n" + trans) if trans else "[语音]"
-        return _finalize_result(out)
+        return _finalize_result(out, ctype=ctype, raw_extra=raw_extra)
 
     if ctype == 29:
         out["kind"] = "emoji"
         out["text"] = "[表情]"
         out["media_items"] = extract_media_list(blob, default_kind="image")
-        return _finalize_result(out)
+        return _finalize_result(out, ctype=ctype, raw_extra=raw_extra)
 
     # 4) 引用回复（ct=36）
     if ctype == 36:
@@ -1121,7 +1622,7 @@ def parse_message(ctype: int, raw_content: Any, raw_extra: Any = None) -> Dict[s
         urls = extract_urls(out["text"])
         if urls:
             out["url"] = urls[0]
-        return _finalize_result(out)
+        return _finalize_result(out, ctype=ctype, raw_extra=raw_extra)
 
     # 5) 在线文档链接（ct=13）与各类应用/会议卡片
     if ctype == 13 or ctype in CARD_CTYPES:
@@ -1163,7 +1664,7 @@ def parse_message(ctype: int, raw_content: Any, raw_extra: Any = None) -> Dict[s
         if desc:
             body += "\n" + desc[:400]
         out["text"] = body.strip()
-        return _finalize_result(out)
+        return _finalize_result(out, ctype=ctype, raw_extra=raw_extra)
 
     # 6) 位置 / 通话 / 系统与通用 Protobuf 文本兜底
     if ctype == 6:
@@ -1171,12 +1672,12 @@ def parse_message(ctype: int, raw_content: Any, raw_extra: Any = None) -> Dict[s
         if strs and any(k in "".join(strs) for k in ("省", "市", "区", "路", "街", "号")):
             out["kind"] = "location"
             out["text"] = "[位置] " + " ".join(strs[:2])
-            return _finalize_result(out)
+            return _finalize_result(out, ctype=ctype, raw_extra=raw_extra)
 
     if ctype == 40:
         out["kind"] = "system"
         out["text"] = "[音视频通话]"
-        return _finalize_result(out)
+        return _finalize_result(out, ctype=ctype, raw_extra=raw_extra)
 
     # 检查未知类型里是否实际携带了媒体 payload
     medias = extract_media_list(blob)
@@ -1187,7 +1688,7 @@ def parse_message(ctype: int, raw_content: Any, raw_extra: Any = None) -> Dict[s
         out["media_items"] = medias
         prefix = {"image": "[图片]", "video": "[视频]", "voice": "[语音]"}.get(m0["kind"], "[文件]")
         out["text"] = ("%s %s" % (prefix, m0["name"])).strip()
-        return _finalize_result(out)
+        return _finalize_result(out, ctype=ctype, raw_extra=raw_extra)
 
     txt = _extract_layered_text(blob).strip()
     if txt:
@@ -1196,8 +1697,8 @@ def parse_message(ctype: int, raw_content: Any, raw_extra: Any = None) -> Dict[s
         urls = extract_urls(txt)
         if urls:
             out["url"] = urls[0]
-        return _finalize_result(out)
+        return _finalize_result(out, ctype=ctype, raw_extra=raw_extra)
 
     out["kind"] = "system" if ctype in SYSTEM_CTYPES else "other"
     out["text"] = "[系统通知]" if ctype in SYSTEM_CTYPES else ("[消息 type=%s]" % ctype)
-    return _finalize_result(out)
+    return _finalize_result(out, ctype=ctype, raw_extra=raw_extra)

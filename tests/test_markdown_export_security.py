@@ -137,6 +137,22 @@ class MarkdownPureFunctionTests(unittest.TestCase):
             "[🎬 视频：demo.mp4](<media/demo.mp4>)",
         )
         self.assertEqual(
+            md_media_line("media/demo.m4v", ""),
+            "[🎬 视频：demo.m4v](<media/demo.m4v>)",
+        )
+        self.assertEqual(
+            md_media_line("media/demo.webm", ""),
+            "[🎬 视频：demo.webm](<media/demo.webm>)",
+        )
+        self.assertEqual(
+            md_media_line("media/hero.avif", ""),
+            "![hero.avif](<media/hero.avif>)",
+        )
+        self.assertEqual(
+            md_media_line("media/vector.svg", ""),
+            "![vector.svg](<media/vector.svg>)",
+        )
+        self.assertEqual(
             md_media_line("media/doc [1].pdf", ""),
             "[📎 doc \\[1\\].pdf](<media/doc [1].pdf>)",
         )

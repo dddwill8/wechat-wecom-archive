@@ -63,8 +63,8 @@ def md_media_line(rel_path: str, label: str = "") -> str:
     low = rel_path.lower()
     fname = md_escape_label(label) or md_escape_label(os.path.basename(rel_path))
     dest = md_escape_dest(rel_path)
-    if low.endswith((".png", ".jpg", ".jpeg", ".gif", ".webp")):
+    if low.endswith((".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".bmp", ".svg")):
         return "![%s](<%s>)" % (fname, dest)
-    if low.endswith((".mp4", ".mov")):
+    if low.endswith((".mp4", ".mov", ".m4v", ".webm")):
         return "[🎬 视频：%s](<%s>)" % (fname, dest)
     return "[📎 %s](<%s>)" % (fname, dest)

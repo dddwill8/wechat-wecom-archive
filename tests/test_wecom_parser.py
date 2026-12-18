@@ -540,5 +540,119 @@ class WeComParserSafetyAndEdgeCasesTest(unittest.TestCase):
         self.assertEqual(wecom_parser.parse_message(29, b"\x08\x01")["kind"], "emoji")
 
 
+class WeComParserIssue71MediaAndExtraTest(unittest.TestCase):
+    """Issue #71: 深层媒体特征提取、内部 CDN 长链剥离、视频防误判、XML 媒体与 raw_extra 解析。"""
+
+    def test_imunion_cdn_url_stripped_publicly_but_kept_in_lookup_keys(self) -> None:
+        imunion_url = (
+            "https://imunion.weixin.qq.com/cgi-bin/mmae-bin/tpdownloadmedia"
+            "?param=v1_abcdef1234567890"
+        )
+        img_pb = _pb_str(2, "photo.jpg") + _pb_varint(4, 2048) + _pb_str(3, imunion_url) + _pb_str(25, "e" * 32)
+        res = wecom_parser.parse_message(14, img_pb)
+        self.assertEqual(res["kind"], "image")
+        self.assertEqual(res["url"], "")
+        self.assertEqual(len(res["media_items"]), 1)
+        m0 = res["media_items"][0]
+        self.assertEqual(m0["url"], "")
+        self.assertIn("e" * 32, m0["hashes"])
+        self.assertIn(imunion_url, m0["lookup_keys"])
+
+        # 多层包裹的合并转发子项：递归提取深层媒体 + 剥离内部 CDN 长链
+        wrapped_img = _pb_bytes(50, _pb_bytes(51, img_pb))
+        sub_img = _make_forward_sub(1700000500, 14, "外部联系人", media_blob=wrapped_img)
+        sub_txt = _make_forward_sub(1700000510, 0, "我", text="收到")
+        fwd = _make_forward_card("互通聊天记录", [sub_img, sub_txt])
+        res_fwd = wecom_parser.parse_message(4, fwd)
+        self.assertEqual(res_fwd["kind"], "record")
+        self.assertEqual(res_fwd["url"], "")
+        items = res_fwd["record"]["items"]
+        self.assertEqual(items[0]["kind"], "image")
+        self.assertEqual(items[0]["url"], "")
+        self.assertIn(imunion_url, items[0]["media_meta"]["lookup_keys"])
+        self.assertIn("e" * 32, items[0]["media_meta"]["hashes"])
+
+    def test_non_fixed_pb_hash_and_video_duration_and_thumb_filtering(self) -> None:
+        # 有 fname + size，但 MD5 落在非固定字段 55：不得带着 hashes=[] 早退
+        h_extra = "1234567890abcdef1234567890abcdef"
+        pb_blob = _pb_str(2, "slide.png") + _pb_varint(4, 4096) + _pb_str(55, h_extra)
+        res = wecom_parser.parse_message(14, pb_blob)
+        self.assertEqual(len(res["media_items"]), 1)
+        self.assertIn(h_extra, res["media_items"][0]["hashes"])
+
+        # 视频消息：f4=15（时长秒）不被误判为 size；封面图 .jpg 子描述符被剔除
+        thumb_pb = _pb_str(2, "cover.jpg") + _pb_varint(4, 12000) + _pb_str(10, "a" * 32)
+        video_pb = (
+            _pb_str(2, "demo.mp4")
+            + _pb_varint(4, 15)
+            + _pb_varint(19, 888888)
+            + _pb_str(10, "b" * 32)
+        )
+        combined = _pb_bytes(1, thumb_pb) + _pb_bytes(2, video_pb)
+        res_v = wecom_parser.parse_message(23, combined)
+        self.assertEqual(res_v["kind"], "video")
+        self.assertEqual(len(res_v["media_items"]), 1)
+        self.assertEqual(res_v["media_items"][0]["name"], "demo.mp4")
+        self.assertEqual(res_v["media_items"][0]["size"], 888888)
+        self.assertIn("b" * 32, res_v["media_items"][0]["hashes"])
+
+    def test_xml_media_and_raw_extra_parsing(self) -> None:
+        img_xml = (
+            '<msg><img md5="11111111111111111111111111111111"'
+            ' hdmd5="22222222222222222222222222222222"'
+            ' cdnbigimgurl="https://imunion.weixin.qq.com/cgi-bin/mmae-bin/tpdownloadmedia?param=v1_img"'
+            ' aeskey="aeskey1234567890abcd" length="1234" hdlength="56789"/></msg>'
+        )
+        r_img = wecom_parser.parse_message(14, img_xml)
+        self.assertEqual(r_img["kind"], "image")
+        self.assertEqual(r_img["url"], "")
+        self.assertEqual(len(r_img["media_items"]), 1)
+        self.assertEqual(r_img["media_items"][0]["hashes"][0], "22222222222222222222222222222222")
+        self.assertEqual(r_img["media_items"][0]["size"], 56789)
+        self.assertIn("aeskey1234567890abcd", r_img["media_items"][0]["lookup_keys"])
+
+        vid_xml = (
+            '<msg><video videomd5="33333333333333333333333333333333"'
+            ' thumbmd5="44444444444444444444444444444444"'
+            ' cdnvideourl="https://imunion.weixin.qq.com/cgi-bin/mmae-bin/tpdownloadmedia?param=v1_vid"'
+            ' length="987654"/></msg>'
+        )
+        r_vid = wecom_parser.parse_message(23, vid_xml)
+        self.assertEqual(r_vid["kind"], "video")
+        self.assertEqual(r_vid["media_items"][0]["hashes"], ["33333333333333333333333333333333"])
+        self.assertEqual(r_vid["media_items"][0]["size"], 987654)
+
+        app_file_xml = (
+            "<msg><appmsg><title>合同终稿</title><type>6</type>"
+            "<appattach><totallen>65536</totallen><fileext>pdf</fileext>"
+            "<fileid>fileid_contract_001</fileid></appattach></appmsg></msg>"
+        )
+        r_file = wecom_parser.parse_message(15, app_file_xml)
+        self.assertEqual(r_file["kind"], "file")
+        self.assertEqual(r_file["title"], "合同终稿.pdf")
+        self.assertIn("fileid_contract_001", r_file["media_items"][0]["lookup_keys"])
+
+        # raw_extra: JSON 为图片补充 md5/lookup_keys，为语音补充转文字
+        extra_img = json.dumps({
+            "file_md5": "55555555555555555555555555555555",
+            "fileid": "extra_fileid_999999",
+            "file_name": "extra_pic.jpg",
+        })
+        r_ex_img = wecom_parser.parse_message(14, b"\x08\x01", raw_extra=extra_img)
+        self.assertEqual(r_ex_img["kind"], "image")
+        self.assertIn("55555555555555555555555555555555", r_ex_img["media_items"][0]["hashes"])
+        self.assertIn("extra_fileid_999999", r_ex_img["media_items"][0]["lookup_keys"])
+        self.assertEqual(r_ex_img["media_items"][0]["name"], "extra_pic.jpg")
+
+        extra_voice_json = json.dumps({"voice_text": "明天上午十点开评审会"})
+        r_ex_voice = wecom_parser.parse_message(16, b"\x08\x01", raw_extra=extra_voice_json)
+        self.assertEqual(r_ex_voice["kind"], "voice")
+        self.assertEqual(r_ex_voice["text"], "[语音]\n明天上午十点开评审会")
+
+        extra_voice_pb = _pb_str(1, "来自PB扩展字段的语音转文字")
+        r_ex_voice_pb = wecom_parser.parse_message(16, b"\x08\x01", raw_extra=extra_voice_pb)
+        self.assertIn("来自PB扩展字段的语音转文字", r_ex_voice_pb["text"])
+
+
 if __name__ == "__main__":
     unittest.main()

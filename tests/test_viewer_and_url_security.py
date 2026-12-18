@@ -661,6 +661,22 @@ const renderedImg = renderMedia(complexImg);
 assert(renderedImg.includes('src="media/' + encodeURIComponent('图 #1?x=1%20(a).png') + '"'), renderedImg);
 assert(renderedImg.includes('data-zoom="media/' + encodeURIComponent('图 #1?x=1%20(a).png') + '"'), renderedImg);
 
+// Issue #71: renderMedia 支持扩展视频(.m4v/.webm)、原生音频(<audio>)、扩展图片(.avif/.bmp/.svg)
+for (const vExt of ['mp4', 'mov', 'm4v', 'webm']) {
+  const rv = renderMedia('media/clip.' + vExt);
+  assert(rv.startsWith('<video src="media/clip.' + vExt + '" controls preload="metadata">'), rv);
+}
+for (const aExt of ['mp3', 'm4a', 'wav', 'ogg', 'aac', 'flac']) {
+  const ra = renderMedia('media/voice.' + aExt);
+  assert(ra.startsWith('<audio src="media/voice.' + aExt + '" controls preload="metadata">'), ra);
+}
+for (const iExt of ['avif', 'bmp', 'svg']) {
+  const ri = renderMedia('media/pic.' + iExt);
+  assert(ri.startsWith('<img src="media/pic.' + iExt + '"'), ri);
+}
+const voiceNoCacheHtml = renderBody({kind: 'voice', text: '[语音]\n你好', media_path: '', media_kind: '', media_status: ''});
+assert(!voiceNoCacheHtml.includes('本地未缓存该媒体文件'), voiceNoCacheHtml);
+
 makeEl('lightboxImg').setAttribute('src', 'media/a.png');
 makeEl('lightbox').classList.add('open');
 closeLightbox();
@@ -705,6 +721,10 @@ assert.strictEqual(
   absMdLine,
   '![a\\[b\\]\\\\c d](</tmp/dir%3Ebad/wecom_data/1688850012345678/media/图 %231%3Fv=2%2520(1).png>)'
 );
+assert.strictEqual(mdMediaLine('media/clip.m4v', 'rel'), '[🎬 视频：clip.m4v](<media/clip.m4v>)');
+assert.strictEqual(mdMediaLine('media/clip.webm', 'rel'), '[🎬 视频：clip.webm](<media/clip.webm>)');
+assert.strictEqual(mdMediaLine('media/pic.avif', 'rel'), '![pic.avif](<media/pic.avif>)');
+assert.strictEqual(mdMediaLine('media/pic.svg', 'rel'), '![pic.svg](<media/pic.svg>)');
 
 // 非法 media_path 时不得隐藏 [图片] 占位文案；空时间消息不输出空 ## 标题
 kw = 'a`b';
