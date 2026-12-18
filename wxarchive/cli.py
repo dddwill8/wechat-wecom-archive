@@ -455,14 +455,65 @@ def _wecom_acc_label(acc) -> str:
     return "%s（%s）" % (vid, cname) if cname else vid
 
 
+def _valid_wecom_hex32(val) -> str:
+    if not isinstance(val, str):
+        return ""
+    s = val.strip()
+    if len(s) != 32:
+        return ""
+    try:
+        return bytes.fromhex(s).hex()
+    except ValueError:
+        return ""
+
+
 def _wecom_merge_captured_keys(root_base: str, captured: dict) -> dict:
     keys = load_keys(root_base)
     now_str = time.strftime("%Y-%m-%d %H:%M:%S")
     for vid, slot in captured.items():
-        cur = keys.get(vid) if isinstance(keys.get(vid), dict) else {}
-        cur.update(slot)
-        cur["captured_at"] = now_str
-        keys[vid] = cur
+        if not isinstance(slot, dict):
+            continue
+        old = keys.get(vid) if isinstance(keys.get(vid), dict) else {}
+        merged = dict(old)
+        for k, v in slot.items():
+            if k not in ("db_key", "profile_key", "extra_keys"):
+                merged[k] = v
+
+        old_db = _valid_wecom_hex32(old.get("db_key"))
+        old_prof = _valid_wecom_hex32(old.get("profile_key"))
+        new_db = _valid_wecom_hex32(slot.get("db_key"))
+        new_prof = _valid_wecom_hex32(slot.get("profile_key"))
+
+        final_db = new_db or old_db
+        final_prof = new_prof or old_prof
+        if final_db:
+            merged["db_key"] = final_db
+        if final_prof:
+            merged["profile_key"] = final_prof
+
+        primary = {k for k in (final_db, final_prof) if k}
+        raw_pool: List = []
+        if isinstance(old.get("extra_keys"), list):
+            raw_pool.extend(old["extra_keys"])
+        if old_db and old_db not in primary:
+            raw_pool.append(old_db)
+        if old_prof and old_prof not in primary:
+            raw_pool.append(old_prof)
+        if isinstance(slot.get("extra_keys"), list):
+            raw_pool.extend(slot["extra_keys"])
+
+        extras: List[str] = []
+        for item in raw_pool:
+            hx = _valid_wecom_hex32(item)
+            if hx and hx not in primary and hx not in extras:
+                extras.append(hx)
+        if extras:
+            merged["extra_keys"] = extras
+        else:
+            merged.pop("extra_keys", None)
+
+        merged["captured_at"] = now_str
+        keys[vid] = merged
     save_keys(root_base, keys)
     return keys
 
@@ -514,6 +565,9 @@ def _wecom_doctor(args) -> int:
         if prof_ok:
             key_parts.append("Profile库有效")
         key_status = " + ".join(key_parts) if key_parts else ("已失效" if cands else "未抓取")
+        missing_prof = wecom_crypto.missing_profile_db_labels(a, rec)
+        prof_core_fn = getattr(a, "profile_core_db_files", None)
+        has_prof_core = bool(prof_core_fn()) if callable(prof_core_fn) else False
 
         adb = os.path.join(root_base, a.vid, "archive.db")
         arch_status = "未归档"
@@ -536,6 +590,10 @@ def _wecom_doctor(args) -> int:
         print("      Profile    %s（会话名快照 %d 个）" % (a.profile_id or "未绑定", len(a.conv_name_hints())))
         print("      消息库体积 %.2f MB · 最近活跃 %s" % (a.msg_storage_size() / 1e6, mtime_s))
         print("      密钥状态   %s" % key_status)
+        if missing_prof:
+            print("      Profile库  缺少匹配密钥：%s（请运行 `wxarchive -p wecom key` 补抓）" % ", ".join(missing_prof))
+        elif has_prof_core and cands:
+            print("      Profile库  核心加密库已全部解锁")
         print("      归档状态   %s" % arch_status)
 
     print("\n== 密钥缓存文件 ==")
@@ -558,7 +616,11 @@ def _wecom_key(args) -> int:
     keys = _wecom_merge_captured_keys(root_base, captured)
     print("\n已更新密钥池：%s（权限 600）" % keys_file(root_base))
     for vid in sorted(captured):
-        roles = [k for k in ("db_key", "profile_key") if captured[vid].get(k)]
+        slot = captured[vid] if isinstance(captured[vid], dict) else {}
+        roles = [k for k in ("db_key", "profile_key") if slot.get(k)]
+        extras = slot.get("extra_keys") or []
+        if isinstance(extras, list) and extras:
+            roles.append("extra_keys x%d" % len(extras))
         print("  · 账号 %s 已解锁（%s）" % (vid, ", ".join(roles)))
     if args.wxid and args.wxid not in keys:
         print("  ⚠ 你指定的账号 %s 本次不在企微进程内存中；请在企微切换到该企业后重跑一次 key。" % args.wxid)
@@ -652,16 +714,21 @@ def _wecom_run(args) -> int:
         print("没有找到企业微信本地数据目录。")
         return 1
 
-    # 判断是否需要先抓密钥
+    # 判断是否需要先抓密钥（含 Profile 核心库缺密钥时的在线补齐）
     need_capture = False
+    missing_prof_capture = False
     if getattr(args, "all", False):
         unlocked = [a for a in accts_all if wecom_crypto.account_has_valid_key(a, keys.get(a.vid))]
         if not unlocked:
             need_capture = True
+        elif any(wecom_crypto.missing_profile_db_labels(a, keys.get(a.vid)) for a in unlocked):
+            missing_prof_capture = True
     else:
         target = wecom_paths.pick_account(args.wxid, prefer_keys=keys)
         if not wecom_crypto.account_has_valid_key(target, keys.get(target.vid)):
             need_capture = True
+        elif wecom_crypto.missing_profile_db_labels(target, keys.get(target.vid)):
+            missing_prof_capture = True
 
     if need_capture:
         if args.no_capture:
@@ -672,6 +739,22 @@ def _wecom_run(args) -> int:
         if not captured:
             return 1
         keys = _wecom_merge_captured_keys(root_base, captured)
+    elif missing_prof_capture and not args.no_capture:
+        print("检测到部分 Profile 核心加密库缺少密钥，尝试在线扫描补齐（无需重启企微）…")
+        try:
+            captured = wecom_keycap.capture_all(accts_all, max_mb=args.max_dump_mb)
+        except (SystemExit, RuntimeError, OSError) as exc:
+            detail = _clean_term_line(exc)
+            if detail:
+                print("告警：补抓 Profile 核心库密钥失败（%s），将继续使用现有有效密钥完成主库归档。" % detail)
+            else:
+                print("告警：补抓 Profile 核心库密钥失败，将继续使用现有有效密钥完成主库归档。")
+            captured = {}
+        else:
+            if captured:
+                keys = _wecom_merge_captured_keys(root_base, captured)
+            else:
+                print("告警：未能补抓到新的 Profile 核心库密钥，将继续使用现有有效密钥完成主库归档。")
 
     targets = _wecom_select_targets(args, root_base, keys)
     any_ok = False
@@ -689,6 +772,12 @@ def _wecom_run(args) -> int:
             continue
         print("\n附件匹配与归一化入库…")
         if _wecom_export_one(acc, adir, args.max_media_mb, viewer_limit=args.viewer_limit) == 0:
+            missing_prof = wecom_crypto.missing_profile_db_labels(acc, rec)
+            if missing_prof:
+                print(
+                    "  提示：账号 %s 尚有 Profile 核心库缺少密钥（%s），可运行 `wxarchive -p wecom key` 补抓以补全语音转文字等数据。"
+                    % (_wecom_acc_label(acc), ", ".join(missing_prof))
+                )
             any_ok = True
     if any_ok:
         hub_mod.maybe_refresh_default_hub(explicit_workdir=bool(args.workdir))
@@ -1134,6 +1223,12 @@ def _sync_wecom(
                 print("告警：企业微信账号 %s 归档导出失败。" % acc_label)
                 fail_cnt += 1
                 continue
+            missing_prof = wecom_crypto.missing_profile_db_labels(acc, rec)
+            if missing_prof:
+                print(
+                    "  提示：账号 %s 尚有 Profile 核心库缺少密钥（%s），可运行 `wxarchive -p wecom key` 补抓以补全语音转文字等数据。"
+                    % (acc_label, ", ".join(missing_prof))
+                )
             ok_cnt += 1
         except (OSError, sqlite3.Error, ValueError, SystemExit) as exc:
             print("告警：企业微信账号 %s 同步失败：%s" % (acc_label, _clean_term_line(exc)))

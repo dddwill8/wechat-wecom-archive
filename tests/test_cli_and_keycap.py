@@ -1352,5 +1352,210 @@ class CliHardeningAndAtomicWriteTest(unittest.TestCase):
                 self.assertEqual(stat.S_IMODE((sub_dirs[0] / "chat.md").stat().st_mode), 0o600)
 
 
+class WeComProfileKeycapAndCliHintsTest(unittest.TestCase):
+    """Issue #81：企微 Profile 核心加密库（含 voice_records.db）扫描、extra_keys 增量合并与 doctor/run 提示。"""
+
+    @staticmethod
+    def _make_plain_page1(tmp: str, name: str = "plain.db") -> bytes:
+        p = os.path.join(tmp, name)
+        con = sqlite3.connect(p)
+        con.execute("PRAGMA page_size=4096")
+        con.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
+        con.commit()
+        con.close()
+        return Path(p).read_bytes()[: wecom_crypto.PAGE_SIZE]
+
+    def test_scan_blobs_dual_vs_triple_keys_and_merge_extra_keys(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            plain_p1 = self._make_plain_page1(tmp)
+            k_db = bytes.fromhex("11" * 16)
+            k_prof = bytes.fromhex("22" * 16)
+            k_voice = bytes.fromhex("33" * 16)
+            k_old_extra = bytes.fromhex("44" * 16)
+
+            vid = "1688850000000081"
+            data_root = os.path.join(tmp, "WXWork", "Data", vid)
+            profile_dir = os.path.join(tmp, "Documents", "Profiles", "A" * 32)
+            os.makedirs(os.path.join(data_root, "Data"), exist_ok=True)
+            os.makedirs(os.path.join(profile_dir, "Messages1"), exist_ok=True)
+            os.makedirs(os.path.join(profile_dir, "VOICE_RECORDS"), exist_ok=True)
+            os.makedirs(os.path.join(profile_dir, "Contact"), exist_ok=True)
+
+            acc = WeComAccount(
+                vid=vid,
+                container=tmp,
+                data_root=data_root,
+                profile_id="A" * 32,
+                profile_dir=profile_dir,
+            )
+            Path(acc.message_db).write_bytes(wecom_crypto.encrypt_page(k_db, plain_p1, 1))
+            Path(acc.profile_info_db).write_bytes(wecom_crypto.encrypt_page(k_prof, plain_p1, 1))
+            Path(acc.profile_session_db).write_bytes(wecom_crypto.encrypt_page(k_prof, plain_p1, 1))
+            Path(acc.profile_contact_db).write_bytes(wecom_crypto.encrypt_page(k_prof, plain_p1, 1))
+            blob = os.path.join(tmp, "rw_0.bin")
+            Path(blob).write_bytes(b"\x00" * 64)
+
+            # 1) 仅双密钥（voice_records.db 与 Info.db 同密钥）：不生成空 extra_keys
+            Path(acc.profile_voice_db).write_bytes(wecom_crypto.encrypt_page(k_prof, plain_p1, 1))
+            targets, _spec = wecom_keycap.build_scan_targets([acc])
+            labels = [lbl for lbl, _p, _b in targets]
+            self.assertIn(f"{vid}:db", labels)
+            self.assertIn(f"{vid}:prof", labels)
+            self.assertIn(f"{vid}:voice", labels)
+            self.assertIn(f"{vid}:psess", labels)
+            self.assertIn(f"{vid}:pcont", labels)
+            self.assertTrue(all(len(lbl.encode("utf-8")) < 64 for lbl in labels))
+
+            fake_proc_dual = subprocess.CompletedProcess(
+                args=["scanner"],
+                returncode=0,
+                stdout=f"HIT\t{vid}:db\t{k_db.hex()}\nHIT\t{vid}:prof\t{k_prof.hex()}\n",
+                stderr="",
+            )
+            with mock.patch("wxarchive.wecom.keycap.compile_scanner", return_value="/fake/wecom_scan"), \
+                 mock.patch("wxarchive.wecom.keycap.subprocess.run", return_value=fake_proc_dual):
+                found_dual = wecom_keycap.scan_blobs_for_keys([acc], [blob], tmp)
+            self.assertEqual(found_dual, {vid: {"db_key": k_db.hex(), "profile_key": k_prof.hex()}})
+            self.assertNotIn("extra_keys", found_dual[vid])
+
+            # 2) 三把不同密钥：voice_records.db 使用独立密钥 k_voice，写入 extra_keys
+            Path(acc.profile_voice_db).write_bytes(wecom_crypto.encrypt_page(k_voice, plain_p1, 1))
+            fake_proc_triple = subprocess.CompletedProcess(
+                args=["scanner"],
+                returncode=0,
+                stdout=(
+                    f"HIT\t{vid}:voice\t{k_voice.hex()}\n"
+                    f"HIT\t{vid}:db\t{k_db.hex()}\n"
+                    f"HIT\t{vid}:prof\t{k_prof.hex()}\n"
+                ),
+                stderr="",
+            )
+            with mock.patch("wxarchive.wecom.keycap.compile_scanner", return_value="/fake/wecom_scan"), \
+                 mock.patch("wxarchive.wecom.keycap.subprocess.run", return_value=fake_proc_triple):
+                found_triple = wecom_keycap.scan_blobs_for_keys([acc], [blob], tmp)
+            self.assertEqual(
+                found_triple,
+                {
+                    vid: {
+                        "db_key": k_db.hex(),
+                        "profile_key": k_prof.hex(),
+                        "extra_keys": [k_voice.hex()],
+                    }
+                },
+            )
+
+            # 3) _wecom_merge_captured_keys 增量保留历史 extra_keys，不丢旧密钥
+            wc_root = os.path.join(tmp, "wecom_data")
+            cli.save_keys(wc_root, {
+                vid: {
+                    "db_key": k_db.hex(),
+                    "profile_key": k_prof.hex(),
+                    "extra_keys": [k_old_extra.hex()],
+                }
+            })
+            merged = cli._wecom_merge_captured_keys(wc_root, found_triple)
+            self.assertEqual(merged[vid]["db_key"], k_db.hex())
+            self.assertEqual(merged[vid]["profile_key"], k_prof.hex())
+            self.assertEqual(merged[vid]["extra_keys"], [k_old_extra.hex(), k_voice.hex()])
+
+            # 4) SimpleNamespace 测试桩（仅含部分属性）兼容 build_scan_targets
+            stub = SimpleNamespace(vid=vid, message_db=acc.message_db)
+            stub_targets, _ = wecom_keycap.build_scan_targets([stub])
+            self.assertEqual([lbl for lbl, _p, _b in stub_targets], [f"{vid}:db"])
+
+    def test_wecom_doctor_and_run_missing_profile_db_hints_and_capture(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            plain_p1 = self._make_plain_page1(tmp)
+            k_db = bytes.fromhex("aa" * 16)
+            k_voice = bytes.fromhex("bb" * 16)
+            vid = "1688850000000082"
+            data_root = os.path.join(tmp, "WXWork", "Data", vid)
+            profile_dir = os.path.join(tmp, "Documents", "Profiles", "B" * 32)
+            os.makedirs(os.path.join(data_root, "Data"), exist_ok=True)
+            os.makedirs(os.path.join(profile_dir, "VOICE_RECORDS"), exist_ok=True)
+            acc = WeComAccount(
+                vid=vid,
+                container=tmp,
+                data_root=data_root,
+                profile_id="B" * 32,
+                profile_dir=profile_dir,
+            )
+            Path(acc.message_db).write_bytes(wecom_crypto.encrypt_page(k_db, plain_p1, 1))
+            Path(acc.profile_voice_db).write_bytes(wecom_crypto.encrypt_page(k_voice, plain_p1, 1))
+
+            wc_root = os.path.join(tmp, "wecom_data")
+            cli.save_keys(wc_root, {vid: {"db_key": k_db.hex()}})
+
+            # 1) _wecom_doctor 明确提示 VOICE_RECORDS/voice_records.db 缺少密钥并给出补抓指引
+            buf_doc = io.StringIO()
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch("wxarchive.cli.wecom_paths.find_app", return_value=None))
+                stack.enter_context(mock.patch("wxarchive.cli.wecom_keycap.wecom_pid", return_value=None))
+                stack.enter_context(mock.patch("wxarchive.cli.keycap.sip_status", return_value="enabled"))
+                stack.enter_context(mock.patch("wxarchive.cli.wecom_paths.find_accounts", return_value=[acc]))
+                stack.enter_context(mock.patch("wxarchive.cli.wecom_paths.pick_account", return_value=acc))
+                stack.enter_context(contextlib.redirect_stdout(buf_doc))
+                rc_doc = cli._wecom_doctor(SimpleNamespace(workdir=wc_root, wxid=None))
+            self.assertEqual(rc_doc, 0)
+            out_doc = buf_doc.getvalue()
+            self.assertIn("VOICE_RECORDS/voice_records.db", out_doc)
+            self.assertIn("wxarchive -p wecom key", out_doc)
+
+            # 2) _wecom_run 未传 --no-capture 时触发在线补抓；即使未新增命中，主库仍有效则告警后继续完成归档
+            buf_run = io.StringIO()
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch("wxarchive.cli.wecom_paths.find_accounts", return_value=[acc]))
+                stack.enter_context(mock.patch("wxarchive.cli.wecom_paths.pick_account", return_value=acc))
+                m_cap = stack.enter_context(mock.patch("wxarchive.cli.wecom_keycap.capture_all", return_value={}))
+                stack.enter_context(mock.patch("wxarchive.cli.wecom_crypto.decrypt_account", return_value=(1, [("profile/VOICE_RECORDS/voice_records.db", "badkey")])))
+                stack.enter_context(mock.patch("wxarchive.cli._wecom_export_one", return_value=0))
+                stack.enter_context(mock.patch("wxarchive.cli.hub_mod.maybe_refresh_default_hub", return_value=None))
+                stack.enter_context(contextlib.redirect_stdout(buf_run))
+                rc_run = cli._wecom_run(SimpleNamespace(
+                    workdir=wc_root, wxid=None, all=False, no_capture=False,
+                    max_dump_mb=1536, max_media_mb=50, viewer_limit=0,
+                ))
+            self.assertEqual(rc_run, 0)
+            m_cap.assert_called_once()
+            out_run = buf_run.getvalue()
+            self.assertIn("告警", out_run)
+            self.assertIn("VOICE_RECORDS/voice_records.db", out_run)
+
+            # 3) _wecom_run 补抓时 capture_all 抛出 SystemExit / RuntimeError / OSError，仍应告警并继续完成主库归档
+            for exc in (
+                SystemExit("未检测到运行中的企业微信进程"),
+                RuntimeError("lldb attach failed"),
+                OSError("lldb not found"),
+            ):
+                buf_err = io.StringIO()
+                with contextlib.ExitStack() as stack:
+                    stack.enter_context(mock.patch("wxarchive.cli.wecom_paths.find_accounts", return_value=[acc]))
+                    stack.enter_context(mock.patch("wxarchive.cli.wecom_paths.pick_account", return_value=acc))
+                    m_cap_err = stack.enter_context(
+                        mock.patch("wxarchive.cli.wecom_keycap.capture_all", side_effect=exc)
+                    )
+                    m_dec = stack.enter_context(
+                        mock.patch(
+                            "wxarchive.cli.wecom_crypto.decrypt_account",
+                            return_value=(1, [("profile/VOICE_RECORDS/voice_records.db", "badkey")]),
+                        )
+                    )
+                    m_exp = stack.enter_context(mock.patch("wxarchive.cli._wecom_export_one", return_value=0))
+                    stack.enter_context(mock.patch("wxarchive.cli.hub_mod.maybe_refresh_default_hub", return_value=None))
+                    stack.enter_context(contextlib.redirect_stdout(buf_err))
+                    rc_err = cli._wecom_run(SimpleNamespace(
+                        workdir=wc_root, wxid=None, all=False, no_capture=False,
+                        max_dump_mb=1536, max_media_mb=50, viewer_limit=0,
+                    ))
+                self.assertEqual(rc_err, 0)
+                m_cap_err.assert_called_once()
+                m_dec.assert_called_once()
+                m_exp.assert_called_once()
+                out_err = buf_err.getvalue()
+                self.assertIn("告警", out_err)
+                self.assertIn(str(exc), out_err)
+                self.assertIn("VOICE_RECORDS/voice_records.db", out_err)
+
+
 if __name__ == "__main__":
     unittest.main()

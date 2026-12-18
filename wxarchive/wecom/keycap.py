@@ -17,7 +17,7 @@ import shutil
 import subprocess
 import tempfile
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from .. import keycap as wx_keycap
 from . import crypto, paths
@@ -545,6 +545,34 @@ def compile_scanner(out_bin: str) -> str:
     return out_bin
 
 
+_SCAN_ROLE_ATTRS: Tuple[Tuple[str, str], ...] = (
+    ("db", "message_db"),
+    ("prof", "profile_info_db"),
+    ("voice", "profile_voice_db"),
+    ("psess", "profile_session_db"),
+    ("pcont", "profile_contact_db"),
+)
+_PROFILE_SCAN_ROLES: Tuple[str, ...] = ("prof", "voice", "psess", "pcont")
+
+
+def _account_scan_candidates(acc) -> List[Tuple[str, str]]:
+    """安全探测单个账号待扫描的常规 .db 路径（兼容部分属性的测试桩，去重路径）。"""
+    out: List[Tuple[str, str]] = []
+    seen_paths = set()
+    for role, attr in _SCAN_ROLE_ATTRS:
+        dbp = getattr(acc, attr, None)
+        if not isinstance(dbp, str) or not dbp:
+            continue
+        if not paths._is_safe_regular_file(dbp):
+            continue
+        abs_p = os.path.abspath(dbp)
+        if abs_p in seen_paths:
+            continue
+        seen_paths.add(abs_p)
+        out.append((role, dbp))
+    return out
+
+
 def build_scan_targets(accounts: List[paths.WeComAccount]) -> Tuple[List[Tuple[str, str, bytes]], str]:
     """为所有企业账号构造待匹配的 page1 目标列表：[(label, db_path, page1), ...]。"""
     targets: List[Tuple[str, str, bytes]] = []
@@ -552,16 +580,17 @@ def build_scan_targets(accounts: List[paths.WeComAccount]) -> Tuple[List[Tuple[s
     for acc in accounts:
         if not acc.vid or any(ch.isspace() or ch == "\x00" for ch in acc.vid):
             raise ValueError("账号 vid 包含空白或非法控制字符：%r" % (acc.vid,))
-        for role, dbp in (("db", acc.message_db), ("prof", acc.profile_info_db)):
-            if not dbp or not os.path.isfile(dbp):
+        for role, dbp in _account_scan_candidates(acc):
+            label = "%s:%s" % (acc.vid, role)
+            if len(label.encode("utf-8")) >= 64:
                 continue
             try:
-                with open(dbp, "rb") as f:
+                f, _ = crypto._open_regular_readonly(dbp)
+                with f:
                     p1 = f.read(crypto.PAGE_SIZE)
             except OSError:
                 continue
             if len(p1) == crypto.PAGE_SIZE and crypto.has_wecom_shape(p1):
-                label = "%s:%s" % (acc.vid, role)
                 frag_hex = p1[16:24].hex()
                 ct0_hex = (p1[8:16] + p1[24:32]).hex()
                 targets.append((label, dbp, p1))
@@ -571,8 +600,8 @@ def build_scan_targets(accounts: List[paths.WeComAccount]) -> Tuple[List[Tuple[s
 
 def scan_blobs_for_keys(accounts: List[paths.WeComAccount],
                         blob_files: List[str],
-                        work_tmp: str) -> Dict[str, Dict[str, str]]:
-    """在内存切片文件中同时扫描匹配全部账号的密钥，返回 {vid: {"db_key": ..., "profile_key": ...}}。"""
+                        work_tmp: str) -> Dict[str, Dict[str, Any]]:
+    """在内存切片文件中同时扫描匹配全部账号的密钥，返回 {vid: {"db_key": ..., "profile_key": ..., ...}}。"""
     targets, spec_text = build_scan_targets(accounts)
     if not targets or not blob_files:
         return {}
@@ -607,7 +636,7 @@ def scan_blobs_for_keys(accounts: List[paths.WeComAccount],
             "：%s" % err_msg if err_msg else "。",
         ))
 
-    found: Dict[str, Dict[str, str]] = {}
+    role_hits: Dict[str, Dict[str, str]] = {}
     for ln in proc.stdout.splitlines():
         if not ln.startswith("HIT\t"):
             continue
@@ -625,31 +654,58 @@ def scan_blobs_for_keys(accounts: List[paths.WeComAccount],
         if not crypto.verify_key_bytes(kb, p1):
             continue
         vid, role = lbl.split(":", 1)
-        slot = found.setdefault(vid, {})
-        if role == "db":
-            slot["db_key"] = key_hex
-        elif role == "prof":
-            slot["profile_key"] = key_hex
+        role_hits.setdefault(vid, {})[role] = kb.hex()
 
-    # 用已命中的全部 key 交叉补验同一账号的另一套库（若两套库恰好同 key）
-    all_keys = {bytes.fromhex(hx) for rec in found.values() for hx in rec.values()}
-    for acc in accounts:
-        for role, field, dbp in (("db", "db_key", acc.message_db),
-                                 ("prof", "profile_key", acc.profile_info_db)):
-            if not dbp or not os.path.isfile(dbp):
-                continue
-            if found.get(acc.vid, {}).get(field):
-                continue
-            for kb in all_keys:
-                if crypto.test_key(dbp, kb):
-                    found.setdefault(acc.vid, {})[field] = kb.hex()
+    # 用已命中的全部 key 交叉补验同一/其他账号的全部待扫核心库（含 Profile 语音/会话/联系人库）
+    all_keys: List[bytes] = []
+    seen_kb = set()
+    for rmap in role_hits.values():
+        for hx in rmap.values():
+            kb = bytes.fromhex(hx)
+            if kb not in seen_kb:
+                seen_kb.add(kb)
+                all_keys.append(kb)
+
+    if all_keys:
+        for acc in accounts:
+            for role, dbp in _account_scan_candidates(acc):
+                if role_hits.get(acc.vid, {}).get(role):
+                    continue
+                for kb in all_keys:
+                    if crypto.test_key(dbp, kb):
+                        role_hits.setdefault(acc.vid, {})[role] = kb.hex()
+                        break
+
+    found: Dict[str, Dict[str, Any]] = {}
+    for vid, rmap in role_hits.items():
+        slot: Dict[str, Any] = {}
+        db_key = rmap.get("db", "")
+        if db_key:
+            slot["db_key"] = db_key
+        prof_key = rmap.get("prof", "")
+        if not prof_key:
+            for role in _PROFILE_SCAN_ROLES:
+                if rmap.get(role):
+                    prof_key = rmap[role]
                     break
+        if prof_key:
+            slot["profile_key"] = prof_key
+        known = {k for k in (db_key, prof_key) if k}
+        extras: List[str] = []
+        for role in _PROFILE_SCAN_ROLES:
+            kh = rmap.get(role, "")
+            if kh and kh not in known and kh not in extras:
+                extras.append(kh)
+        if extras:
+            slot["extra_keys"] = extras
+        if slot:
+            found[vid] = slot
 
     return found
 
 
 def capture_all(accounts: Optional[List[paths.WeComAccount]] = None,
-                max_mb: int = 1536) -> Dict[str, Dict[str, str]]:
+                max_mb: int = 1536) -> Dict[str, Dict[str, Any]]:
     """附加当前运行的原版企业微信主进程，一次扫描提取内存中所有已加载账号的 16 字节密钥。"""
     if isinstance(max_mb, bool) or not isinstance(max_mb, int) or max_mb < 0:
         raise ValueError("max_mb 必须为 >= 0 的整数：%r" % (max_mb,))
