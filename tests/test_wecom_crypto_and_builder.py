@@ -4224,3 +4224,227 @@ class WeComBuilderDedupAndHealTest(unittest.TestCase):
                 self.assertEqual(meta5.get("corp_name"), "兜底企业")
             finally:
                 vcon5.close()
+
+    def test_i81_voice_records_decrypt_multiformat_and_cross_db_heal(self):
+        """Issue #81：extra_keys 解密 voice_records.db + 多格式语音转文字提取 + 无 svrid Info.db 跨库原地自愈。"""
+        def _varint(v: int) -> bytes:
+            out = bytearray()
+            while v >= 0x80:
+                out.append((v & 0x7F) | 0x80)
+                v >>= 7
+            out.append(v)
+            return bytes(out)
+
+        def _pb_bytes(fno: int, b: bytes) -> bytes:
+            return _varint((fno << 3) | 2) + _varint(len(b)) + b
+
+        def _pb_str(fno: int, s: str) -> bytes:
+            return _pb_bytes(fno, s.encode("utf-8"))
+
+        def _pb_varint(fno: int, v: int) -> bytes:
+            return _varint((fno << 3) | 0) + _varint(v)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vid = "1688858100000081"
+            pid = "C" * 32
+            container = os.path.join(tmp, "container")
+            data_root = os.path.join(container, "Library", "Application Support", "WXWork", "Data", vid)
+            profile_dir = os.path.join(container, "Documents", "Profiles", pid)
+            os.makedirs(os.path.join(data_root, "Data"), exist_ok=True)
+            os.makedirs(os.path.join(profile_dir, "Messages1"), exist_ok=True)
+            os.makedirs(os.path.join(profile_dir, "VOICE_RECORDS"), exist_ok=True)
+
+            acc = WeComAccount(
+                vid=vid,
+                container=container,
+                data_root=data_root,
+                profile_id=pid,
+                profile_dir=profile_dir,
+            )
+
+            # 1) 构造 3 把独立密钥的加密库并验证 missing_profile_db_labels 与 decrypt_account 凭 extra_keys 解开 voice_records.db
+            k_db = bytes.fromhex("10" * 16)
+            k_prof = bytes.fromhex("20" * 16)
+            k_voice = bytes.fromhex("30" * 16)
+
+            plain_msg_src = os.path.join(tmp, "plain_msg_src.db")
+            con = sqlite3.connect(plain_msg_src)
+            con.execute("PRAGMA page_size=4096")
+            con.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
+            con.commit()
+            con.close()
+            _encrypt_plain_db(plain_msg_src, acc.message_db, k_db)
+            _encrypt_plain_db(plain_msg_src, acc.profile_info_db, k_prof)
+
+            # 构造真实多格式 voice_records.db，并加密到 acc.profile_voice_db
+            plain_vr_src = os.path.join(tmp, "plain_vr_src.db")
+            vr_con = sqlite3.connect(plain_vr_src)
+            vr_con.execute("PRAGMA page_size=4096")
+            # 表 1: (id BLOB, data BLOB) — id 为 30680201... fileid BLOB，data 为含非 UTF-8 字节的 Protobuf（验证无损读取）
+            fileid_blob_key = b"30680201000461305f020100020400001234"
+            pb_trans_1 = (
+                _pb_bytes(1, b"\x80\xfe\xff\x90\x01\x02")
+                + _pb_str(2, "2026_12_18_19_00_00_001.silk")
+                + _pb_str(3, "明天下午两点在三楼会议室评审")
+            )
+            vr_con.execute("CREATE TABLE vr_blob_kv (id BLOB, data BLOB)")
+            vr_con.execute("INSERT INTO vr_blob_kv VALUES (?, ?)", (fileid_blob_key, pb_trans_1))
+
+            # 表 2: (key TEXT, pb_content TEXT) — TEXT 亲和列存原始二进制 Protobuf，key 为 .silk 词干
+            silk_stem = "2026_12_18_19_32_50_581"
+            pb_trans_2 = _pb_bytes(1, b"\xff\xfe\x80\x81") + _pb_str(4, "合同附件我已经同步到群文件了")
+            vr_con.execute("CREATE TABLE vr_silk_kv (key TEXT, pb_content TEXT)")
+            vr_con.execute("INSERT INTO vr_silk_kv VALUES (?, ?)", (silk_stem, pb_trans_2))
+
+            # 表 3: (cache_key TEXT, value TEXT) — 64 位 hex（对应 extra_content 32B 二进制键）+ JSON 格式转文字
+            bin32_key = bytes.fromhex("ab" * 32)
+            vr_con.execute("CREATE TABLE vr_json_kv (cache_key TEXT, value TEXT)")
+            vr_con.execute(
+                "INSERT INTO vr_json_kv VALUES (?, ?)",
+                (bin32_key.hex(), json.dumps({"code": 0, "trans_text": "这个方案今晚下班前发我"}, ensure_ascii=False)),
+            )
+
+            # 表 4: (client_id TEXT, info TEXT) — 十六进制包裹的 XML 转文字
+            xml_payload = "<msg><voicetrans>收到马上安排部署</voicetrans></msg>".encode("utf-8").hex()
+            vr_con.execute("CREATE TABLE vr_client_kv (client_id TEXT, info TEXT)")
+            vr_con.execute("INSERT INTO vr_client_kv VALUES (?, ?)", ("cli_voice_8104", xml_payload))
+            vr_con.commit()
+            vr_con.close()
+            _encrypt_plain_db(plain_vr_src, acc.profile_voice_db, k_voice)
+
+            rec_missing = {"db_key": k_db.hex(), "profile_key": k_prof.hex()}
+            self.assertEqual(
+                wecom_crypto.missing_profile_db_labels(acc, rec_missing),
+                ["VOICE_RECORDS/voice_records.db"],
+            )
+
+            rec_full = {"db_key": k_db.hex(), "profile_key": k_prof.hex(), "extra_keys": [k_voice.hex()]}
+            self.assertEqual(wecom_crypto.missing_profile_db_labels(acc, rec_full), [])
+
+            dec_dir = os.path.join(tmp, "dec")
+            ok_cnt, failed = wecom_crypto.decrypt_account(acc, dec_dir, rec_full, verbose=False)
+            self.assertEqual(failed, [])
+            self.assertEqual(ok_cnt, 3)
+            self.assertTrue(os.path.isfile(os.path.join(dec_dir, "profile", "VOICE_RECORDS", "voice_records.db")))
+
+            # 2) 用合成主库 message.db + Info.db（含非消息语音辅助表 & 无 svrid 带转文字语音行）验证全链路提取与存量自愈
+            data_msg = os.path.join(dec_dir, "data", "message.db")
+            prof_msg = os.path.join(dec_dir, "profile", "Messages1", "Info.db")
+            os.unlink(data_msg)
+            os.unlink(prof_msg)
+
+            mcon = sqlite3.connect(data_msg)
+            mcon.execute(
+                "CREATE TABLE message_table ("
+                "message_id INTEGER, server_id INTEGER, client_id TEXT, conversation_id TEXT, sender_id TEXT,"
+                " send_time INTEGER, content_type INTEGER, content BLOB, extra_content BLOB)"
+            )
+            # msg 1: 关联 vr_blob_kv (30680201... fileid BLOB) — 存量已有 [语音 6″]，验证原地自愈
+            v1_pb = _pb_varint(7, 6) + _pb_str(3, fileid_blob_key.decode("ascii"))
+            mcon.execute(
+                "INSERT INTO message_table VALUES (?,?,?,?,?,?,?,?,?)",
+                (8101, 98101, "", "conv_81", "peer_81", 1700008101, 16, v1_pb, None),
+            )
+            # msg 2: 关联 vr_silk_kv (.silk 词干关联)
+            v2_pb = _pb_varint(7, 12) + _pb_str(2, silk_stem + ".silk") + _pb_varint(4, 2048)
+            mcon.execute(
+                "INSERT INTO message_table VALUES (?,?,?,?,?,?,?,?,?)",
+                (8102, 98102, "", "conv_81", "peer_81", 1700008102, 16, v2_pb, None),
+            )
+            # msg 3: 关联 vr_json_kv (extra_content 内 32B 二进制键 -> 64 位 hex)
+            v3_pb = _pb_varint(7, 9) + _pb_str(10, "e" * 32)
+            v3_extra = _pb_bytes(5, bin32_key)
+            mcon.execute(
+                "INSERT INTO message_table VALUES (?,?,?,?,?,?,?,?,?)",
+                (8103, 98103, "", "conv_81", "peer_81", 1700008103, 16, v3_pb, v3_extra),
+            )
+            # msg 4: 关联 vr_client_kv (client_id)
+            v4_pb = _pb_varint(7, 5)
+            mcon.execute(
+                "INSERT INTO message_table VALUES (?,?,?,?,?,?,?,?,?)",
+                (8104, 98104, "cli_voice_8104", "conv_81", "peer_81", 1700008104, 16, v4_pb, None),
+            )
+            # msg 5: 关联 Info.db 非消息辅助表 voice_asr_cache (主键 id 整数，无其他键列)
+            v5_pb = _pb_varint(7, 4)
+            mcon.execute(
+                "INSERT INTO message_table VALUES (?,?,?,?,?,?,?,?,?)",
+                (8105, 98105, "", "conv_81", "peer_81", 1700008105, 16, v5_pb, None),
+            )
+            # msg 6: 主库无转文字语音，由 Info.db 无 svrid 语音行跨库原地合并自愈，不产生重复 wecom:prof:* 行
+            v6_pb = _pb_varint(7, 15)
+            mcon.execute(
+                "INSERT INTO message_table VALUES (?,?,?,?,?,?,?,?,?)",
+                (8106, 98106, "", "conv_81", "peer_81", 1700008106, 16, v6_pb, None),
+            )
+            mcon.commit()
+            mcon.close()
+
+            pcon = sqlite3.connect(prof_msg)
+            pcon.execute(
+                "CREATE TABLE MESSAGE ("
+                "id INTEGER, conversation_id TEXT, sender_id TEXT,"
+                " send_time INTEGER, content_type INTEGER, content BLOB, extra_content BLOB)"
+            )
+            # 无 svrid 的 Info.db 语音行，携带转文字正文，与主库 msg 6 同 (talker, sender_id, ts, 'voice')
+            p6_pb = _pb_varint(7, 15) + _pb_str(12, "请确认一下最终报价单")
+            pcon.execute(
+                "INSERT INTO MESSAGE VALUES (?,?,?,?,?,?,?)",
+                (7001, "conv_81", "peer_81", 1700008106, 16, p6_pb, None),
+            )
+            # Info.db 非消息辅助表 voice_asr_cache
+            pcon.execute("CREATE TABLE voice_asr_cache (id INTEGER, data TEXT)")
+            pcon.execute("INSERT INTO voice_asr_cache VALUES (?, ?)", (98105, "好的我五分钟后回电"))
+            pcon.commit()
+            pcon.close()
+
+            out_dir = os.path.join(tmp, "out")
+            os.makedirs(out_dir, exist_ok=True)
+            archive_db = os.path.join(out_dir, "archive.db")
+
+            # 预置存量 [语音 6″]（msg 1）验证原地自愈
+            from wxarchive import archive as archive_mod
+
+            pre = sqlite3.connect(archive_db)
+            pre.executescript(archive_mod.SCHEMA)
+            pre.execute(
+                "INSERT INTO messages(uid, talker, talker_name, sender, sender_name, is_self, ts,"
+                " local_type, kind, text, url, quoted, media_path, media_kind, src_table, extra)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    "wecom:conv_81:svr:98101", "conv_81", "conv_81", "peer_81", "peer_81", 0, 1700008101,
+                    16, "voice", "[语音 6″]", "", "", "", "", "data:message_table", "",
+                ),
+            )
+            rid = pre.execute("SELECT rowid FROM messages WHERE uid='wecom:conv_81:svr:98101'").fetchone()[0]
+            pre.execute(
+                "INSERT INTO msg_fts(rowid, text, talker_name, uid) VALUES(?,?,?,?)",
+                (rid, "[语音 6″]", "conv_81", "wecom:conv_81:svr:98101"),
+            )
+            pre.commit()
+            pre.close()
+
+            with wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db) as b:
+                b.run()
+
+            vcon = sqlite3.connect(archive_db)
+            try:
+                rows = dict(vcon.execute("SELECT uid, text FROM messages").fetchall())
+                self.assertEqual(rows["wecom:conv_81:svr:98101"], "[语音 6″]\n明天下午两点在三楼会议室评审")
+                self.assertEqual(rows["wecom:conv_81:svr:98102"], "[语音 12″]\n合同附件我已经同步到群文件了")
+                self.assertEqual(rows["wecom:conv_81:svr:98103"], "[语音 9″]\n这个方案今晚下班前发我")
+                self.assertEqual(rows["wecom:conv_81:svr:98104"], "[语音 5″]\n收到马上安排部署")
+                self.assertEqual(rows["wecom:conv_81:svr:98105"], "[语音 4″]\n好的我五分钟后回电")
+                self.assertEqual(rows["wecom:conv_81:svr:98106"], "[语音 15″]\n请确认一下最终报价单")
+
+                # 无重复 wecom:prof:* 行
+                prof_uids = [u for u in rows if u.startswith("wecom:prof:")]
+                self.assertEqual(prof_uids, [])
+                self.assertEqual(len(rows), 6)
+
+                # FTS5 同步更新，存量自愈与跨库合并正文均可检索
+                hits_1 = [r[0] for r in vcon.execute("SELECT uid FROM msg_fts WHERE msg_fts MATCH '三楼会议室'")]
+                self.assertEqual(hits_1, ["wecom:conv_81:svr:98101"])
+                hits_6 = [r[0] for r in vcon.execute("SELECT uid FROM msg_fts WHERE msg_fts MATCH '最终报价单'")]
+                self.assertEqual(hits_6, ["wecom:conv_81:svr:98106"])
+            finally:
+                vcon.close()

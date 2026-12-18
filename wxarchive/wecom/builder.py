@@ -12,6 +12,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 import datetime
 import hashlib
+import html
 import json
 import math
 import os
@@ -38,10 +39,19 @@ _NON_PLAYABLE_AUDIO_EXTS = frozenset({".silk", ".amr"})
 _VOICE_RECORDS_MAX_ROWS_PER_TABLE = 100_000
 _FTS_SHADOW_SUFFIXES = ("_content", "_segdir", "_segments", "_docsize", "_idx", "_data", "_config", "_stat")
 _VR_IGNORED_KEY_COLS = frozenset({
-    "id", "rowid", "conv_id", "conversation_id", "sender_id",
+    "rowid", "conv_id", "conversation_id", "sender_id",
     "user_id", "room_id", "corp_id", "gid", "uid", "vid",
 })
+_VR_IGNORED_VALUE_COLS = frozenset({
+    "rowid", "create_time", "update_time", "modify_time", "send_time",
+    "msg_time", "timestamp", "time", "status", "state", "flag", "flags",
+    "type", "size", "len", "length", "duration", "version", "seq",
+    "conv_id", "conversation_id", "sender_id", "user_id", "room_id",
+    "corp_id", "gid", "uid", "vid",
+})
 _VR_KEY_COLS = frozenset({
+    "id", "key", "cache_key", "client_id", "cli_id",
+    "name", "file_name", "filename", "url",
     "msg_id", "msgid", "local_id", "localid", "server_id", "serverid",
     "svrid", "remote_id", "voice_id", "voiceid", "file_id", "fileid",
     "md5", "file_md5", "audio_md5", "hash",
@@ -50,7 +60,27 @@ _VR_TEXT_COLS = frozenset({
     "text", "content", "trans_text", "transtext", "transcript",
     "translate", "asr_text", "asrtext", "voice_text", "voicetext",
     "result", "recognition", "msg_text",
+    "value", "data", "info", "pb", "blob", "wording", "body",
+    "record", "detail", "ext",
 })
+_VR_JSON_TEXT_KEYS = frozenset({
+    "text", "content", "trans_text", "transtext", "transcript",
+    "translate", "translate_text", "asr_text", "asrtext", "asr",
+    "voice_text", "voicetext", "result", "recognition", "wording",
+    "msg_text", "body", "desc", "value",
+})
+_VR_INFO_AUX_TOKENS = ("voice", "trans", "asr", "stt")
+_VR_AUDIO_EXTS = _PLAYABLE_AUDIO_EXTS | _NON_PLAYABLE_AUDIO_EXTS
+_HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}\Z")
+_HEX64_FIND_RE = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{64}(?![0-9a-fA-F])")
+_WECOM_FILEID_FIND_RE = re.compile(r"3068[0-9a-fA-F]{16,}")
+_AUDIO_FNAME_FIND_RE = re.compile(
+    r"[A-Za-z0-9_.\-]{4,160}\.(?:silk|amr|mp3|m4a|wav|ogg|aac|flac)",
+    re.I,
+)
+_ASCII_HEX_STR_RE = re.compile(r"^[0-9a-fA-F]+\Z")
+_VR_MAX_KEY_LEN = 4096
+_VR_MAX_VAL_BYTES = 2 * 1024 * 1024
 
 
 _CORP_NAME_COL_CANDS = (
@@ -63,6 +93,264 @@ _CORP_INFO_BLOB_COL_CANDS = (
     "corpinfo", "companyinfo",
 )
 _CORP_TABLE_MAX_ROWS = 200
+
+
+def _vr_add_audio_name_keys(out: List[str], text: str) -> None:
+    if not text:
+        return
+    base = text.replace("\\", "/").rsplit("/", 1)[-1].strip()
+    if base:
+        stem, ext = os.path.splitext(base)
+        if ext.lower() in _VR_AUDIO_EXTS:
+            out.append(base)
+            if len(stem) >= 4 and not stem.isdigit():
+                out.append(stem)
+    for m in _AUDIO_FNAME_FIND_RE.findall(text):
+        out.append(m)
+        stem = os.path.splitext(m)[0]
+        if len(stem) >= 4 and not stem.isdigit():
+            out.append(stem)
+
+
+def _vr_extract_keys_from_str(out: List[str], s: str, *, include_exact: bool = True) -> None:
+    ks = (s or "").strip()
+    if not ks or ks in ("0", "-1") or len(ks) > _VR_MAX_KEY_LEN:
+        return
+    if include_exact:
+        if wecom_parser.HEX32_RE.fullmatch(ks) or _HEX64_RE.fullmatch(ks):
+            out.append(ks.lower())
+        else:
+            out.append(ks)
+    for m in _WECOM_FILEID_FIND_RE.findall(ks):
+        out.append(m)
+        ml = m.lower()
+        if ml != m:
+            out.append(ml)
+    for m in _HEX64_FIND_RE.findall(ks):
+        out.append(m.lower())
+    for m in wecom_parser.HEX32_FIND_RE.findall(ks):
+        out.append(m.lower())
+    _vr_add_audio_name_keys(out, ks)
+
+
+def _vr_extract_pb_binary_keys(out: List[str], raw_b: bytes, depth: int = 0) -> None:
+    if depth > 4 or not raw_b or len(raw_b) > 65536:
+        return
+    fmap = wecom_pb.safe_fields_map(raw_b)
+    if not fmap:
+        return
+    for fno in sorted(fmap):
+        for v in fmap[fno]:
+            if not isinstance(v, (bytes, bytearray)) or not v:
+                continue
+            vb = bytes(v)
+            if len(vb) > _VR_MAX_KEY_LEN:
+                continue
+            dec = wecom_pb.decode_utf8(vb, min_ratio=0.95)
+            if dec is not None:
+                _vr_extract_keys_from_str(out, dec, include_exact=False)
+            else:
+                if len(vb) in (16, 32):
+                    out.append(vb.hex().lower())
+                elif vb.startswith(b"\x30\x68") and 10 <= len(vb) <= 512:
+                    out.append(vb.hex().lower())
+                if depth < 4 and len(vb) >= 4 and wecom_pb.looks_like_pb(vb):
+                    _vr_extract_pb_binary_keys(out, vb, depth + 1)
+
+
+def _vr_extract_keys_from_value(
+    val: Any,
+    *,
+    allow_int: bool = True,
+    include_exact: bool = True,
+) -> List[str]:
+    out: List[str] = []
+    if val is None or isinstance(val, bool):
+        return out
+    if isinstance(val, int):
+        if allow_int and val > 0:
+            out.append(str(val))
+        return out
+    if isinstance(val, memoryview):
+        val = val.tobytes()
+    if isinstance(val, (bytes, bytearray)):
+        raw_b = bytes(val)
+        if not raw_b or len(raw_b) > _VR_MAX_KEY_LEN:
+            return out
+        s = wecom_pb.decode_utf8(raw_b, min_ratio=0.95)
+        if s is not None:
+            _vr_extract_keys_from_str(out, s, include_exact=include_exact)
+        else:
+            if include_exact and 10 <= len(raw_b) <= 512:
+                out.append(raw_b.hex().lower())
+            elif len(raw_b) in (16, 32):
+                out.append(raw_b.hex().lower())
+            latin = raw_b.decode("latin-1", "ignore")
+            _vr_extract_keys_from_str(out, latin, include_exact=False)
+            if wecom_pb.looks_like_pb(raw_b):
+                _vr_extract_pb_binary_keys(out, raw_b)
+        return list(dict.fromkeys(out))
+    if isinstance(val, str):
+        _vr_extract_keys_from_str(out, val, include_exact=include_exact)
+        return list(dict.fromkeys(out))
+    return out
+
+
+def _is_valid_vr_transcript(cand: str) -> bool:
+    s = wecom_parser._clean_ctrl(cand)
+    if not s:
+        return False
+    if wecom_parser._is_noise_string(s):
+        return False
+    if wecom_parser._is_media_filename(s):
+        return False
+    if s.isdigit():
+        return False
+    low = s.lower()
+    if low.startswith(("http://", "https://", "file://")):
+        return False
+    if _WECOM_FILEID_FIND_RE.fullmatch(s):
+        return False
+    if re.fullmatch(r"[\W_]+\Z", s):
+        return False
+    if (s.startswith("/") or re.match(r"^[A-Za-z]:[\\/]", s)) and "\n" not in s and " " not in s:
+        return False
+    return True
+
+
+def _extract_vr_transcript_from_json(obj: Any, depth: int = 0) -> List[str]:
+    if depth > 8:
+        return []
+    preferred: List[str] = []
+    fallback: List[str] = []
+
+    def _walk(cur: Any, d: int) -> None:
+        if d > 8:
+            return
+        if isinstance(cur, list):
+            for it in cur[:64]:
+                _walk(it, d + 1)
+            return
+        if not isinstance(cur, dict):
+            return
+        for raw_k, v in cur.items():
+            kl = str(raw_k or "").strip().lower()
+            if isinstance(v, (dict, list)):
+                _walk(v, d + 1)
+            elif isinstance(v, str):
+                cleaned = wecom_parser._clean_ctrl(v)
+                if not _is_valid_vr_transcript(cleaned):
+                    continue
+                if kl in _VR_JSON_TEXT_KEYS:
+                    preferred.append(cleaned)
+                else:
+                    fallback.append(cleaned)
+
+    _walk(obj, depth)
+    chosen = preferred if preferred else fallback
+    return list(dict.fromkeys(chosen))
+
+
+def _extract_vr_transcript(val: Any, _hex_unwrapped: bool = False) -> str:
+    if val is None or isinstance(val, (int, float, bool)):
+        return ""
+    if isinstance(val, memoryview):
+        raw_b = val.tobytes()
+    elif isinstance(val, (bytes, bytearray)):
+        raw_b = bytes(val)
+    elif isinstance(val, str):
+        raw_b = val.encode("utf-8", "replace")
+    else:
+        return ""
+    if not raw_b or len(raw_b) > _VR_MAX_VAL_BYTES:
+        return ""
+
+    # 若首字节是控制字节且像 Protobuf（且非 JSON/XML 空白开头），优先按 Protobuf 提取避免把 tag/len 误当明文
+    lstripped_b = raw_b.lstrip()
+    if (
+        raw_b[0] < 0x20
+        and not lstripped_b.startswith((b"{", b"[", b"<"))
+        and wecom_pb.looks_like_pb(raw_b)
+    ):
+        pb_lines = [wecom_parser._clean_ctrl(x) for x in wecom_parser._deep_pb_strings(raw_b)]
+        valid_pb = [x for x in dict.fromkeys(pb_lines) if _is_valid_vr_transcript(x)]
+        if valid_pb:
+            return "\n".join(valid_pb)
+
+    s = wecom_pb.decode_utf8(raw_b, min_ratio=0.85)
+    if s is not None:
+        stripped = s.strip()
+        if not stripped:
+            return ""
+        # 1) 十六进制字符串包裹解包
+        if (
+            not _hex_unwrapped
+            and len(stripped) >= 8
+            and len(stripped) % 2 == 0
+            and _ASCII_HEX_STR_RE.fullmatch(stripped)
+        ):
+            try:
+                unwrapped = bytes.fromhex(stripped)
+            except ValueError:
+                unwrapped = b""
+            if unwrapped:
+                res = _extract_vr_transcript(unwrapped, _hex_unwrapped=True)
+                if res:
+                    return res
+            return ""
+
+        # 2) JSON 形态
+        if (
+            (stripped.startswith("{") and stripped.endswith("}"))
+            or (stripped.startswith("[") and stripped.endswith("]"))
+        ) and len(stripped) <= 512 * 1024:
+            try:
+                parsed = json.loads(stripped)
+            except Exception:  # noqa: BLE001
+                parsed = None
+            if isinstance(parsed, (dict, list)):
+                jlines = _extract_vr_transcript_from_json(parsed)
+                return "\n".join(jlines) if jlines else ""
+
+        # 3) XML 形态
+        if stripped.startswith("<") and (
+            wecom_parser._looks_like_xml_message(stripped, strict_for_text=False)
+            or any(
+                tag in stripped.lower()
+                for tag in ("<voicetrans", "<translate", "<transcript", "<text", "<content", "<result")
+            )
+        ):
+            xlines: List[str] = []
+            for _tag, xval in wecom_parser._extract_xml_tags_linear(
+                stripped, ("voicetrans", "translate", "transcript", "text", "content", "result")
+            ):
+                vc = wecom_parser._clean_ctrl(
+                    html.unescape(wecom_parser._XML_TAG_STRIP_RE.sub("", wecom_parser._expand_cdata(xval)))
+                )
+                if _is_valid_vr_transcript(vc):
+                    xlines.append(vc)
+            return "\n".join(dict.fromkeys(xlines)) if xlines else ""
+
+        # 4) 纯 UTF-8 文本
+        cleaned = wecom_parser._clean_ctrl(stripped)
+        if _is_valid_vr_transcript(cleaned):
+            return cleaned
+
+    # 5) 二进制内嵌 JSON 或 Protobuf 负载
+    if b"{" in raw_b:
+        jobj = wecom_parser._extract_embedded_json(raw_b)
+        if jobj is not None:
+            jlines = _extract_vr_transcript_from_json(jobj)
+            if jlines:
+                return "\n".join(jlines)
+
+    if wecom_pb.looks_like_pb(raw_b) or wecom_pb.safe_fields_map(raw_b):
+        pb_lines = [wecom_parser._clean_ctrl(x) for x in wecom_parser._deep_pb_strings(raw_b)]
+        valid_pb = [x for x in dict.fromkeys(pb_lines) if _is_valid_vr_transcript(x)]
+        if valid_pb:
+            return "\n".join(valid_pb)
+
+    return ""
 
 
 def _top_media_lookup_keys(svrid: str, msgid: str) -> Tuple[str, ...]:
@@ -561,22 +849,19 @@ class WeComBuilder:
         return sender_id
 
     # ---------------------------------------------------------------- 语音转文字库
-    def load_voice_records(self) -> None:
-        """只读扫描已解密的 decrypted/profile/VOICE_RECORDS/voice_records.db 提取语音转文字映射。"""
-        vr_dir = os.path.join(self.dec, "profile", "VOICE_RECORDS")
-        vr_db = os.path.join(vr_dir, "voice_records.db")
-        if not media_mod._is_safe_regular_file(vr_db, self.dec):
+    def _scan_voice_records_db(self, db_path: str, *, only_aux_tables: bool = False) -> None:
+        if not media_mod._is_safe_regular_file(db_path, self.dec):
             return
         con = None
         try:
-            uri = Path(vr_db).resolve().as_uri() + "?mode=ro&immutable=1"
+            uri = Path(db_path).resolve().as_uri() + "?mode=ro&immutable=1"
             con = sqlite3.connect(uri, uri=True)
-            con.text_factory = lambda b: b.decode("utf-8", "replace")
+            con.text_factory = bytes
             master_rows = con.execute(
                 "SELECT name, sql FROM sqlite_master WHERE type='table'"
             ).fetchall()
         except (sqlite3.Error, OSError) as exc:
-            self._warn("读取语音转文字库失败 (%s): %s" % (vr_db, exc))
+            self._warn("读取语音转文字库失败 (%s): %s" % (db_path, exc))
             if con is not None:
                 try:
                     con.close()
@@ -584,26 +869,38 @@ class WeComBuilder:
                     pass
             return
 
+        def _dec_meta(v: Any) -> str:
+            if isinstance(v, (bytes, bytearray)):
+                return bytes(v).decode("utf-8", "replace")
+            return str(v) if isinstance(v, str) else ""
+
         try:
             virtual_tables: Set[str] = set()
-            for name, sql in master_rows:
-                if isinstance(name, str) and isinstance(sql, str):
-                    if sql.lstrip().upper().startswith("CREATE VIRTUAL TABLE"):
-                        virtual_tables.add(name)
+            decoded_master: List[Tuple[str, str]] = []
+            for raw_name, raw_sql in master_rows:
+                name = _dec_meta(raw_name)
+                sql = _dec_meta(raw_sql)
+                decoded_master.append((name, sql))
+                if name and sql and sql.lstrip().upper().startswith("CREATE VIRTUAL TABLE"):
+                    virtual_tables.add(name)
 
             tables: List[str] = []
-            for name, sql in master_rows:
-                if not isinstance(name, str) or not name or name.startswith("sqlite_"):
+            for name, sql in decoded_master:
+                if not name or name.startswith("sqlite_"):
                     continue
                 if name in virtual_tables:
                     continue
-                if not isinstance(sql, str) or sql.lstrip().upper().startswith("CREATE VIRTUAL TABLE"):
+                if not sql or sql.lstrip().upper().startswith("CREATE VIRTUAL TABLE"):
                     continue
                 if any(
                     name.startswith(vt) and name[len(vt):] in _FTS_SHADOW_SUFFIXES
                     for vt in virtual_tables
                 ):
                     continue
+                if only_aux_tables:
+                    nl = name.lower()
+                    if "message" in nl or not any(tok in nl for tok in _VR_INFO_AUX_TOKENS):
+                        continue
                 tables.append(name)
 
             for tbl in tables:
@@ -620,14 +917,31 @@ class WeComBuilder:
                         i for i, c in enumerate(col_names)
                         if c and c not in _VR_IGNORED_KEY_COLS and (
                             c in _VR_KEY_COLS
-                            or c.endswith(("_id", "msgid", "svrid", "voiceid", "fileid", "_md5", "_hash"))
+                            or c.endswith(("_id", "msgid", "svrid", "voiceid", "fileid", "_md5", "_hash", "_key"))
                         )
                     ]
+                    has_non_id_key_col = any(col_names[i] != "id" for i in key_idxs)
                     text_idxs = [
                         i for i, c in enumerate(col_names)
-                        if c in _VR_TEXT_COLS or any(k in c for k in ("trans", "text", "content", "result", "asr", "recog"))
+                        if c and i not in key_idxs and c not in _VR_IGNORED_VALUE_COLS and (
+                            c in _VR_TEXT_COLS
+                            or any(
+                                k in c
+                                for k in (
+                                    "trans", "text", "content", "result", "asr", "recog",
+                                    "wording", "value", "data", "info", "pb", "blob",
+                                    "body", "record", "detail", "ext",
+                                )
+                            )
+                        )
                     ]
-                    text_idxs = [i for i in text_idxs if i not in key_idxs]
+                    if not text_idxs:
+                        text_idxs = [
+                            i for i, c in enumerate(col_names)
+                            if i not in key_idxs
+                            and c not in _VR_IGNORED_VALUE_COLS
+                            and c not in _VR_IGNORED_KEY_COLS
+                        ]
                     if not text_idxs:
                         continue
 
@@ -638,55 +952,37 @@ class WeComBuilder:
                         for row in batch:
                             best_text = ""
                             for ti in text_idxs:
-                                val = row[ti]
-                                if val is None:
-                                    continue
-                                if isinstance(val, (bytes, bytearray)):
-                                    raw_b = bytes(val)
-                                    s = wecom_pb.decode_utf8(raw_b, min_ratio=0.85)
-                                    if not s and wecom_pb.looks_like_pb(raw_b):
-                                        s = "\n".join(wecom_parser._deep_pb_strings(raw_b))
-                                    cand = wecom_parser._clean_ctrl(s or "")
-                                elif isinstance(val, str):
-                                    cand = wecom_parser._clean_ctrl(val)
-                                else:
-                                    continue
-                                if (
-                                    cand
-                                    and not wecom_parser._is_noise_string(cand)
-                                    and not wecom_parser._is_media_filename(cand)
-                                    and not cand.isdigit()
-                                ):
-                                    if len(cand) > len(best_text):
-                                        best_text = cand
+                                cand = _extract_vr_transcript(row[ti])
+                                if cand and len(cand) > len(best_text):
+                                    best_text = cand
                             if not best_text:
                                 continue
 
                             row_keys: List[str] = []
                             for ki in key_idxs:
-                                kv = row[ki]
-                                if kv is None or isinstance(kv, bool):
-                                    continue
-                                if isinstance(kv, int):
-                                    if kv > 0:
-                                        row_keys.append(str(kv))
-                                elif isinstance(kv, str):
-                                    ks = kv.strip()
-                                    if not ks or ks in ("0", "-1") or len(ks) > 512:
-                                        continue
-                                    if wecom_parser.HEX32_RE.fullmatch(ks):
-                                        row_keys.append(ks.lower())
-                                    else:
-                                        row_keys.append(ks)
-                                        for m in wecom_parser.HEX32_FIND_RE.findall(ks):
-                                            row_keys.append(m.lower())
-                            # 若无显式键列，兜底扫描其他列里的 32 位 md5
+                                allow_int = not (col_names[ki] == "id" and has_non_id_key_col)
+                                row_keys.extend(
+                                    _vr_extract_keys_from_value(
+                                        row[ki], allow_int=allow_int, include_exact=True
+                                    )
+                                )
+                            # 同步从值负载（如 Protobuf/JSON/二进制）中提取 32/64 位 hex、3068... fileid 与音频词干
+                            for ti in text_idxs:
+                                row_keys.extend(
+                                    _vr_extract_keys_from_value(
+                                        row[ti], allow_int=False, include_exact=False
+                                    )
+                                )
+                            # 若仍无键，兜底扫描其余列中的 32/64 位 hex、fileid 与音频词干
                             if not row_keys:
                                 for idx_c, kv in enumerate(row):
-                                    if idx_c in text_idxs or not isinstance(kv, str):
+                                    if idx_c in key_idxs or idx_c in text_idxs:
                                         continue
-                                    for m in wecom_parser.HEX32_FIND_RE.findall(kv):
-                                        row_keys.append(m.lower())
+                                    row_keys.extend(
+                                        _vr_extract_keys_from_value(
+                                            kv, allow_int=False, include_exact=False
+                                        )
+                                    )
 
                             for rk in dict.fromkeys(row_keys):
                                 prev = self._voice_transcripts.get(rk, "")
@@ -701,7 +997,21 @@ class WeComBuilder:
                 except sqlite3.Error:
                     pass
 
-    def _apply_voice_transcript(self, info: Dict[str, Any], svrid: str = "", msgid: str = "") -> None:
+    def load_voice_records(self) -> None:
+        """只读无损扫描 voice_records.db 与 Info.db 语音辅助表，提取全格式语音转文字映射。"""
+        vr_db = os.path.join(self.dec, "profile", "VOICE_RECORDS", "voice_records.db")
+        self._scan_voice_records_db(vr_db, only_aux_tables=False)
+        info_db = os.path.join(self.dec, "profile", "Messages1", "Info.db")
+        self._scan_voice_records_db(info_db, only_aux_tables=True)
+
+    def _apply_voice_transcript(
+        self,
+        info: Dict[str, Any],
+        svrid: str = "",
+        msgid: str = "",
+        client_id: str = "",
+        raw_extra: Any = None,
+    ) -> None:
         if info.get("kind") != "voice" or not self._voice_transcripts:
             return
         cand_keys: List[str] = []
@@ -709,17 +1019,31 @@ class WeComBuilder:
             cand_keys.append(svrid)
         if msgid:
             cand_keys.append(msgid)
+        if client_id:
+            cand_keys.extend(_vr_extract_keys_from_value(client_id, allow_int=True, include_exact=True))
         for m in info.get("media_items") or ():
             if not isinstance(m, dict):
                 continue
+            mname = m.get("name")
+            if isinstance(mname, str) and mname.strip():
+                _vr_add_audio_name_keys(cand_keys, mname.strip())
+                cand_keys.append(mname.strip())
             for h in m.get("hashes") or ():
                 if isinstance(h, str) and h:
                     cand_keys.append(h.lower())
             for lk in m.get("lookup_keys") or ():
                 if isinstance(lk, str) and lk:
-                    cand_keys.append(lk)
-                    if wecom_parser.HEX32_RE.fullmatch(lk.strip()):
-                        cand_keys.append(lk.strip().lower())
+                    cand_keys.extend(_vr_extract_keys_from_value(lk, allow_int=False, include_exact=True))
+        if raw_extra is not None:
+            items = raw_extra if isinstance(raw_extra, (list, tuple)) else (raw_extra,)
+            for item in items:
+                if item is None:
+                    continue
+                cand_keys.extend(_vr_extract_keys_from_value(item, allow_int=False, include_exact=False))
+                if isinstance(item, (bytes, bytearray)):
+                    rb = bytes(item)
+                    if len(rb) in (16, 32):
+                        cand_keys.append(rb.hex().lower())
         for k in dict.fromkeys(cand_keys):
             trans = self._voice_transcripts.get(k)
             if trans:
@@ -1048,9 +1372,12 @@ class WeComBuilder:
         parsed_info: Optional[Dict[str, Any]] = None,
         parsed_fp: Optional[Tuple] = None,
         msgid: str = "",
+        client_id: str = "",
     ) -> int:
         info = parsed_info if parsed_info is not None else wecom_parser.parse_message(ctype, raw_content, raw_extra)
-        self._apply_voice_transcript(info, svrid=svrid, msgid=msgid)
+        self._apply_voice_transcript(
+            info, svrid=svrid, msgid=msgid, client_id=client_id, raw_extra=raw_extra
+        )
         fp = (
             parsed_fp
             if parsed_fp is not None
@@ -1220,7 +1547,7 @@ class WeComBuilder:
             self._prof_scanned = True
         shadow_suffixes = ("_content", "_segdir", "_segments", "_docsize", "_idx", "_data", "_config", "_stat")
         added = 0
-        deferred_prof_rows: List[Tuple[str, str, str, str, int, int, str, str, str, Any, Any, str]] = []
+        deferred_prof_rows: List[Tuple[str, str, str, str, int, int, str, str, str, Any, Any, str, str]] = []
         con = _open_ro(db_path)
         try:
             for tbl in _tables(con):
@@ -1243,6 +1570,7 @@ class WeComBuilder:
 
                     msgid_c = _pick_col(tcols, ("message_id", "msg_id", "msgid", "local_id", "id"))
                     svrid_c = _pick_col(tcols, ("server_id", "svrid", "remote_id"))
+                    client_id_c = _pick_col(tcols, ("client_id", "cli_id"))
                     ctype_c = _pick_col(tcols, ("content_type", "msg_type", "message_type", "type"))
                     low_cols = {c.lower(): c for c in tcols}
                     extra_cols: List[str] = []
@@ -1272,6 +1600,7 @@ class WeComBuilder:
                         "%s AS _content" % _quote_ident(content_c),
                         ("%s AS _msgid" % _quote_ident(msgid_c)) if msgid_c else "rowid AS _msgid",
                         ("%s AS _svrid" % _quote_ident(svrid_c)) if svrid_c else "'' AS _svrid",
+                        ("%s AS _client_id" % _quote_ident(client_id_c)) if client_id_c else "'' AS _client_id",
                         ("%s AS _ctype" % _quote_ident(ctype_c)) if ctype_c else "0 AS _ctype",
                     ]
                     for idx_e, ec in enumerate(extra_cols):
@@ -1318,6 +1647,13 @@ class WeComBuilder:
 
                     svrid = _valid_server_id(row["_svrid"])
                     valid_msgid = _valid_server_id(row["_msgid"])
+                    raw_cid = row["_client_id"]
+                    if isinstance(raw_cid, (bytes, bytearray)):
+                        client_id = bytes(raw_cid).decode("utf-8", "replace").strip()
+                    else:
+                        client_id = str(raw_cid or "").strip()
+                    if client_id in ("0", "-1"):
+                        client_id = ""
                     msgid_part = valid_msgid if valid_msgid else ("r%s" % row["_rowid"])
                     extra_vals = tuple(
                         row["_extra_%d" % idx_e]
@@ -1348,7 +1684,10 @@ class WeComBuilder:
                         )
                         if source_tag == "prof" or need_heal:
                             info = wecom_parser.parse_message(ctype, row["_content"], raw_extra)
-                            self._apply_voice_transcript(info, svrid=svrid, msgid=valid_msgid)
+                            self._apply_voice_transcript(
+                                info, svrid=svrid, msgid=valid_msgid,
+                                client_id=client_id, raw_extra=raw_extra,
+                            )
                             if source_tag == "prof":
                                 fp = _msg_fingerprint(
                                     talker, sender_id, ts, info["kind"],
@@ -1370,7 +1709,10 @@ class WeComBuilder:
                         )
                         if source_tag == "prof" or need_heal:
                             info = wecom_parser.parse_message(ctype, row["_content"], raw_extra)
-                            self._apply_voice_transcript(info, svrid=svrid, msgid=valid_msgid)
+                            self._apply_voice_transcript(
+                                info, svrid=svrid, msgid=valid_msgid,
+                                client_id=client_id, raw_extra=raw_extra,
+                            )
                             if source_tag == "prof":
                                 fp = _msg_fingerprint(
                                     talker, sender_id, ts, info["kind"],
@@ -1390,19 +1732,19 @@ class WeComBuilder:
                     if source_tag == "prof":
                         deferred_prof_rows.append((
                             tbl, talker, talker_name, sender_id, ts, ctype,
-                            svrid, uid, legacy_uid, row["_content"], raw_extra, valid_msgid,
+                            svrid, uid, legacy_uid, row["_content"], raw_extra, valid_msgid, client_id,
                         ))
                         continue
 
                     added += self._process_new_or_upgrade_row(
                         source_tag, tbl, talker, talker_name, sender_id, ts, ctype,
-                        svrid, uid, row["_content"], raw_extra, msgid=valid_msgid,
+                        svrid, uid, row["_content"], raw_extra, msgid=valid_msgid, client_id=client_id,
                     )
 
             # prof 第二阶段：确定性命中已扣完主库预算后，再对剩余行按指纹预算去重并入库
             for (
                 tbl, talker, talker_name, sender_id, ts, ctype,
-                svrid, uid, legacy_uid, raw_content, raw_extra, valid_msgid,
+                svrid, uid, legacy_uid, raw_content, raw_extra, valid_msgid, client_id,
             ) in deferred_prof_rows:
                 svr_key = (talker, svrid)
                 if svrid and svr_key in self._seen_server_ids:
@@ -1412,7 +1754,10 @@ class WeComBuilder:
                         or target_uid in self._heal_candidate_uids
                     )
                     info = wecom_parser.parse_message(ctype, raw_content, raw_extra)
-                    self._apply_voice_transcript(info, svrid=svrid, msgid=valid_msgid)
+                    self._apply_voice_transcript(
+                        info, svrid=svrid, msgid=valid_msgid,
+                        client_id=client_id, raw_extra=raw_extra,
+                    )
                     fp = _msg_fingerprint(
                         talker, sender_id, ts, info["kind"],
                         info["text"], info["quoted"], info["url"],
@@ -1430,7 +1775,10 @@ class WeComBuilder:
                         or existing_uid in self._heal_candidate_uids
                     )
                     info = wecom_parser.parse_message(ctype, raw_content, raw_extra)
-                    self._apply_voice_transcript(info, svrid=svrid, msgid=valid_msgid)
+                    self._apply_voice_transcript(
+                        info, svrid=svrid, msgid=valid_msgid,
+                        client_id=client_id, raw_extra=raw_extra,
+                    )
                     fp = _msg_fingerprint(
                         talker, sender_id, ts, info["kind"],
                         info["text"], info["quoted"], info["url"],
@@ -1445,7 +1793,31 @@ class WeComBuilder:
                     continue
 
                 info = wecom_parser.parse_message(ctype, raw_content, raw_extra)
-                self._apply_voice_transcript(info, svrid=svrid, msgid=valid_msgid)
+                self._apply_voice_transcript(
+                    info, svrid=svrid, msgid=valid_msgid,
+                    client_id=client_id, raw_extra=raw_extra,
+                )
+                # Info.db 无 svrid 语音行携带转文字时，若主库已存在同 (talker, sender_id, ts, 'voice') 记录，原地自愈合并
+                if not svrid and info["kind"] == "voice":
+                    _vhdr, vtrans = wecom_parser._split_voice_text(info.get("text") or "")
+                    if vtrans:
+                        main_voice_rows = self.cur.execute(
+                            "SELECT uid, text FROM messages"
+                            " WHERE talker=? AND sender=? AND ts=? AND kind='voice'"
+                            " AND uid NOT LIKE 'wecom:prof:%'"
+                            " ORDER BY rowid ASC",
+                            (talker, sender_id, ts),
+                        ).fetchall()
+                        if main_voice_rows:
+                            target_v_uid = str(main_voice_rows[0][0])
+                            for mv_uid, mv_text in main_voice_rows:
+                                if vtrans not in str(mv_text or ""):
+                                    target_v_uid = str(mv_uid)
+                                    break
+                            self._heal_existing_message(target_v_uid, info, ts, svrid="", msgid=valid_msgid)
+                            self.stats["dup"] += 1
+                            continue
+
                 fp = _msg_fingerprint(
                     talker, sender_id, ts, info["kind"],
                     info["text"], info["quoted"], info["url"],
@@ -1459,7 +1831,7 @@ class WeComBuilder:
                 added += self._process_new_or_upgrade_row(
                     source_tag, tbl, talker, talker_name, sender_id, ts, ctype,
                     svrid, uid, raw_content, raw_extra, parsed_info=info, parsed_fp=fp,
-                    msgid=valid_msgid,
+                    msgid=valid_msgid, client_id=client_id,
                 )
         finally:
             con.close()

@@ -102,6 +102,8 @@ wxarchive -p wecom --vid <账号vid> run --no-capture
 open wecom_data/<账号vid>/index.html
 ```
 
+> **语音转文字提示**：若旧版 `keys.json` 是在 `Profile` 绑定前抓取，导致 `VOICE_RECORDS/voice_records.db` 等 Profile 核心库未解锁（`wxarchive -p wecom doctor` 或 `sync` 会提示缺失的库路径），可在打开企业微信并临时关闭 SIP 状态下补跑一次 `wxarchive -p wecom key`，随后运行 `wxarchive sync`（或 `wxarchive -p wecom run --all --no-capture`）即可自动解密并回填历史语音转文字。
+
 ### 5. 双端日常一键同步与统一浏览导航 (`sync` / `hub`)
 
 首次分别为个人微信与企业微信抓取并缓存 `keys.json`、重开 SIP 后，日常只需一条命令即可一次性增量同步双端（默认免抓密钥、不重启客户端）并生成/刷新双端统一离线导航壳页 `archive_hub.html`。企业微信账号在导航壳页、单账号 `index.html` 与命令行输出中默认自动展示纯离线提取的企业名称（同名企业多账号自动附带成员名或尾号消歧）；如需自定义名称，仍可通过 `--alias` 覆盖（置空 `ID=` 清除后自动回退至企业名称）：
@@ -255,7 +257,7 @@ wecom_data/
 - **Q：为什么部分高清大图、视频或旧文件没有导出来？**
   本工具 100% 纯离线读取本地磁盘，不会联网向服务器拉取资源。在客户端里从未点开下载的大图/文件，或已被客户端自动清理的过期视频，界面中会如实提示「本地未缓存该媒体文件」。
 - **Q：历史语音或模糊图片在客户端重新点过「转文字」/「查看原图」后，重跑同步会更新吗？**
-  会。再次运行 `run --no-capture` 时，个人微信与企业微信均会自动补齐语音秒级时长与新增的语音转文字正文（企微含 `voice_records.db` 与 `extra_content` / `local_extra_content` / `local_extra_content_translate_info` 多附加列）并刷新全文索引，同时借助 `file.db` 元数据桥接与本地缓存索引对存量损坏、缺失、低清缩略图（含企微合并转发子图与 `_HD` 高清图升级）及旧版视频首帧封面污染执行原地增量自愈并安全清理孤儿旧文件。
+  会。再次运行 `run --no-capture` 或 `wxarchive sync` 时，个人微信与企业微信均会自动补齐语音秒级时长与新增的语音转文字正文（企微含 `voice_records.db` 与 `extra_content` / `local_extra_content` / `local_extra_content_translate_info` 多附加列）并刷新全文索引，同时借助 `file.db` 元数据桥接与本地缓存索引对存量损坏、缺失、低清缩略图（含企微合并转发子图与 `_HD` 高清图升级）及旧版视频首帧封面污染执行原地增量自愈并安全清理孤儿旧文件。若企业微信的旧 `keys.json` 是在 `Profile` 绑定前抓取导致 `voice_records.db` 未解锁，可在打开企微并临时关闭 SIP 状态下补跑一次 `wxarchive -p wecom key`，随后 `wxarchive sync` 即可自动解密并回填历史语音转文字。
 - **Q：企业微信有多个企业，但某个企业账号没有扫出密钥？**
   企业微信内存中只驻留本次运行期间实际加载过的企业密钥。若 `wxarchive -p wecom doctor` 显示某企业未解锁，只需打开企微左侧栏点选切换到该企业，再重跑一次 `wxarchive -p wecom key` 即可增量补入密钥池。
 - **Q：提示找不到数据目录或读取权限不足？**

@@ -991,6 +991,25 @@ class HubCorpNameAndDisambiguationTest(unittest.TestCase):
             self.assertIn("同步企业账号 1688800000006001（星海 数科）…", out_sync)
             self.assertIn("账号 1688800000006002 未在 keys.json 中记录（未解锁），已跳过。", out_sync)
 
+            # 4) _sync_wecom 检测到 Profile 核心库缺密钥时输出中文提示且不改变退出码
+            buf_sync_hint = io.StringIO()
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch("wxarchive.cli.wecom_paths.find_accounts", return_value=[acc_with]))
+                stack.enter_context(mock.patch("wxarchive.cli.wecom_crypto.account_has_valid_key", return_value=True))
+                stack.enter_context(mock.patch("wxarchive.cli.wecom_crypto.decrypt_account", return_value=(1, [])))
+                stack.enter_context(mock.patch("wxarchive.cli._wecom_export_one", return_value=0))
+                stack.enter_context(mock.patch(
+                    "wxarchive.cli.wecom_crypto.missing_profile_db_labels",
+                    return_value=["VOICE_RECORDS/voice_records.db"],
+                ))
+                stack.enter_context(contextlib.redirect_stdout(buf_sync_hint))
+                ok_cnt2, had_fail2, _summary2 = cli._sync_wecom(wc_root, max_media_mb=50, viewer_limit=0)
+            self.assertEqual(ok_cnt2, 1)
+            self.assertFalse(had_fail2)
+            out_hint = buf_sync_hint.getvalue()
+            self.assertIn("VOICE_RECORDS/voice_records.db", out_hint)
+            self.assertIn("wxarchive -p wecom key", out_hint)
+
 
 if __name__ == "__main__":
     unittest.main()

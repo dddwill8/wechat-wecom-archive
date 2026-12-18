@@ -633,6 +633,59 @@ def account_has_valid_key(account, rec: Optional[Dict]) -> bool:
     )
 
 
+def missing_profile_db_labels(account, rec: Optional[Dict]) -> List[str]:
+    """只读检查账号 Profile 核心加密库中当前候选密钥无法解锁的相对库路径列表。"""
+    if account is None:
+        return []
+    fn = getattr(account, "profile_core_db_files", None)
+    db_files: List[str] = []
+    if callable(fn):
+        try:
+            db_files = [p for p in (fn() or []) if isinstance(p, str) and p]
+        except OSError:
+            db_files = []
+    else:
+        for attr in ("profile_info_db", "profile_session_db", "profile_contact_db", "profile_voice_db"):
+            p = getattr(account, attr, None)
+            if isinstance(p, str) and p:
+                db_files.append(p)
+
+    if not db_files:
+        return []
+
+    cands = extract_candidate_keys(rec)
+    profile_dir = getattr(account, "profile_dir", "") or ""
+    missing: List[str] = []
+    seen_paths = set()
+    for src in db_files:
+        abs_p = os.path.abspath(src)
+        if abs_p in seen_paths:
+            continue
+        seen_paths.add(abs_p)
+        if os.path.islink(src):
+            continue
+        try:
+            f, _ = _open_regular_readonly(src)
+            with f:
+                head = f.read(PAGE_SIZE)
+        except OSError:
+            continue
+        if len(head) < PAGE_SIZE or not has_wecom_shape(head):
+            continue
+        if not any(verify_key_bytes(kb, head) for kb in cands):
+            if profile_dir:
+                try:
+                    rel = os.path.relpath(src, profile_dir)
+                except ValueError:
+                    rel = os.path.basename(src)
+            else:
+                rel = os.path.basename(src)
+            rel_norm = rel.replace("\\", "/")
+            if rel_norm not in missing:
+                missing.append(rel_norm)
+    return missing
+
+
 def decrypt_account(account, out_dir: str, rec: Optional[Dict],
                     verbose: bool = True) -> Tuple[int, List[Tuple[str, str]]]:
     """解密一个企业微信账号的两套核心库与明文 CacheMapping 库到 out_dir。"""
