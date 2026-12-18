@@ -524,7 +524,7 @@ class WeComBuilder:
         """只读扫描已解密的 decrypted/profile/VOICE_RECORDS/voice_records.db 提取语音转文字映射。"""
         vr_dir = os.path.join(self.dec, "profile", "VOICE_RECORDS")
         vr_db = os.path.join(vr_dir, "voice_records.db")
-        if not media_mod._is_safe_regular_file(vr_db, vr_dir):
+        if not media_mod._is_safe_regular_file(vr_db, self.dec):
             return
         con = None
         try:
@@ -1404,7 +1404,7 @@ class WeComBuilder:
     ) -> None:
         """存量 archive.db 四类全自动增量自愈：record 子树回填/升级、image 高清升级、video 首帧纠偏、voice/emoji 清理与转文字补全。"""
         row = self.cur.execute(
-            "SELECT rowid, talker_name, kind, text, quoted, url, media_path, media_kind, extra"
+            "SELECT rowid, talker, talker_name, sender, ts, kind, text, quoted, url, media_path, media_kind, extra"
             " FROM messages WHERE uid=?",
             (target_uid,),
         ).fetchone()
@@ -1412,14 +1412,17 @@ class WeComBuilder:
             return
         self._healed_uids.add(target_uid)
         msg_rowid = int(row[0])
-        talker_name = str(row[1] or "")
-        old_kind = str(row[2] or "")
-        old_text = str(row[3] or "")
-        old_quoted = str(row[4] or "")
-        old_url = str(row[5] or "")
-        old_mp = str(row[6] or "").strip()
-        old_mkind = str(row[7] or "").strip()
-        old_extra = str(row[8] or "")
+        old_talker = str(row[1] or "").strip()
+        talker_name = str(row[2] or "")
+        old_sender = str(row[3] or "")
+        old_ts = int(row[4] or 0)
+        old_kind = str(row[5] or "")
+        old_text = str(row[6] or "")
+        old_quoted = str(row[7] or "")
+        old_url = str(row[8] or "")
+        old_mp = str(row[9] or "").strip()
+        old_mkind = str(row[10] or "").strip()
+        old_extra = str(row[11] or "")
 
         kind = str(info.get("kind") or old_kind)
         extra_keys = tuple(k for k in (svrid, msgid) if k)
@@ -1635,6 +1638,20 @@ class WeComBuilder:
                     self.cur.execute("UPDATE messages SET text=? WHERE uid=?", (merged_text, target_uid))
                     fts_text = merged_text + ("\n" + old_quoted if old_quoted else "")
                     self._update_fts_row(msg_rowid, target_uid, target_uid, fts_text, talker_name)
+                    if not target_uid.startswith("wecom:prof:"):
+                        old_fp = _msg_fingerprint(
+                            old_talker, old_sender, old_ts, old_kind, old_text, old_quoted, old_url,
+                        )
+                        new_fp = _msg_fingerprint(
+                            old_talker, old_sender, old_ts, old_kind, merged_text, old_quoted, old_url,
+                        )
+                        if new_fp != old_fp:
+                            if self._data_fp_total[old_fp] > 0:
+                                self._data_fp_total[old_fp] -= 1
+                                self._data_fp_total[new_fp] += 1
+                            if self._prof_dedup_budget[old_fp] > 0:
+                                self._prof_dedup_budget[old_fp] -= 1
+                                self._prof_dedup_budget[new_fp] += 1
             return
 
         # 6) 存量 emoji 脏状态清理 + 缓存图片回填

@@ -3455,3 +3455,106 @@ class WeComBuilderDedupAndHealTest(unittest.TestCase):
             self.assertIn("<audio src=", html_text)
             self.assertIn(v_mp3, html_text)
             self.assertIn(m_rows["wecom:R:I71:svr:7106"][3], html_text)
+
+    def test_i71_voice_records_rejects_intermediate_dir_symlink_escape(self):
+        """BLOCKER-01 回归：voice_records.db 任一中间目录为外部软链时必须拒绝读取。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            acc = self._make_account(tmp)
+            out_dir = os.path.join(tmp, "out")
+            os.makedirs(out_dir, exist_ok=True)
+            archive_db = os.path.join(out_dir, "archive.db")
+
+            # 外部目标目录及其 voice_records.db
+            outside_vr = os.path.join(tmp, "outside_vr")
+            os.makedirs(outside_vr, exist_ok=True)
+            ext_db = os.path.join(outside_vr, "voice_records.db")
+            vcon = sqlite3.connect(ext_db)
+            vcon.execute("CREATE TABLE voice_trans(server_id TEXT, trans_text TEXT)")
+            vcon.execute("INSERT INTO voice_trans VALUES(?, ?)", ("8101", "外部敏感转文字"))
+            vcon.commit()
+            vcon.close()
+
+            # 场景 A：decrypted/profile/VOICE_RECORDS 为指向外部的目录软链
+            dec_a = os.path.join(tmp, "dec_a")
+            os.makedirs(os.path.join(dec_a, "profile"), exist_ok=True)
+            os.symlink(outside_vr, os.path.join(dec_a, "profile", "VOICE_RECORDS"))
+            with wecom_builder.WeComBuilder(acc, dec_a, out_dir, archive_db) as ba:
+                ba.load_voice_records()
+                self.assertEqual(ba._voice_transcripts, {})
+
+            # 场景 B：decrypted/profile 本身为指向外部的目录软链
+            outside_prof = os.path.join(tmp, "outside_prof")
+            os.makedirs(os.path.join(outside_prof, "VOICE_RECORDS"), exist_ok=True)
+            ext_db_b = os.path.join(outside_prof, "VOICE_RECORDS", "voice_records.db")
+            vcon = sqlite3.connect(ext_db_b)
+            vcon.execute("CREATE TABLE voice_trans(server_id TEXT, trans_text TEXT)")
+            vcon.execute("INSERT INTO voice_trans VALUES(?, ?)", ("8102", "外部目录转文字"))
+            vcon.commit()
+            vcon.close()
+
+            dec_b = os.path.join(tmp, "dec_b")
+            os.makedirs(dec_b, exist_ok=True)
+            os.symlink(outside_prof, os.path.join(dec_b, "profile"))
+            with wecom_builder.WeComBuilder(acc, dec_b, out_dir, archive_db) as bb:
+                bb.load_voice_records()
+                self.assertEqual(bb._voice_transcripts, {})
+
+    def test_i71_voice_heal_migrates_prof_dedup_budget_without_duplicate(self):
+        """SHOULD_FIX-01 回归：存量语音增量补全转文字后迁移指纹预算，prof 无 svrid 副本不重复入库。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            acc = self._make_account(tmp)
+            dec_dir = os.path.join(tmp, "dec")
+            out_dir = os.path.join(tmp, "out")
+            os.makedirs(out_dir, exist_ok=True)
+            data_msg, prof_msg, _ = self._init_dec_dirs(dec_dir)
+            archive_db = os.path.join(out_dir, "archive.db")
+
+            voice_md5 = "dd" * 16
+            voice_pb = bytes([(10 << 3) | 2, len(voice_md5)]) + voice_md5.encode("utf-8")
+            # 首轮：主库入库一条尚无转文字的语音消息
+            dcon = self._create_msg_table(data_msg)
+            dcon.execute(
+                "INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)",
+                (101, "9101", "R:VHEAL", "2001", 1700002000, 16, voice_pb, ""),
+            )
+            dcon.commit()
+            dcon.close()
+
+            with wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db) as b1:
+                st1 = b1.run()
+            self.assertEqual(st1["new"], 1)
+
+            acon = sqlite3.connect(archive_db)
+            row1 = acon.execute("SELECT uid, text FROM messages").fetchall()
+            acon.close()
+            self.assertEqual(row1, [("wecom:R:VHEAL:svr:9101", "[语音]")])
+
+            # 次轮：新增 voice_records.db（按 voice_md5 命中转文字）+ prof/Info.db 无 svrid 副本
+            vr_dir = os.path.join(dec_dir, "profile", "VOICE_RECORDS")
+            os.makedirs(vr_dir, exist_ok=True)
+            vcon = sqlite3.connect(os.path.join(vr_dir, "voice_records.db"))
+            vcon.execute("CREATE TABLE voice_trans(file_md5 TEXT, trans_text TEXT)")
+            vcon.execute("INSERT INTO voice_trans VALUES(?, ?)", (voice_md5, "跨库去重增量转写正文"))
+            vcon.commit()
+            vcon.close()
+
+            pcon = self._create_msg_table(prof_msg)
+            pcon.execute(
+                "INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)",
+                (501, "", "R:VHEAL", "2001", 1700002000, 16, voice_pb, ""),
+            )
+            pcon.commit()
+            pcon.close()
+
+            with wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db) as b2:
+                st2 = b2.run()
+            self.assertEqual(st2["new"], 0)
+
+            acon = sqlite3.connect(archive_db)
+            rows2 = acon.execute("SELECT uid, text FROM messages").fetchall()
+            fts_hit = acon.execute(
+                "SELECT uid FROM msg_fts WHERE msg_fts MATCH '\"跨库去重增量转写正文\"'"
+            ).fetchall()
+            acon.close()
+            self.assertEqual(rows2, [("wecom:R:VHEAL:svr:9101", "[语音]\n跨库去重增量转写正文")])
+            self.assertEqual([r[0] for r in fts_hit], ["wecom:R:VHEAL:svr:9101"])
