@@ -21,10 +21,13 @@ macOS 版企业微信的数据位于沙盒容器 ``~/Library/Containers/com.tenc
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+from pathlib import Path
 import plistlib
 import re
+import sqlite3
 import stat
 import struct
 from dataclasses import dataclass
@@ -44,10 +47,28 @@ WECOM_APP_CANDIDATES = [
 
 _VID_RE = re.compile(r"\A\d{10,22}\Z")
 _HEX32_RE = re.compile(r"\A[0-9A-Fa-f]{32}\Z")
+_PROFILE_PATH_RE = re.compile(
+    r"(?:^|[\\/])Documents[\\/]Profiles[\\/]([0-9A-Fa-f]{32})(?:[\\/]|$)",
+    re.IGNORECASE,
+)
 
 _PROFILE_JSON_MAX_BYTES = 4 * 1024 * 1024
 _JSON_MAX_NODES = 100_000
 _CONV_SNAPSHOT_MAX_BYTES = 32 * 1024 * 1024
+_CACHE_MAPPING_SCAN_LIMIT = 200_000
+
+_EXTRA_DATA_MEDIA_DIRS: Tuple[Tuple[str, str], ...] = (
+    ("File", "file"),
+    ("Files", "file"),
+    ("Image", "image"),
+    ("Images", "image"),
+    ("Video", "video"),
+    ("Videos", "video"),
+    ("Voice", "voice"),
+    ("Voices", "voice"),
+    ("Attachment", "file"),
+    ("Temp", "file"),
+)
 
 
 def _expand(p: str) -> str:
@@ -364,13 +385,20 @@ class WeComAccount:
                     p = os.path.join(caches, sub)
                     if _is_safe_dir(p):
                         roots.append((p, kind))
+                # 将 Caches 整体纳入扫描根，覆盖其下任意未预列名的子目录
+                roots.append((caches, "file"))
             p_files = os.path.join(self.profile_dir, "Files")
             if _is_safe_dir(p_files):
                 roots.append((p_files, "file"))
         if self.cache_dir and _is_safe_dir(self.cache_dir):
-            roots.append((self.cache_dir, "image"))
+            roots.append((self.cache_dir, "file"))
         if self.emotion_dir and _is_safe_dir(self.emotion_dir):
             roots.append((self.emotion_dir, "image"))
+        if self.data_root and _is_safe_dir(self.data_root):
+            for sub, kind in _EXTRA_DATA_MEDIA_DIRS:
+                p = os.path.join(self.data_root, sub)
+                if _is_safe_dir(p):
+                    roots.append((p, kind))
         if self.container and _is_safe_dir(self.container):
             dl_dir = os.path.join(self.container, "Downloads")
             if _is_safe_dir(dl_dir):
@@ -435,6 +463,94 @@ def _extract_json_vids(obj: Any, max_nodes: int = _JSON_MAX_NODES) -> Optional[S
     return found
 
 
+def _extract_json_token_hits(
+    obj: Any,
+    vid_token_re: re.Pattern,
+    max_nodes: int = _JSON_MAX_NODES,
+) -> Optional[Set[str]]:
+    """迭代遍历 JSON 对象，提取字符串值与字典键中的定界数字令牌命中。"""
+    found: Set[str] = set()
+    stack: List[Any] = [obj]
+    visited = 0
+    while stack:
+        visited += 1
+        if visited > max_nodes:
+            return None
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            for k, v in cur.items():
+                if isinstance(k, str):
+                    for m in vid_token_re.findall(k):
+                        found.add(m)
+                stack.append(v)
+        elif isinstance(cur, list):
+            stack.extend(cur)
+        elif isinstance(cur, str):
+            for m in vid_token_re.findall(cur):
+                found.add(m)
+    return found
+
+
+@dataclass
+class _ProfileJsonSignals:
+    exact_hits: Set[str]
+    other_exact_vids: Set[str]
+    token_hits: Set[str]
+    has_corrupt_json: bool
+
+
+def _analyze_profile_json(
+    profile_dir: str,
+    vid_set: Set[str],
+    vid_token_re: re.Pattern,
+    min_vid_len: int,
+) -> _ProfileJsonSignals:
+    """分析 setting.json 与 io_data.json，返回结构化精确命中、外部长 vid、定界令牌命中与损坏标记。"""
+    exact_hits: Set[str] = set()
+    other_exact_vids: Set[str] = set()
+    token_hits: Set[str] = set()
+    has_corrupt_json = False
+
+    for fname in ("setting.json", "io_data.json"):
+        fpath = os.path.join(profile_dir, fname)
+        if not os.path.lexists(fpath):
+            continue
+        if not _is_safe_regular_file(fpath):
+            has_corrupt_json = True
+            continue
+        raw = _read_regular_bytes(fpath, _PROFILE_JSON_MAX_BYTES)
+        if raw is None:
+            has_corrupt_json = True
+            continue
+        try:
+            text = raw.decode("utf-8-sig")
+            parsed = json.loads(text)
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            has_corrupt_json = True
+            continue
+        extracted = _extract_json_vids(parsed)
+        if extracted is None:
+            has_corrupt_json = True
+            continue
+        exact_hits.update(extracted & vid_set)
+        other_exact_vids.update(
+            tok for tok in extracted
+            if tok not in vid_set and len(tok) >= min_vid_len
+        )
+        toks = _extract_json_token_hits(parsed, vid_token_re)
+        if toks is None:
+            has_corrupt_json = True
+            continue
+        token_hits.update(toks & vid_set)
+
+    return _ProfileJsonSignals(
+        exact_hits=exact_hits,
+        other_exact_vids=other_exact_vids,
+        token_hits=token_hits,
+        has_corrupt_json=has_corrupt_json,
+    )
+
+
 def _profile_json_vid_hits(profile_dir: str, vid_set: Set[str]) -> Set[str]:
     """结构化解析 setting.json 与 io_data.json，返回该 Profile 命中的全部 vid 集合。"""
     hits: Set[str] = set()
@@ -452,6 +568,70 @@ def _profile_json_vid_hits(profile_dir: str, vid_set: Set[str]) -> Set[str]:
             continue
         hits.update(extracted & vid_set)
     return hits
+
+
+def _scan_cache_mapping_profile_refs(
+    vids: List[str],
+    wxdata_root: str,
+    prof_upper_map: Dict[str, str],
+) -> Dict[str, Set[str]]:
+    """只读扫描各账号 CacheMapping/*.db 中指向 Documents/Profiles/<Hash>/ 的路径，返回 {profile_id: {vid, ...}}。"""
+    prof_refs: Dict[str, Set[str]] = {}
+    if not wxdata_root or not _is_safe_dir(wxdata_root):
+        return prof_refs
+    for v in vids:
+        vdir = os.path.join(wxdata_root, v)
+        cm_dir = os.path.join(vdir, "CacheMapping")
+        if not _is_safe_dir(vdir) or not _is_safe_dir(cm_dir):
+            continue
+        try:
+            entries = sorted(os.listdir(cm_dir))
+        except OSError:
+            continue
+        for fn in entries:
+            if not fn.endswith(".db"):
+                continue
+            db_path = os.path.join(cm_dir, fn)
+            if not _is_safe_regular_file(db_path):
+                continue
+            con = None
+            try:
+                uri = Path(db_path).resolve().as_uri() + "?mode=ro&immutable=1"
+                con = sqlite3.connect(uri, uri=True)
+                cur = con.execute("SELECT file_name FROM mapping LIMIT ?", (_CACHE_MAPPING_SCAN_LIMIT,))
+                for (fname,) in cur:
+                    if not isinstance(fname, str) or not fname:
+                        continue
+                    m = _PROFILE_PATH_RE.search(fname)
+                    if not m:
+                        continue
+                    pid = prof_upper_map.get(m.group(1).upper())
+                    if pid is not None:
+                        prof_refs.setdefault(pid, set()).add(v)
+            except (sqlite3.Error, OSError):
+                continue
+            finally:
+                if con is not None:
+                    try:
+                        con.close()
+                    except sqlite3.Error:
+                        pass
+    return prof_refs
+
+
+def _is_real_profile_dir(profile_dir: str) -> bool:
+    """判断目录是否为真实非空 Profile（至少含安全常规 Messages1/Info.db、Session.db 或安全实目录 Caches）。"""
+    if not _is_safe_dir(profile_dir):
+        return False
+    if _is_safe_dir(os.path.join(profile_dir, "Caches")):
+        return True
+    msgs_dir = os.path.join(profile_dir, "Messages1")
+    if _is_safe_dir(msgs_dir):
+        if _is_safe_regular_file(os.path.join(msgs_dir, "Info.db")):
+            return True
+        if _is_safe_regular_file(os.path.join(msgs_dir, "Session.db")):
+            return True
+    return False
 
 
 def _profile_activity_key(profiles_root: str, profile_id: str) -> Tuple[bool, bool, float, int, str]:
@@ -499,8 +679,8 @@ def _profile_activity_key(profiles_root: str, profile_id: str) -> Tuple[bool, bo
     return (has_info_db, has_active_wal, latest_profile_mtime, info_db_total_size, profile_id)
 
 
-def _bind_profiles(vids: List[str], profiles_root: str) -> Dict[str, str]:
-    """返回 {vid: profile_hash} 的安全一对一映射（零盲绑，同 vid 多 Profile 按活跃度择优）。"""
+def _bind_profiles(vids: List[str], profiles_root: str, wxdata_root: str = "") -> Dict[str, str]:
+    """返回 {vid: profile_hash} 的安全一对一映射（多信号优先级绑定，同 vid 多 Profile 按活跃度择优）。"""
     if not vids or not profiles_root or not _is_safe_dir(profiles_root):
         return {}
     try:
@@ -515,21 +695,112 @@ def _bind_profiles(vids: List[str], profiles_root: str) -> Dict[str, str]:
         return {}
 
     vid_set = set(vids)
-    vid_candidates: Dict[str, List[str]] = {}
-    for p in profs:
-        pdir = os.path.join(profiles_root, p)
-        hits = _profile_json_vid_hits(pdir, vid_set)
-        if len(hits) != 1:
-            continue
-        owner_vid = next(iter(hits))
-        vid_candidates.setdefault(owner_vid, []).append(p)
+    min_vid_len = min(len(v) for v in vid_set)
+    sorted_vids = sorted(vid_set, key=len, reverse=True)
+    vid_token_re = re.compile(r"(?<!\d)(?:" + "|".join(re.escape(v) for v in sorted_vids) + r")(?!\d)")
+    prof_upper_map: Dict[str, str] = {p.upper(): p for p in profs}
+
+    json_signals: Dict[str, _ProfileJsonSignals] = {
+        p: _analyze_profile_json(os.path.join(profiles_root, p), vid_set, vid_token_re, min_vid_len)
+        for p in profs
+    }
 
     vid_to_prof: Dict[str, str] = {}
-    for v, cands in vid_candidates.items():
-        if len(cands) == 1:
-            vid_to_prof[v] = cands[0]
-        else:
-            vid_to_prof[v] = max(cands, key=lambda p: _profile_activity_key(profiles_root, p))
+    claimed_profs: Set[str] = set()
+    conflicted_profs: Set[str] = set()
+
+    def _commit_candidates(cands_by_vid: Dict[str, List[str]]) -> None:
+        for v, cands in cands_by_vid.items():
+            if v in vid_to_prof:
+                claimed_profs.update(cands)
+                continue
+            if len(cands) == 1:
+                best = cands[0]
+            else:
+                best = max(cands, key=lambda p: _profile_activity_key(profiles_root, p))
+            vid_to_prof[v] = best
+            claimed_profs.update(cands)
+
+    # 1) setting.json / io_data.json 结构化精确 vid 匹配
+    tier1_cands: Dict[str, List[str]] = {}
+    for p in profs:
+        sig = json_signals[p]
+        if len(sig.exact_hits) == 1:
+            owner_vid = next(iter(sig.exact_hits))
+            tier1_cands.setdefault(owner_vid, []).append(p)
+        elif len(sig.exact_hits) > 1:
+            conflicted_profs.add(p)
+    _commit_candidates(tier1_cands)
+
+    # 2) CacheMapping/*.db 明文路径反推绑定
+    if len(vid_to_prof) < len(vid_set) and wxdata_root:
+        prof_refs = _scan_cache_mapping_profile_refs(vids, wxdata_root, prof_upper_map)
+        tier2_cands: Dict[str, List[str]] = {}
+        for p, ref_vids in prof_refs.items():
+            if p in claimed_profs or p in conflicted_profs:
+                continue
+            if len(ref_vids) == 1:
+                owner_vid = next(iter(ref_vids))
+                if owner_vid not in vid_to_prof:
+                    tier2_cands.setdefault(owner_vid, []).append(p)
+                else:
+                    claimed_profs.add(p)
+            elif len(ref_vids) > 1:
+                conflicted_profs.add(p)
+        _commit_candidates(tier2_cands)
+
+    # 3) MD5(vid) 确定性目录名匹配
+    if len(vid_to_prof) < len(vid_set):
+        for v in vids:
+            if v in vid_to_prof:
+                continue
+            md5_upper = hashlib.md5(v.encode("utf-8")).hexdigest().upper()
+            p = prof_upper_map.get(md5_upper)
+            if p is None or p in claimed_profs or p in conflicted_profs:
+                continue
+            sig = json_signals[p]
+            if (sig.exact_hits - {v}) or sig.other_exact_vids or (sig.token_hits - {v}):
+                conflicted_profs.add(p)
+                continue
+            vid_to_prof[v] = p
+            claimed_profs.add(p)
+
+    # 4) setting.json / io_data.json 字符串值与键名定界数字令牌匹配
+    if len(vid_to_prof) < len(vid_set):
+        tier4_cands: Dict[str, List[str]] = {}
+        for p in profs:
+            if p in claimed_profs or p in conflicted_profs:
+                continue
+            sig = json_signals[p]
+            if sig.other_exact_vids:
+                conflicted_profs.add(p)
+                continue
+            if len(sig.token_hits) == 1:
+                owner_vid = next(iter(sig.token_hits))
+                if owner_vid not in vid_to_prof:
+                    tier4_cands.setdefault(owner_vid, []).append(p)
+                else:
+                    claimed_profs.add(p)
+            elif len(sig.token_hits) > 1:
+                conflicted_profs.add(p)
+        _commit_candidates(tier4_cands)
+
+    # 5) 单剩余账号 + 单剩余非空真实 Profile 兜底
+    rem_vids = [v for v in vids if v not in vid_to_prof]
+    if len(rem_vids) == 1:
+        rem_profs = [
+            p for p in profs
+            if p not in claimed_profs
+            and p not in conflicted_profs
+            and not json_signals[p].has_corrupt_json
+            and not json_signals[p].other_exact_vids
+            and not json_signals[p].exact_hits
+            and not json_signals[p].token_hits
+            and _is_real_profile_dir(os.path.join(profiles_root, p))
+        ]
+        if len(rem_profs) == 1:
+            vid_to_prof[rem_vids[0]] = rem_profs[0]
+
     return vid_to_prof
 
 
@@ -558,7 +829,7 @@ def find_accounts(container: Optional[str] = None) -> List[WeComAccount]:
         if _is_safe_dir(vid_dir) and _is_safe_dir(data_dir) and _is_safe_regular_file(mdb):
             vids.append(name)
 
-    mapping = _bind_profiles(vids, profiles_root)
+    mapping = _bind_profiles(vids, profiles_root, wxdata)
     accounts: List[WeComAccount] = []
     for v in vids:
         pid = mapping.get(v, "")

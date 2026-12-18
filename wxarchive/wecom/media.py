@@ -19,12 +19,39 @@ import re
 import sqlite3
 import stat
 import tempfile
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 from wxarchive.media import _is_safe_regular_file
 
 _HEX32_RE = re.compile(r"([0-9a-fA-F]{32})")
+_HEX32_FULL_RE = re.compile(r"\A[0-9a-fA-F]{32}\Z")
+_URL_RE = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
 _SAFE_EXT_RE = re.compile(r"^\.[a-z0-9]{1,12}$")
+
+_FILE_DB_MAX_ROWS_PER_TABLE = 100_000
+_FTS_SHADOW_SUFFIXES = ("_content", "_segments", "_segdir", "_docsize", "_stat", "_data", "_idx", "_config")
+_EXTRA_DATA_MEDIA_DIRS: Tuple[Tuple[str, str], ...] = (
+    ("File", "file"),
+    ("Files", "file"),
+    ("Image", "image"),
+    ("Images", "image"),
+    ("Video", "video"),
+    ("Videos", "video"),
+    ("Voice", "voice"),
+    ("Voices", "voice"),
+    ("Attachment", "file"),
+    ("Temp", "file"),
+)
+_FILE_DB_IGNORED_ID_COLS = frozenset({
+    "id", "rowid", "local_id", "localid", "conv_id", "conversation_id",
+    "sender_id", "user_id", "room_id", "corp_id", "gid", "uid", "vid",
+})
+_FILE_DB_KEY_COLS = frozenset({
+    "file_id", "fileid", "server_id", "serverid", "msg_id", "msgid",
+    "remote_id", "media_id", "object_id", "aes_key", "aeskey", "key",
+    "cache_key", "url", "download_url", "cdn_url", "file_key", "filekey",
+    "md5", "file_md5",
+})
 
 MAGIC_EXTS: List[Tuple[bytes, str]] = [
     (b"\xff\xd8\xff", ".jpg"),
@@ -316,17 +343,21 @@ def _allowed_media_root_specs(account) -> List[Tuple[str, str, bool]]:
         specs.append((os.path.join(profile_dir, "Files"), "file", False))
     cache_dir = getattr(account, "cache_dir", "") or ""
     if cache_dir:
-        specs.append((cache_dir, "image", False))
+        specs.append((cache_dir, "file", False))
     emotion_dir = getattr(account, "emotion_dir", "") or ""
     if emotion_dir:
         specs.append((emotion_dir, "image", False))
+    data_root = getattr(account, "data_root", "") or ""
+    if data_root:
+        for sub, kh in _EXTRA_DATA_MEDIA_DIRS:
+            specs.append((os.path.join(data_root, sub), kh, False))
     if container:
         specs.append((os.path.join(container, "Downloads"), "file", True))
 
     seen = set()
     out: List[Tuple[str, str, bool]] = []
     for r, kh, is_shared in specs:
-        if not r or not os.path.isdir(r):
+        if not r or os.path.islink(r) or not os.path.isdir(r):
             continue
         real_r = os.path.realpath(r)
         if real_r in seen:
@@ -341,6 +372,66 @@ def _allowed_media_root_specs(account) -> List[Tuple[str, str, bool]]:
 def _allowed_media_roots(account) -> List[str]:
     """构建企业微信单账号合法附件白名单根目录集合（不含 container 顶层与 data_dir）。"""
     return [r for r, _kh, _shared in _allowed_media_root_specs(account)]
+
+
+def _normalize_lookup_key(key: str) -> str:
+    if not isinstance(key, str):
+        return ""
+    return key.strip()
+
+
+def _is_file_db_key_col(col_name: str) -> bool:
+    low = (col_name or "").strip().lower()
+    if not low or low in _FILE_DB_IGNORED_ID_COLS:
+        return False
+    if low in _FILE_DB_KEY_COLS:
+        return True
+    return low.endswith(("_id", "fileid", "msgid", "serverid", "_key", "_url", "_md5", "_hash"))
+
+
+def _infer_subpath_kind_hint(fp: str, root_dir: str, default_hint: str) -> str:
+    """按文件相对扫描根的子路径各目录段名称动态细分 kind_hint。"""
+    fallback = default_hint or "file"
+    if not fp or not root_dir:
+        return fallback
+    try:
+        rel = os.path.relpath(os.path.realpath(fp), os.path.realpath(root_dir))
+    except (OSError, ValueError):
+        return fallback
+    if not rel or rel == "." or rel.startswith(".."):
+        return fallback
+    dir_parts = [p.lower() for p in Path(rel).parts[:-1]]
+    if not dir_parts:
+        return fallback
+    if any("thumb" in seg for seg in dir_parts):
+        return "thumb"
+    if any("video" in seg for seg in dir_parts):
+        return "video"
+    if any(("voice" in seg or "audio" in seg) for seg in dir_parts):
+        return "voice"
+    if any(
+        ("image" in seg or "img" in seg or "pic" in seg or "emotion" in seg or "avatar" in seg)
+        for seg in dir_parts
+    ):
+        return "image"
+    return fallback
+
+
+def _extract_rel_hashes(fp: str, root_dir: str) -> Set[str]:
+    """从非共享根文件的相对子路径全部目录段与文件名提取 32 位 hex 哈希。"""
+    hashes: Set[str] = set()
+    if not fp or not root_dir:
+        return hashes
+    try:
+        rel = os.path.relpath(os.path.realpath(fp), os.path.realpath(root_dir))
+    except (OSError, ValueError):
+        return hashes
+    if not rel or rel == "." or rel.startswith(".."):
+        return hashes
+    for part in Path(rel).parts:
+        for m in _HEX32_RE.findall(part):
+            hashes.add(m.lower())
+    return hashes
 
 
 def _infer_expected_kind(kind: str, name: str) -> str:
@@ -372,6 +463,8 @@ class WeComMediaIndex:
         self._allowed_roots = [r for r, _kh, _shared in self._allowed_root_specs]
         # h32_lower -> [(priority, size, path, kind_hint), ...]  (priority 越小越优先，如 _HD 原图=0)
         self.by_hash: Dict[str, List[Tuple[int, int, str, str]]] = {}
+        # lookup_key -> [(priority, size, path, kind_hint), ...]  (URL / fileid / server_id 等精确映射键)
+        self.by_key: Dict[str, List[Tuple[int, int, str, str]]] = {}
         # size_bytes -> [(mtime, path, kind_hint), ...]
         self.by_size: Dict[int, List[Tuple[float, str, str]]] = {}
         # basename_lower -> [(mtime, size, path, kind_hint), ...]
@@ -382,6 +475,8 @@ class WeComMediaIndex:
         self._magic_cache: Dict[str, str] = {}
         # h32_lower -> {(st_dev, st_ino), ...} 防止同 hash 同物理文件重复入桶
         self._hash_inodes: Dict[str, set] = {}
+        # lookup_key -> {(st_dev, st_ino), ...} 防止同 key 同物理文件重复入桶
+        self._key_inodes: Dict[str, set] = {}
         # 共享容器 Downloads/ 下的 canonical 路径集合
         self._shared_paths: set = set()
         # canonical_fp -> prio
@@ -402,7 +497,13 @@ class WeComMediaIndex:
                     if fn in (".DS_Store", "Thumbs.db") or fn.endswith(".wxworkdownload"):
                         continue
                     fp = os.path.join(base, fn)
-                    self._add_file(fp, kind_hint, seen_inodes, is_shared=is_shared)
+                    self._add_file(
+                        fp,
+                        kind_hint,
+                        seen_inodes,
+                        is_shared=is_shared,
+                        root_dir=root_dir,
+                    )
 
         # 补充明文 CacheMapping/*.db 中记录的映射键与路径
         cm_sources: List[Tuple[str, str]] = []
@@ -426,17 +527,30 @@ class WeComMediaIndex:
             seen_cm.add(base_cm)
             self._load_cache_mapping(cm_db, seen_inodes)
 
+        # 补充已解密 decrypted/data/file.db 中的路径与标识键映射
+        if decrypted_dir:
+            self._load_decrypted_file_db(decrypted_dir, seen_inodes)
+
         for h_list in self.by_hash.values():
             h_list.sort(key=lambda item: (item[0], -item[1]))
+        for k_list in self.by_key.values():
+            k_list.sort(key=lambda item: (item[0], -item[1]))
 
-    def _classify_allowed_file(self, fp: str) -> Optional[Tuple[str, bool]]:
+    def _classify_allowed_file_with_root(self, fp: str) -> Optional[Tuple[str, bool, str]]:
         for root, kind_hint, is_shared in self._allowed_root_specs:
             if _is_safe_regular_file(fp, root):
-                return kind_hint, is_shared
+                inferred = _infer_subpath_kind_hint(fp, root, kind_hint)
+                return inferred, is_shared, root
         return None
 
+    def _classify_allowed_file(self, fp: str) -> Optional[Tuple[str, bool]]:
+        res = self._classify_allowed_file_with_root(fp)
+        if res is None:
+            return None
+        return res[0], res[1]
+
     def _is_allowed_file(self, fp: str) -> bool:
-        return self._classify_allowed_file(fp) is not None
+        return self._classify_allowed_file_with_root(fp) is not None
 
     def _append_hash_entry(self, h: str, inode_key: Tuple[int, int],
                            prio: int, size: int, fp: str, kind_hint: str) -> None:
@@ -446,18 +560,34 @@ class WeComMediaIndex:
         seen_for_h.add(inode_key)
         self.by_hash.setdefault(h, []).append((prio, size, fp, kind_hint))
 
+    def _append_key_entry(self, key: str, inode_key: Tuple[int, int],
+                          prio: int, size: int, fp: str, kind_hint: str) -> None:
+        nk = _normalize_lookup_key(key)
+        if not nk:
+            return
+        seen_for_k = self._key_inodes.setdefault(nk, set())
+        if inode_key in seen_for_k:
+            return
+        seen_for_k.add(inode_key)
+        self.by_key.setdefault(nk, []).append((prio, size, fp, kind_hint))
+
     def _add_file(self, fp: str, kind_hint: str,
                   seen_inodes: Dict[Tuple[int, int], Tuple[int, int, str, str, bool]],
                   extra_hashes: Tuple[str, ...] = (),
-                  is_shared: Optional[bool] = None) -> None:
-        classified = self._classify_allowed_file(fp)
+                  extra_keys: Tuple[str, ...] = (),
+                  is_shared: Optional[bool] = None,
+                  root_dir: str = "") -> None:
+        classified = self._classify_allowed_file_with_root(fp)
         if classified is None:
             return
-        inferred_kh, inferred_shared = classified
+        inferred_kh, inferred_shared, matched_root = classified
         if is_shared is None:
             is_shared = inferred_shared
-        if not kind_hint:
-            kind_hint = inferred_kh
+        eff_root = root_dir or matched_root
+        if root_dir:
+            eff_kh = _infer_subpath_kind_hint(fp, root_dir, kind_hint or inferred_kh)
+        else:
+            eff_kh = kind_hint or inferred_kh
 
         try:
             st = os.lstat(fp)
@@ -470,34 +600,93 @@ class WeComMediaIndex:
         existing = seen_inodes.get(inode_key)
         if existing is not None:
             prio, sz, canonical_fp, orig_kh, _orig_shared = existing
-            for h in {x.lower() for x in extra_hashes if x and len(x) == 32}:
+            for h in {x.lower() for x in extra_hashes if isinstance(x, str) and _HEX32_FULL_RE.match(x)}:
                 self._append_hash_entry(h, inode_key, prio, sz, canonical_fp, orig_kh)
+            for k in extra_keys:
+                self._append_key_entry(k, inode_key, prio, sz, canonical_fp, orig_kh)
             return
 
         parent_name = os.path.basename(os.path.dirname(fp))
         fname = os.path.basename(fp)
         is_hd = parent_name.upper().endswith("_HD") or "_HD" in fname.upper()
-        is_thumb = (kind_hint == "thumb") or ("Thumbnail" in fp)
+        is_thumb = (eff_kh == "thumb") or ("Thumbnail" in fp)
         prio = 0 if is_hd else (2 if is_thumb else 1)
 
-        seen_inodes[inode_key] = (prio, st.st_size, fp, kind_hint, bool(is_shared))
+        seen_inodes[inode_key] = (prio, st.st_size, fp, eff_kh, bool(is_shared))
         self._path_prio[fp] = prio
         if is_shared:
             self._shared_paths.add(fp)
         self.total_indexed += 1
 
-        self.by_size.setdefault(st.st_size, []).append((st.st_mtime, fp, kind_hint))
+        self.by_size.setdefault(st.st_size, []).append((st.st_mtime, fp, eff_kh))
         if fname not in ("0", "1"):
-            self.by_name.setdefault(fname.lower(), []).append((st.st_mtime, st.st_size, fp, kind_hint))
+            self.by_name.setdefault(fname.lower(), []).append((st.st_mtime, st.st_size, fp, eff_kh))
 
-        hashes = {h.lower() for h in extra_hashes if h and len(h) == 32}
-        # 共享容器 Downloads/ 仅允许经 CacheMapping 显式映射进入 by_hash，避免文件名 32 位 hex 跨账号撞名
+        hashes = {h.lower() for h in extra_hashes if isinstance(h, str) and _HEX32_FULL_RE.match(h)}
+        # 共享容器 Downloads/ 仅允许经 CacheMapping / file.db 显式映射进入 by_hash，避免文件名 32 位 hex 跨账号撞名
         if not is_shared:
-            for token in (parent_name, fname):
-                for m in _HEX32_RE.findall(token):
-                    hashes.add(m.lower())
+            hashes.update(_extract_rel_hashes(fp, eff_root))
         for h in hashes:
-            self._append_hash_entry(h, inode_key, prio, st.st_size, fp, kind_hint)
+            self._append_hash_entry(h, inode_key, prio, st.st_size, fp, eff_kh)
+        for k in extra_keys:
+            self._append_key_entry(k, inode_key, prio, st.st_size, fp, eff_kh)
+
+    def _register_mapped_file(
+        self,
+        fpath: str,
+        seen_inodes: Dict[Tuple[int, int], Tuple[int, int, str, str, bool]],
+        extra_hashes: Tuple[str, ...] = (),
+        extra_keys: Tuple[str, ...] = (),
+    ) -> None:
+        if not fpath or not isinstance(fpath, str):
+            return
+        expanded = os.path.expanduser(fpath.strip())
+        if not expanded:
+            return
+        classified = self._classify_allowed_file_with_root(expanded)
+        if classified is None:
+            return
+        inferred_kh, inferred_shared, _matched_root = classified
+        try:
+            st = os.lstat(expanded)
+        except OSError:
+            return
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+            return
+
+        all_hashes: Set[str] = {
+            h.lower() for h in extra_hashes if isinstance(h, str) and _HEX32_FULL_RE.match(h)
+        }
+        all_keys: List[str] = []
+        seen_k: Set[str] = set()
+        for raw_k in extra_keys:
+            nk = _normalize_lookup_key(raw_k)
+            if not nk or nk in seen_k:
+                continue
+            seen_k.add(nk)
+            all_keys.append(nk)
+            if _HEX32_FULL_RE.match(nk):
+                all_hashes.add(nk.lower())
+            else:
+                all_hashes.add(hashlib.md5(nk.encode("utf-8")).hexdigest().lower())
+
+        inode_key = (st.st_dev, st.st_ino)
+        existing = seen_inodes.get(inode_key)
+        if existing is None:
+            self._add_file(
+                expanded,
+                inferred_kh,
+                seen_inodes,
+                extra_hashes=tuple(all_hashes),
+                extra_keys=tuple(all_keys),
+                is_shared=inferred_shared,
+            )
+        else:
+            prio, sz, canonical_fp, orig_kh, _orig_shared = existing
+            for h in all_hashes:
+                self._append_hash_entry(h, inode_key, prio, sz, canonical_fp, orig_kh)
+            for nk in all_keys:
+                self._append_key_entry(nk, inode_key, prio, sz, canonical_fp, orig_kh)
 
     def _load_cache_mapping(
         self,
@@ -520,35 +709,144 @@ class WeComMediaIndex:
         for key_s, fpath, fmd5 in rows:
             if not fpath or not isinstance(fpath, str):
                 continue
-            classified = self._classify_allowed_file(fpath)
-            if classified is None:
-                continue
-            hs = tuple(dict.fromkeys(
-                str(x).lower()
-                for x in (key_s, fmd5)
-                if isinstance(x, str) and re.fullmatch(r"[0-9a-fA-F]{32}", x)
-            ))
-            try:
-                st = os.lstat(fpath)
-            except OSError:
-                continue
-            if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
-                continue
-            inode_key = (st.st_dev, st.st_ino)
-            existing = seen_inodes.get(inode_key)
-            if existing is None:
-                inferred_kh, inferred_shared = classified
-                self._add_file(
-                    fpath,
-                    inferred_kh,
-                    seen_inodes,
-                    extra_hashes=hs,
-                    is_shared=inferred_shared,
-                )
-            else:
-                prio, sz, canonical_fp, orig_kh, _orig_shared = existing
-                for h in hs:
-                    self._append_hash_entry(h, inode_key, prio, sz, canonical_fp, orig_kh)
+            extra_hashes: List[str] = []
+            extra_keys: List[str] = []
+            if isinstance(fmd5, str):
+                fm = fmd5.strip()
+                if _HEX32_FULL_RE.match(fm):
+                    extra_hashes.append(fm.lower())
+            if isinstance(key_s, str):
+                nk = key_s.strip()
+                if nk:
+                    extra_keys.append(nk)
+            self._register_mapped_file(
+                fpath,
+                seen_inodes,
+                extra_hashes=tuple(extra_hashes),
+                extra_keys=tuple(extra_keys),
+            )
+
+    def _load_decrypted_file_db(
+        self,
+        decrypted_dir: str,
+        seen_inodes: Dict[Tuple[int, int], Tuple[int, int, str, str, bool]],
+    ) -> None:
+        dec_data_dir = os.path.join(decrypted_dir, "data")
+        file_db = os.path.join(dec_data_dir, "file.db")
+        if not _is_safe_regular_file(file_db, dec_data_dir):
+            return
+        con = None
+        try:
+            uri = Path(file_db).resolve().as_uri() + "?mode=ro&immutable=1"
+            con = sqlite3.connect(uri, uri=True)
+            master_rows = con.execute(
+                "SELECT name, sql FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        except (sqlite3.Error, OSError):
+            if con is not None:
+                try:
+                    con.close()
+                except sqlite3.Error:
+                    pass
+            return
+
+        try:
+            virtual_tables: Set[str] = set()
+            for name, sql in master_rows:
+                if isinstance(name, str) and isinstance(sql, str):
+                    if sql.lstrip().upper().startswith("CREATE VIRTUAL TABLE"):
+                        virtual_tables.add(name)
+
+            tables: List[str] = []
+            for name, sql in master_rows:
+                if not isinstance(name, str) or not name or name.startswith("sqlite_"):
+                    continue
+                if name in virtual_tables:
+                    continue
+                if not isinstance(sql, str) or sql.lstrip().upper().startswith("CREATE VIRTUAL TABLE"):
+                    continue
+                if any(
+                    name.startswith(vt) and name[len(vt):] in _FTS_SHADOW_SUFFIXES
+                    for vt in virtual_tables
+                ):
+                    continue
+                tables.append(name)
+
+            for tbl in tables:
+                q_tbl = '"' + tbl.replace('"', '""') + '"'
+                try:
+                    cur = con.execute(f"SELECT * FROM {q_tbl} LIMIT ?", (_FILE_DB_MAX_ROWS_PER_TABLE,))
+                    col_names = [
+                        (d[0] or "").strip().lower() if d else ""
+                        for d in (cur.description or ())
+                    ]
+                    key_col_flags = [_is_file_db_key_col(c) for c in col_names]
+                    while True:
+                        batch = cur.fetchmany(2000)
+                        if not batch:
+                            break
+                        for row in batch:
+                            row_paths: List[str] = []
+                            path_col_idxs: Set[int] = set()
+                            for idx_c, val in enumerate(row):
+                                if not isinstance(val, str):
+                                    continue
+                                s = val.strip()
+                                if not s or len(s) > 4096:
+                                    continue
+                                if s.startswith("/") or s.startswith("~/"):
+                                    cand_fp = os.path.expanduser(s)
+                                    if self._classify_allowed_file_with_root(cand_fp) is not None:
+                                        row_paths.append(cand_fp)
+                                        path_col_idxs.add(idx_c)
+                            if not row_paths:
+                                continue
+
+                            row_hashes: List[str] = []
+                            row_keys: List[str] = []
+                            for idx_c, val in enumerate(row):
+                                if idx_c in path_col_idxs or val is None:
+                                    continue
+                                is_key_col = idx_c < len(key_col_flags) and key_col_flags[idx_c]
+                                if isinstance(val, str):
+                                    s = val.strip()
+                                    if not s or len(s) > 4096:
+                                        continue
+                                    for m in _HEX32_RE.findall(s):
+                                        row_hashes.append(m.lower())
+                                    if s.startswith(("http://", "https://")):
+                                        row_keys.append(s)
+                                    else:
+                                        for u in _URL_RE.findall(s):
+                                            row_keys.append(u)
+                                        if (
+                                            is_key_col
+                                            and not s.startswith(("/", "~/"))
+                                            and len(s) <= 2048
+                                            and s not in ("0", "-1")
+                                        ):
+                                            row_keys.append(s)
+                                elif isinstance(val, int) and not isinstance(val, bool):
+                                    if is_key_col and val > 0:
+                                        row_keys.append(str(val))
+
+                            if not row_hashes and not row_keys:
+                                continue
+                            for cand_fp in row_paths:
+                                self._register_mapped_file(
+                                    cand_fp,
+                                    seen_inodes,
+                                    extra_hashes=tuple(row_hashes),
+                                    extra_keys=tuple(row_keys),
+                                )
+                except sqlite3.Error:
+                    continue
+        finally:
+            if con is not None:
+                try:
+                    con.close()
+                except sqlite3.Error:
+                    pass
 
     def file_md5(self, path: str) -> str:
         hit = self._md5_cache.get(path)
@@ -635,31 +933,68 @@ class WeComMediaIndex:
         return True
 
     def resolve(self, size: int = 0, hashes: Optional[List[str]] = None,
-                name: str = "", ts: int = 0, kind: str = "") -> Optional[str]:
+                name: str = "", ts: int = 0, kind: str = "",
+                lookup_keys: Optional[List[str]] = None) -> Optional[str]:
         """按优先级返回最精准匹配的本地缓存文件绝对路径。"""
-        h_set = [h.lower() for h in (hashes or []) if h and len(h) == 32]
+        h_set = list(dict.fromkeys(
+            h.lower() for h in (hashes or [])
+            if isinstance(h, str) and _HEX32_FULL_RE.match(h)
+        ))
+        h_lookup = set(h_set)
+        key_list = list(dict.fromkeys(
+            nk for k in (lookup_keys or [])
+            if (nk := _normalize_lookup_key(k))
+        ))
         expected_kind = _infer_expected_kind(kind, name)
 
-        # 1) size + 真实内容 MD5（100% 零碰撞，允许共享 Downloads/ 精确校验命中）
-        if size > 0 and h_set and size in self.by_size:
-            cands = self.by_size[size]
-            # 同尺寸候选较少时直接算 MD5 精确核对
-            if len(cands) <= 24:
-                for _mt, fp, _kh in cands:
-                    if self.file_md5(fp) in h_set:
+        # 1) size + 真实内容 MD5（先按 kind 兼容过滤，严禁跨类型误命中；允许共享 Downloads/ 精确校验命中）
+        if size > 0 and h_lookup and size in self.by_size:
+            compat_cands = [
+                (mt, fp, kh)
+                for mt, fp, kh in self.by_size[size]
+                if self._is_kind_compatible(expected_kind, fp, kh, req_name=name)
+            ]
+            if len(compat_cands) <= 64:
+                for _mt, fp, _kh in compat_cands:
+                    if self.file_md5(fp) in h_lookup:
                         return fp
 
-        # 2) 路径/CacheMapping 中的 32 位 Hash 命中（跨全部候选两轮择优，杜绝早退选缩略图）
-        if h_set:
+        # 2) by_key 精确映射键 + by_hash 32 位哈希 + MD5(lookup_key) 派生哈希（全部按 kind 兼容过滤）
+        tier2_hashes = list(h_set)
+        for nk in key_list:
+            if _HEX32_FULL_RE.match(nk):
+                tier2_hashes.append(nk.lower())
+            else:
+                tier2_hashes.append(hashlib.md5(nk.encode("utf-8")).hexdigest().lower())
+        tier2_hashes = list(dict.fromkeys(tier2_hashes))
+
+        if key_list or tier2_hashes:
             by_fp: Dict[str, Tuple[int, int, str, str]] = {}
-            for h in h_set:
+            for nk in key_list:
+                for entry in self.by_key.get(nk) or ():
+                    prio, sz, fp, kh = entry
+                    if not self._is_kind_compatible(expected_kind, fp, kh, req_name=name):
+                        continue
+                    prev = by_fp.get(fp)
+                    if prev is None or (prio, -sz) < (prev[0], -prev[1]):
+                        by_fp[fp] = entry
+            for h in tier2_hashes:
                 for entry in self.by_hash.get(h) or ():
                     prio, sz, fp, kh = entry
+                    if not self._is_kind_compatible(expected_kind, fp, kh, req_name=name):
+                        continue
                     prev = by_fp.get(fp)
                     if prev is None or (prio, -sz) < (prev[0], -prev[1]):
                         by_fp[fp] = entry
             all_cands = list(by_fp.values())
             if all_cands:
+                if expected_kind == "image":
+                    hd_cands = [e for e in all_cands if e[0] == 0]
+                    if hd_cands:
+                        hd_cands.sort(
+                            key=lambda item: (0 if (size > 0 and item[1] == size) else 1, -item[1])
+                        )
+                        return hd_cands[0][2]
                 if size > 0:
                     exact_sz = [e for e in all_cands if e[1] == size]
                     if exact_sz:

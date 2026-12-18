@@ -3018,3 +3018,171 @@ class WeComBuilderDedupAndHealTest(unittest.TestCase):
             self.assertIn("wecom:R:9:svr:9002", uids)
             self.assertNotIn("wecom:prof:R:9:10", uids)
             self.assertNotIn("wecom:prof:R:9:20", uids)
+
+    def test_i70_dynamic_subpath_kind_hint_cache_mapping_url_file_db_and_strict_type_hd(self):
+        """Issue #70 验收 2-5：扩展目录动态 kind_hint、URL/file.db 映射、视频零拿封面充数与图片 _HD 原图优先。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            container = os.path.join(tmp, "container")
+            vid = "1688857000000001"
+            pid = "ABCD" * 8
+            data_root = os.path.join(container, "Library", "Application Support", "WXWork", "Data", vid)
+            prof_dir = os.path.join(container, "Documents", "Profiles", pid)
+            dec_dir = os.path.join(tmp, "dec")
+            dec_data_dir = os.path.join(dec_dir, "data")
+            os.makedirs(os.path.join(data_root, "Data"), exist_ok=True)
+            os.makedirs(os.path.join(data_root, "CacheMapping"), exist_ok=True)
+            os.makedirs(dec_data_dir, exist_ok=True)
+
+            acc = WeComAccount(
+                vid=vid,
+                container=container,
+                data_root=data_root,
+                profile_id=pid,
+                profile_dir=prof_dir,
+            )
+
+            # ---- 验收 2：Caches/ 任意未预列名子目录 + WXWork/Data/<vid>/Cache/Video 与 Cache/普通文件 ----
+            custom_video_dir = os.path.join(prof_dir, "Caches", "UnlistedVideoBucket", "b" * 32, "nested")
+            os.makedirs(custom_video_dir, exist_ok=True)
+            custom_mp4_bytes = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00isommp42" + b"V" * 5000
+            custom_mp4 = os.path.join(custom_video_dir, "0")
+            Path(custom_mp4).write_bytes(custom_mp4_bytes)
+
+            cache_vid_dir = os.path.join(data_root, "Cache", "Video", "2024-05")
+            os.makedirs(cache_vid_dir, exist_ok=True)
+            cache_vid_bytes = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00isommp42" + b"C" * 5200
+            cache_vid = os.path.join(cache_vid_dir, "demo_clip.mp4")
+            Path(cache_vid).write_bytes(cache_vid_bytes)
+
+            cache_pdf_dir = os.path.join(data_root, "Cache", "2024-05")
+            os.makedirs(cache_pdf_dir, exist_ok=True)
+            cache_pdf_bytes = b"%PDF-1.7\n" + b"P" * 5300
+            cache_pdf = os.path.join(cache_pdf_dir, "spec_report.pdf")
+            Path(cache_pdf).write_bytes(cache_pdf_bytes)
+
+            # ---- 验收 3：CacheMapping URL 键（含 MD5(url) 命名缓存）+ decrypted/data/file.db 映射与越界/软链拦截 ----
+            url_direct = "https://imunion.weixin.qq.com/cgi-bin/tpdownloadmedia?authkey=AAA&fileid=F100"
+            url_md5_only = "https://imunion.weixin.qq.com/cgi-bin/tpdownloadmedia?authkey=BBB&fileid=F200"
+            url_md5_hex = hashlib.md5(url_md5_only.encode("utf-8")).hexdigest()
+
+            url_img_dir = os.path.join(prof_dir, "Caches", "Images", "2024-05")
+            os.makedirs(url_img_dir, exist_ok=True)
+            url_direct_fp = os.path.join(url_img_dir, "from_cm_url.jpg")
+            Path(url_direct_fp).write_bytes(b"\xff\xd8\xff\xe0" + b"U1" * 100)
+
+            url_md5_fp = os.path.join(url_img_dir, url_md5_hex + ".jpg")
+            Path(url_md5_fp).write_bytes(b"\xff\xd8\xff\xe0" + b"U2" * 100)
+
+            file_db_target_dir = os.path.join(prof_dir, "Files", "2024-05")
+            os.makedirs(file_db_target_dir, exist_ok=True)
+            file_db_target = os.path.join(file_db_target_dir, "contract.pdf")
+            Path(file_db_target).write_bytes(b"%PDF-1.4\n" + b"F" * 300)
+
+            # 越界文件与软链靶标
+            outside_file = os.path.join(tmp, "outside_secret.pdf")
+            Path(outside_file).write_bytes(b"%PDF-1.4\nSECRET")
+            sym_in_files = os.path.join(file_db_target_dir, "sym_secret.pdf")
+            os.symlink(outside_file, sym_in_files)
+
+            cm_db = os.path.join(acc.cache_mapping_dir, "url_map.db")
+            ccon = sqlite3.connect(cm_db)
+            ccon.execute("CREATE TABLE mapping(key TEXT, file_name TEXT, file_md5 TEXT)")
+            ccon.execute("INSERT INTO mapping VALUES(?, ?, ?)", (url_direct, url_direct_fp, ""))
+            ccon.execute("INSERT INTO mapping VALUES(?, ?, ?)", ("blocked_cm_out", outside_file, ""))
+            ccon.execute("INSERT INTO mapping VALUES(?, ?, ?)", ("blocked_cm_sym", sym_in_files, ""))
+            ccon.commit()
+            ccon.close()
+
+            fdb_path = os.path.join(dec_data_dir, "file.db")
+            fcon = sqlite3.connect(fdb_path)
+            fcon.execute(
+                "CREATE TABLE file_info("
+                "id INTEGER PRIMARY KEY, file_id TEXT, server_id TEXT, msg_id TEXT,"
+                " download_url TEXT, local_path TEXT, file_md5 TEXT)"
+            )
+            fcon.execute("CREATE VIRTUAL TABLE file_fts USING fts5(local_path, file_id)")
+            file_db_url = "https://imunion.weixin.qq.com/cgi-bin/tpdownloadmedia?authkey=CCC&fileid=F300"
+            file_db_hash = "c" * 32
+            fcon.execute(
+                "INSERT INTO file_info VALUES(?, ?, ?, ?, ?, ?, ?)",
+                (1, "wxfile_id_778899", "99887766", "55443322", file_db_url, file_db_target, file_db_hash),
+            )
+            fcon.execute(
+                "INSERT INTO file_info VALUES(?, ?, ?, ?, ?, ?, ?)",
+                (2, "blocked_fdb_out", "111111", "222222", "", outside_file, "d" * 32),
+            )
+            fcon.execute(
+                "INSERT INTO file_info VALUES(?, ?, ?, ?, ?, ?, ?)",
+                (3, "blocked_fdb_sym", "333333", "444444", "", sym_in_files, "e" * 32),
+            )
+            fcon.commit()
+            fcon.close()
+
+            # ---- 验收 4：视频绝不返回首帧缩略图/JPEG 封面；有真 mp4 时稳定返回 mp4 ----
+            v_only_thumb_hash = "1" * 32
+            v_thumb_dir = os.path.join(prof_dir, "Caches", "Video_Thumbnail", v_only_thumb_hash)
+            os.makedirs(v_thumb_dir, exist_ok=True)
+            v_thumb_bytes = b"\xff\xd8\xff\xe0" + b"T" * 6000
+            v_thumb_md5 = hashlib.md5(v_thumb_bytes).hexdigest()
+            v_thumb_fp = os.path.join(v_thumb_dir, v_thumb_md5 + ".jpg")
+            Path(v_thumb_fp).write_bytes(v_thumb_bytes)
+
+            v_both_hash = "2" * 32
+            v_both_thumb_dir = os.path.join(prof_dir, "Caches", "Video_Thumbnail", v_both_hash)
+            v_both_real_dir = os.path.join(prof_dir, "Caches", "Videos", v_both_hash)
+            os.makedirs(v_both_thumb_dir, exist_ok=True)
+            os.makedirs(v_both_real_dir, exist_ok=True)
+            v_both_jpg = os.path.join(v_both_thumb_dir, "0.jpg")
+            Path(v_both_jpg).write_bytes(b"\xff\xd8\xff\xe0" + b"J" * 4000)
+            v_both_mp4 = os.path.join(v_both_real_dir, "clip.mp4")
+            Path(v_both_mp4).write_bytes(b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00isommp42" + b"M" * 8000)
+
+            # ---- 验收 5：图片 _HD 原图优先，不被缩略图/中图精确 size 降级 ----
+            hd_hash = "3" * 32
+            img_mid_dir = os.path.join(prof_dir, "Caches", "Images", hd_hash)
+            img_hd_dir = os.path.join(prof_dir, "Caches", "Images", hd_hash + "_HD")
+            os.makedirs(img_mid_dir, exist_ok=True)
+            os.makedirs(img_hd_dir, exist_ok=True)
+            mid_bytes = b"\xff\xd8\xff\xe0" + b"S" * 1500
+            hd_bytes = b"\xff\xd8\xff\xe0" + b"H" * 12000
+            mid_fp = os.path.join(img_mid_dir, "0")
+            hd_fp = os.path.join(img_hd_dir, "0")
+            Path(mid_fp).write_bytes(mid_bytes)
+            Path(hd_fp).write_bytes(hd_bytes)
+
+            idx = wecom_media.WeComMediaIndex(acc, decrypted_dir=dec_dir)
+
+            # 验收 2 断言
+            self.assertEqual(idx.resolve(hashes=["b" * 32], kind="video"), custom_mp4)
+            self.assertEqual(idx.resolve(size=len(cache_vid_bytes), name="demo_clip.mp4", kind="video"), cache_vid)
+            self.assertEqual(idx.resolve(size=len(cache_vid_bytes), kind="video"), cache_vid)
+            self.assertEqual(idx.resolve(size=len(cache_pdf_bytes), name="spec_report.pdf", kind="file"), cache_pdf)
+            self.assertEqual(idx.resolve(size=len(cache_pdf_bytes), kind="file"), cache_pdf)
+
+            # 验收 3 断言
+            self.assertEqual(idx.resolve(kind="image", lookup_keys=[url_direct]), url_direct_fp)
+            self.assertEqual(idx.resolve(kind="image", lookup_keys=[url_md5_only]), url_md5_fp)
+            self.assertEqual(idx.resolve(kind="file", lookup_keys=["wxfile_id_778899"]), file_db_target)
+            self.assertEqual(idx.resolve(kind="file", lookup_keys=["99887766"]), file_db_target)
+            self.assertEqual(idx.resolve(kind="file", lookup_keys=["55443322"]), file_db_target)
+            self.assertEqual(idx.resolve(kind="file", lookup_keys=[file_db_url]), file_db_target)
+            self.assertEqual(idx.resolve(hashes=[file_db_hash], kind="file"), file_db_target)
+            for blocked_k in ("blocked_cm_out", "blocked_cm_sym", "blocked_fdb_out", "blocked_fdb_sym"):
+                self.assertIsNone(idx.resolve(lookup_keys=[blocked_k]))
+            for blocked_h in ("d" * 32, "e" * 32):
+                self.assertIsNone(idx.resolve(hashes=[blocked_h]))
+
+            # 验收 4 断言：视频仅有缩略图/JPEG 封面（即使 size+MD5 或 by_hash 完全命中）严格返回 None
+            self.assertIsNone(idx.resolve(size=len(v_thumb_bytes), hashes=[v_thumb_md5], kind="video"))
+            self.assertIsNone(idx.resolve(hashes=[v_only_thumb_hash], kind="video"))
+            self.assertEqual(idx.resolve(hashes=[v_both_hash], kind="video"), v_both_mp4)
+
+            # 验收 5 断言：图片同哈希同时存在精确 size 中图与更大 _HD 原图时稳定返回 _HD 原图
+            self.assertEqual(idx.resolve(size=len(mid_bytes), hashes=[hd_hash], kind="image"), hd_fp)
+
+            # 额外安全断言：file.db 自身为软链时严格拒绝加载
+            sym_dec = os.path.join(tmp, "dec_sym")
+            os.makedirs(os.path.join(sym_dec, "data"), exist_ok=True)
+            os.symlink(fdb_path, os.path.join(sym_dec, "data", "file.db"))
+            idx_sym = wecom_media.WeComMediaIndex(acc, decrypted_dir=sym_dec)
+            self.assertIsNone(idx_sym.resolve(kind="file", lookup_keys=["wxfile_id_778899"]))
