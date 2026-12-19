@@ -25,7 +25,7 @@ import sys
 import tempfile
 import warnings
 from pathlib import Path
-from typing import BinaryIO, Dict, List, Optional, Tuple
+from typing import BinaryIO, Dict, List, Optional, Set, Tuple
 
 from Crypto.Cipher import AES
 
@@ -34,6 +34,16 @@ SQLITE_HDR = b"SQLite format 3\x00"
 KEY_TAG = b"sAlT"
 _WAL_VERSION = 3007000
 _MAX_WAL_PAGES = 0x7FFFFFFE
+_FTS_SHADOW_SUFFIXES = (
+    "_content",
+    "_segments",
+    "_segdir",
+    "_docsize",
+    "_stat",
+    "_idx",
+    "_data",
+    "_config",
+)
 
 _IV_CACHE: Dict[int, bytes] = {}
 
@@ -276,12 +286,61 @@ def _wal_checksum(data: bytes, big_endian_words: bool,
     return s1, s2
 
 
+def _sqlite_fallback_check(con: sqlite3.Connection) -> None:
+    """当库含标准库 sqlite3 未内置的分词器/虚表模块时，降级核验 schema 与普通业务表完整性。"""
+    master_rows = con.execute("SELECT type, name, sql FROM sqlite_master").fetchall()
+    vtable_names: Set[str] = set()
+    table_names: List[str] = []
+    for obj_type, name, sql in master_rows:
+        if obj_type != "table" or not isinstance(name, str) or not name:
+            continue
+        sql_norm = (sql or "").lstrip().upper()
+        if sql_norm.startswith("CREATE VIRTUAL TABLE"):
+            vtable_names.add(name.lower())
+        else:
+            table_names.append(name)
+
+    shadow_names: Set[str] = {
+        vname + suffix
+        for vname in vtable_names
+        for suffix in _FTS_SHADOW_SUFFIXES
+    }
+
+    checked = 0
+    for name in table_names:
+        name_lower = name.lower()
+        if (
+            name_lower.startswith("sqlite_")
+            or name_lower in vtable_names
+            or name_lower in shadow_names
+        ):
+            continue
+        if "\x00" in name:
+            raise ValueError("表名包含非法 NUL 字节: %r" % (name,))
+        escaped = name.replace('"', '""')
+        con.execute('SELECT count(*) FROM (SELECT 1 FROM "%s" LIMIT 1)' % escaped).fetchall()
+        checked += 1
+        if checked >= 16:
+            break
+
+
 def _sqlite_quick_check(db_path: str) -> None:
-    """只读执行 PRAGMA quick_check(1)，未返回 [('ok',)] 或抛出 sqlite3.Error 时报错。"""
+    """只读执行 PRAGMA quick_check(1)，未返回 [('ok',)] 或抛出 sqlite3.Error 时报错。
+
+    若因自定义分词器（unknown tokenizer）或虚表模块缺失（no such module）导致
+    quick_check 无法校验虚表，则降级核验 sqlite_master 与普通业务表可读性。
+    """
     uri = Path(db_path).resolve().as_uri() + "?immutable=1"
     con = sqlite3.connect(uri, uri=True)
     try:
-        rows = con.execute("PRAGMA quick_check(1)").fetchall()
+        try:
+            rows = con.execute("PRAGMA quick_check(1)").fetchall()
+        except sqlite3.OperationalError as exc:
+            msg = str(exc).lower()
+            if "unknown tokenizer" not in msg and "no such module" not in msg:
+                raise
+            _sqlite_fallback_check(con)
+            return
     finally:
         con.close()
     if rows != [("ok",)]:
@@ -402,6 +461,7 @@ def _apply_wal_streaming(
             wf.seek(32)
             s1, s2 = hdr_s1, hdr_s2
             final_pages = 0
+            committed_pgnos: Set[int] = set()
             with open(tmp_wal, "r+b") as out_f:
                 for idx in range(committed_frames):
                     chunk = wf.read(frame_sz)
@@ -423,15 +483,26 @@ def _apply_wal_streaming(
                     plain = fpage if fmt == "sqlite" else decrypt_page(raw_key, fpage, pgno)  # type: ignore[arg-type]
                     out_f.seek((pgno - 1) * db_page_size)
                     out_f.write(plain)
+                    committed_pgnos.add(pgno)
                     wal_applied += 1
                     if commit > 0:
                         final_pages = commit
 
                 if final_pages <= 0:
                     raise ValueError("WAL 第二遍未观测到有效 commit 帧")
+                if final_pages > orig_pages:
+                    missing_pgno = next(
+                        (p for p in range(orig_pages + 1, final_pages + 1) if p not in committed_pgnos),
+                        None,
+                    )
+                    if missing_pgno is not None:
+                        raise ValueError(
+                            "WAL 扩页存在未写入页 %d (orig=%d, final=%d)"
+                            % (missing_pgno, orig_pages, final_pages)
+                        )
                 out_f.truncate(final_pages * db_page_size)
 
-                # 第二层页头 db_size 核验
+                # 第二层页头 db_size 核验与离线头同步
                 out_f.seek(0)
                 p1_hdr = out_f.read(100)
                 if len(p1_hdr) < 100:
@@ -439,12 +510,16 @@ def _apply_wal_streaming(
                 change_counter = int.from_bytes(p1_hdr[24:28], "big")
                 in_header_db_size = int.from_bytes(p1_hdr[28:32], "big")
                 version_valid_for = int.from_bytes(p1_hdr[92:96], "big")
-                if in_header_db_size > 0 and change_counter == version_valid_for:
-                    if final_pages != in_header_db_size:
-                        raise ValueError(
-                            "WAL commit 页数 (%d) 与 Page 1 头 db_size (%d) 失配"
-                            % (final_pages, in_header_db_size)
-                        )
+                if 1 in committed_pgnos:
+                    if in_header_db_size > 0 and change_counter == version_valid_for:
+                        if final_pages != in_header_db_size:
+                            raise ValueError(
+                                "WAL commit 页数 (%d) 与 Page 1 头 db_size (%d) 失配"
+                                % (final_pages, in_header_db_size)
+                            )
+                elif in_header_db_size > 0 and final_pages != in_header_db_size:
+                    out_f.seek(28)
+                    out_f.write(struct.pack(">I", final_pages))
 
         _sqlite_quick_check(tmp_wal)
         return tmp_wal, wal_applied

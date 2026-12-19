@@ -870,6 +870,201 @@ class WeComCryptoWalTest(unittest.TestCase):
             self.assertEqual(dcon.execute("SELECT COUNT(*) FROM t").fetchone()[0], 5)
             dcon.close()
 
+    def _create_icu_vtable_plain_db(self, db_path: str, initial_rows: int = 3) -> None:
+        """测试辅助：构建含 MESSAGE 表、VMCONTENT(icu) 虚表及影子表定义的明文库。"""
+        con = sqlite3.connect(db_path)
+        con.execute("PRAGMA page_size=4096")
+        con.execute("CREATE TABLE MESSAGE(id INTEGER PRIMARY KEY, body TEXT)")
+        for i in range(1, initial_rows + 1):
+            con.execute("INSERT INTO MESSAGE(id, body) VALUES(?, ?)", (i, ("M" * 400) + str(i)))
+        con.execute("CREATE TABLE VMCONTENT_content(docid INTEGER PRIMARY KEY, c0content TEXT)")
+        con.execute("PRAGMA writable_schema=ON")
+        con.execute(
+            "INSERT INTO sqlite_master(type, name, tbl_name, rootpage, sql) "
+            "VALUES('table', 'VMCONTENT', 'VMCONTENT', 0, "
+            "'CREATE VIRTUAL TABLE VMCONTENT USING fts3(TOKENIZE icu, content)')"
+        )
+        con.commit()
+        con.close()
+
+    def test_icu_virtual_table_encrypted_db_and_wal_decrypt_ok(self):
+        """含 USING fts3(TOKENIZE icu) 虚表的加密库与活跃加密 WAL 正常解密合并。"""
+        raw_key = b"0123456789abcdef"
+        with tempfile.TemporaryDirectory() as tmp:
+            plain_db = os.path.join(tmp, "info_plain.db")
+            enc_db = os.path.join(tmp, "Info.db")
+            enc_wal = enc_db + "-wal"
+            dec_db = os.path.join(tmp, "Info_dec.db")
+
+            self._create_icu_vtable_plain_db(plain_db, initial_rows=3)
+
+            # 确认标准库 sqlite3 对该样本执行 PRAGMA quick_check(1) 确实触发 unknown tokenizer: icu
+            chk_con = sqlite3.connect(plain_db)
+            with self.assertRaises(sqlite3.OperationalError) as ctx:
+                chk_con.execute("PRAGMA quick_check(1)").fetchall()
+            self.assertIn("unknown tokenizer", str(ctx.exception).lower())
+            chk_con.close()
+
+            # 切换到 WAL 并先做一次 TRUNCATE checkpoint，使主库状态稳定后再追加活跃 WAL 事务
+            con = sqlite3.connect(plain_db)
+            con.execute("PRAGMA journal_mode=WAL")
+            con.execute("PRAGMA wal_autocheckpoint=0")
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            _encrypt_plain_db(plain_db, enc_db, raw_key)
+
+            for i in range(4, 15):
+                con.execute("INSERT INTO MESSAGE(id, body) VALUES(?, ?)", (i, ("W" * 400) + str(i)))
+            con.commit()
+
+            plain_wal = plain_db + "-wal"
+            self.assertTrue(os.path.isfile(plain_wal))
+            committed_n = _count_committed_wal_frames(Path(plain_wal).read_bytes())
+            self.assertGreater(committed_n, 0)
+            _encrypt_plain_wal(plain_wal, enc_wal, raw_key)
+            con.close()
+
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                status, wal_n = wecom_crypto.decrypt_file(enc_db, dec_db, raw_key, apply_wal=True)
+            self.assertEqual(status, "ok")
+            self.assertEqual(wal_n, committed_n)
+            self.assertEqual(caught, [])
+
+            dcon = sqlite3.connect(dec_db)
+            rows = dcon.execute("SELECT id, body FROM MESSAGE ORDER BY id").fetchall()
+            dcon.close()
+            self.assertEqual(len(rows), 14)
+            self.assertEqual(rows[-1], (14, ("W" * 400) + "14"))
+
+    def test_icu_virtual_table_corrupt_business_table_detected(self):
+        """含 icu 虚表库在普通业务表数据页损坏时，WAL 损坏回退主库，主库损坏返回 err:corrupt:* 且不落盘。"""
+        raw_key = b"0123456789abcdef"
+        with tempfile.TemporaryDirectory() as tmp:
+            plain_db = os.path.join(tmp, "info_plain.db")
+            enc_db = os.path.join(tmp, "Info.db")
+            enc_wal = enc_db + "-wal"
+            dec_db = os.path.join(tmp, "Info_dec.db")
+
+            self._create_icu_vtable_plain_db(plain_db, initial_rows=5)
+            orig_bytes = Path(plain_db).read_bytes()
+            orig_pages = len(orig_bytes) // 4096
+            self.assertGreaterEqual(orig_pages, 2)
+            _encrypt_plain_db(plain_db, enc_db, raw_key)
+
+            # 场景 A：WAL 写入损坏的 Page 2（MESSAGE 表根页），降级校验应检出并回退主库
+            magic = 0x377F0682
+            salt = b"\x51\x52\x53\x54\x55\x56\x57\x58"
+            wal_hdr = _make_wal_header(magic, salt)
+            s1, s2 = struct.unpack(">II", wal_hdr[24:32])
+            enc_corrupt_p2 = wecom_crypto.encrypt_page(raw_key, b"\xde\xad\xbe\xef" * 1024, 2)
+            f1, _, _ = _make_wal_frame(magic, 2, orig_pages, salt, enc_corrupt_p2, s1, s2)
+            Path(enc_wal).write_bytes(wal_hdr + f1)
+
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                st_wal, wn_wal = wecom_crypto.decrypt_file(enc_db, dec_db, raw_key, apply_wal=True)
+            self.assertEqual(st_wal, "ok")
+            self.assertEqual(wn_wal, 0)
+            self.assertTrue(any("WAL" in str(w.message) for w in caught))
+            self.assertEqual(Path(dec_db).read_bytes(), orig_bytes)
+            dcon = sqlite3.connect(dec_db)
+            self.assertEqual(dcon.execute("SELECT COUNT(*) FROM MESSAGE").fetchone()[0], 5)
+            dcon.close()
+
+            # 场景 B：主库本身 Page 2 被篡改损坏，返回 err:corrupt:* 且不落盘坏文件
+            bad_plain = os.path.join(tmp, "bad_info_plain.db")
+            bad_enc = os.path.join(tmp, "bad_info_enc.db")
+            bad_dst = os.path.join(tmp, "bad_info_dec.db")
+            raw_bad = bytearray(orig_bytes)
+            raw_bad[4096:8192] = b"\xba\xad\xf0\x0d" * 1024
+            Path(bad_plain).write_bytes(raw_bad)
+            _encrypt_plain_db(bad_plain, bad_enc, raw_key)
+
+            st_bad, wn_bad = wecom_crypto.decrypt_file(bad_enc, bad_dst, raw_key, apply_wal=False)
+            self.assertTrue(st_bad.startswith("err:corrupt:"), st_bad)
+            self.assertEqual(wn_bad, 0)
+            self.assertFalse(os.path.exists(bad_dst))
+
+    def test_wal_append_new_pages_without_page1_syncs_header_db_size(self):
+        """WAL 未重写 Page 1 且合法追加新页时，合并成功并同步修正 Page 1 偏移 28..32 的 in_header_db_size。"""
+        raw_key = b"0123456789abcdef"
+        with tempfile.TemporaryDirectory() as tmp:
+            plain_db = os.path.join(tmp, "session_plain.db")
+            enc_db = os.path.join(tmp, "Session.db")
+            enc_wal = enc_db + "-wal"
+            dec_db = os.path.join(tmp, "Session_dec.db")
+
+            con = sqlite3.connect(plain_db)
+            con.execute("PRAGMA page_size=4096")
+            con.execute("PRAGMA journal_mode=WAL")
+            con.execute("PRAGMA wal_autocheckpoint=0")
+            con.execute("CREATE TABLE sessions(id INTEGER PRIMARY KEY, payload TEXT)")
+            for i in range(1, 6):
+                con.execute("INSERT INTO sessions(id, payload) VALUES(?, ?)", (i, ("A" * 400) + str(i)))
+            con.commit()
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+            orig_bytes = Path(plain_db).read_bytes()
+            orig_pages = len(orig_bytes) // 4096
+            self.assertGreaterEqual(orig_pages, 2)
+            # 确认主库 Page 1 的 change_counter == version_valid_for 且 in_header_db_size == orig_pages
+            self.assertEqual(
+                int.from_bytes(orig_bytes[24:28], "big"),
+                int.from_bytes(orig_bytes[92:96], "big"),
+            )
+            self.assertEqual(int.from_bytes(orig_bytes[28:32], "big"), orig_pages)
+            _encrypt_plain_db(plain_db, enc_db, raw_key)
+
+            # 生成追加大量记录后的真实 SQLite 页面快照，并构造仅包含非 Page 1 页的合法加密 WAL
+            for i in range(6, 46):
+                con.execute("INSERT INTO sessions(id, payload) VALUES(?, ?)", (i, ("B" * 400) + str(i)))
+            con.commit()
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            con.close()
+
+            updated_bytes = Path(plain_db).read_bytes()
+            final_pages = len(updated_bytes) // 4096
+            self.assertGreater(final_pages, orig_pages)
+
+            magic = 0x377F0682
+            salt = b"\x61\x62\x63\x64\x65\x66\x67\x68"
+            wal_buf = bytearray(_make_wal_header(magic, salt))
+            s1, s2 = struct.unpack(">II", wal_buf[24:32])
+            written_pgnos = []
+            for pgno in range(2, final_pages + 1):
+                plain_page = updated_bytes[(pgno - 1) * 4096:pgno * 4096]
+                enc_page = wecom_crypto.encrypt_page(raw_key, plain_page, pgno)
+                commit = final_pages if pgno == final_pages else 0
+                frame, s1, s2 = _make_wal_frame(magic, pgno, commit, salt, enc_page, s1, s2)
+                wal_buf.extend(frame)
+                written_pgnos.append(pgno)
+            Path(enc_wal).write_bytes(wal_buf)
+
+            metas = _list_wal_frames_meta(bytes(wal_buf), page_size=4096)
+            self.assertEqual(len(metas), len(written_pgnos))
+            wal_pgnos = {p for p, _c in metas}
+            # 确保本次 WAL 确实未包含 Page 1 且所有新增页均由已提交 WAL 帧写入
+            self.assertNotIn(1, wal_pgnos)
+            self.assertTrue(set(range(orig_pages + 1, final_pages + 1)).issubset(wal_pgnos))
+
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                status, wal_n = wecom_crypto.decrypt_file(enc_db, dec_db, raw_key, apply_wal=True)
+            self.assertEqual(status, "ok")
+            self.assertEqual(wal_n, len(metas))
+            self.assertEqual(caught, [])
+
+            dec_bytes = Path(dec_db).read_bytes()
+            self.assertEqual(len(dec_bytes), final_pages * 4096)
+            self.assertEqual(int.from_bytes(dec_bytes[28:32], "big"), final_pages)
+
+            dcon = sqlite3.connect(dec_db)
+            self.assertEqual(dcon.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+            rows = dcon.execute("SELECT id, payload FROM sessions ORDER BY id").fetchall()
+            dcon.close()
+            self.assertEqual(len(rows), 45)
+            self.assertEqual(rows[-1], (45, ("B" * 400) + "45"))
+
 
 class WeComBuilderDedupAndHealTest(unittest.TestCase):
     def _make_account(self, tmp: str) -> WeComAccount:
