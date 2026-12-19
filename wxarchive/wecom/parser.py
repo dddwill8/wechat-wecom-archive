@@ -23,7 +23,7 @@ from . import pb
 from .media import AUDIO_EXTS, IMAGE_EXTS, VIDEO_EXTS
 from ..parser import sanitize_http_url
 
-VOICE_EXTS = AUDIO_EXTS
+VOICE_EXTS = frozenset({".silk", ".amr"})
 
 URL_RE = re.compile(
     r"https?://[^\x00-\x20\x7f\s\u4e00-\u9fff\u3000-\u303f\uff00-\uffef\u2014\u2018-\u201d\u2026<>\"'`]+",
@@ -63,7 +63,7 @@ SYSTEM_CTYPES = {
 }
 _SUB_CT_DEFAULT_KIND = {
     14: "image", 101: "image",
-    15: "file", 20: "file",
+    15: "file", 20: "file", 102: "file",
     23: "video", 103: "video",
     16: "voice", 7: "voice",
 }
@@ -337,7 +337,7 @@ def _parse_media_payload(
                 break
 
     ext = os.path.splitext(fname)[1].lower() if fname else ""
-    is_video = (default_kind == "video") or (ext in VIDEO_EXTS)
+    is_video = (default_kind == "video") or (default_kind != "file" and ext in VIDEO_EXTS)
 
     size_fnos = (3, 204, 4, 19) if is_video else (4, 19, 5)
     size_cands: List[int] = []
@@ -421,7 +421,11 @@ def _parse_media_payload(
     ):
         return None
 
-    if ext in IMAGE_EXTS:
+    if default_kind == "file":
+        kind = "file"
+    elif default_kind == "voice" and (not ext or ext in AUDIO_EXTS):
+        kind = "voice"
+    elif ext in IMAGE_EXTS:
         kind = "image"
     elif ext in VIDEO_EXTS:
         kind = "video"
@@ -1485,6 +1489,60 @@ def _merge_voice_text(old_text: str, new_text: str) -> str:
     return base
 
 
+_INFO_EXTRAS_META_FNOS = frozenset({1, 2, 3, 4, 5, 57})
+
+
+def _extract_pb_voice_transcript(raw_bytes: bytes) -> List[str]:
+    """从语音消息 Protobuf extra（如 Info.db :: MESSAGE.extras）精准提取转写文本，拦截非转写元数据信封。"""
+    if not isinstance(raw_bytes, (bytes, bytearray)) or not raw_bytes:
+        return []
+    fmap = pb.safe_fields_map(bytes(raw_bytes))
+    if not fmap:
+        return []
+
+    # 1) 优先提取结构化转写 f20 -> f7（天然剔除外层 f4 发送者姓名与 f20.f1 任务串）
+    if 20 in fmap:
+        f20_out: List[str] = []
+        for v20 in fmap[20]:
+            if not isinstance(v20, (bytes, bytearray)) or not v20:
+                continue
+            sub20 = pb.safe_fields_map(bytes(v20))
+            if not sub20:
+                continue
+            for v7 in sub20.get(7, []):
+                s = pb.decode_utf8(v7)
+                if not s:
+                    continue
+                cs = _clean_ctrl(s)
+                if cs and not _is_noise_string(cs) and not _is_media_filename(cs) and not _DIGITS_ONLY_RE.fullmatch(cs):
+                    _append_unique(f20_out, cs)
+        if f20_out:
+            return f20_out
+        if (57 in fmap) or (3 in fmap and 4 in fmap and any(isinstance(v, int) for v in fmap[3])):
+            return []
+
+    # 2) 拦截非转写元数据信封（Info.db :: MESSAGE.extras 未转写元数据或主库 extra_content 高字段号信封）
+    if 20 not in fmap:
+        if 57 in fmap:
+            return []
+        if (
+            3 in fmap
+            and 4 in fmap
+            and any(isinstance(v, int) for v in fmap[3])
+            and set(fmap.keys()).issubset(_INFO_EXTRAS_META_FNOS)
+        ):
+            return []
+        if all(fno >= 1000 for fno in fmap):
+            return []
+
+    # 3) 其余自定义/单字段转写 Protobuf 回退走 _deep_pb_strings
+    out: List[str] = []
+    for s in _deep_pb_strings(bytes(raw_bytes)):
+        if s and not _is_noise_string(s) and not _is_media_filename(s) and not _DIGITS_ONLY_RE.fullmatch(s):
+            _append_unique(out, s)
+    return out
+
+
 def _apply_raw_extra(out: Dict[str, Any], ctype: int, raw_extra: Any) -> None:
     if raw_extra is None:
         return
@@ -1567,9 +1625,8 @@ def _apply_raw_extra(out: Dict[str, Any], ctype: int, raw_extra: Any) -> None:
                 if pm.get("size"):
                     sizes.append(int(pm["size"]))
             if is_voice:
-                for s in _deep_pb_strings(raw_bytes):
-                    if s and not _is_noise_string(s) and not _is_media_filename(s) and not _DIGITS_ONLY_RE.fullmatch(s):
-                        _append_unique(transcripts, s)
+                for s in _extract_pb_voice_transcript(raw_bytes):
+                    _append_unique(transcripts, s)
         else:
             # 普通文本或裸字节兜底
             for m in HEX32_FIND_RE.findall(raw_bytes.decode("latin-1", "ignore")):
@@ -1727,7 +1784,7 @@ def parse_message(ctype: int, raw_content: Any, raw_extra: Any = None) -> Dict[s
         out["text"] = "[图片]"
         return _finalize_result(out, ctype=ctype, raw_extra=raw_extra)
 
-    if ctype in (15, 20):
+    if ctype in (15, 20, 102):
         medias = extract_media_list(blob, default_kind="file")
         fname = medias[0]["name"] if (medias and medias[0].get("name")) else ""
         if not fname:
