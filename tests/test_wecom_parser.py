@@ -384,21 +384,33 @@ class WeComParserFidelityAndForwardTest(unittest.TestCase):
         self.assertIn("撤回", r_sys["text"])
 
     def test_extensions_aligned_and_forward_tree_fidelity(self) -> None:
-        # 扩展名集合与 wecom/media.py 完全一致
+        # 扩展名集合与 wecom/media.py 对齐，VOICE_EXTS 收敛为真实录音后缀 .silk/.amr
         self.assertIs(wecom_parser.IMAGE_EXTS, wecom_media.IMAGE_EXTS)
         self.assertIs(wecom_parser.VIDEO_EXTS, wecom_media.VIDEO_EXTS)
-        self.assertIs(wecom_parser.VOICE_EXTS, wecom_media.AUDIO_EXTS)
+        self.assertEqual(wecom_parser.VOICE_EXTS, frozenset({".silk", ".amr"}))
         for fname, expected_kind in (
             ("pic.avif", "image"),
             ("clip.mkv", "video"),
             ("old.3gp", "video"),
-            ("song.aac", "voice"),
-            ("lossless.flac", "voice"),
+            ("talk.silk", "voice"),
+            ("memo.amr", "voice"),
+            ("demo.mp3", "file"),
+            ("record.m4a", "file"),
+            ("song.aac", "file"),
+            ("lossless.flac", "file"),
         ):
             with self.subTest(fname=fname):
                 m = wecom_parser._parse_media_payload(_make_media_pb(name=fname, size=512, md5_hex="c" * 32))
                 self.assertIsNotNone(m)
                 self.assertEqual(m["kind"], expected_kind)
+        for fname in ("demo.mp3", "record.m4a", "song.aac", "lossless.flac", "clip.mp4"):
+            with self.subTest(default_file=fname):
+                m = wecom_parser._parse_media_payload(
+                    _make_media_pb(name=fname, size=512, md5_hex="c" * 32),
+                    default_kind="file",
+                )
+                self.assertIsNotNone(m)
+                self.assertEqual(m["kind"], "file")
 
         # 转发子项同含嵌套卡片与正文时完整保留 body_text；语音子项与无名语音子项正确标 [语音]
         inner_sub1 = _make_forward_sub(1700000010, 0, "内层A", text="内层消息1")
@@ -775,6 +787,68 @@ class WeComParserIssue71MediaAndExtraTest(unittest.TestCase):
         self.assertEqual(items[2]["kind"], "voice")
         self.assertEqual(items[2]["text"], "[语音 14″]")
         self.assertEqual(items[2]["media_meta"]["file_index"], 2)
+
+    def test_issue85_ctype102_audio_file_and_pb_voice_transcript(self) -> None:
+        # 1) ctype=102 扩展文件消息的 .mp3 / .m4a / .mp4 / .pdf 均归为 file
+        for fname in ("demo.mp3", "meeting.m4a", "clip.mp4", "spec.pdf"):
+            with self.subTest(ctype102=fname):
+                blob = _make_media_pb(name=fname, size=8192, md5_hex="a" * 32)
+                res = wecom_parser.parse_message(102, blob)
+                self.assertEqual(res["kind"], "file")
+                self.assertEqual(res["title"], fname)
+                self.assertEqual(res["text"], "[文件] " + fname)
+                self.assertEqual(len(res["media_items"]), 1)
+                self.assertEqual(res["media_items"][0]["kind"], "file")
+
+        # 2) 合并转发 ct=4 内 sub_ct=15 与 sub_ct=102 的 .mp3 子项均归为 file
+        sub_15 = _make_forward_sub(
+            1700001100,
+            15,
+            sender="甲",
+            media_blob=_make_media_pb(name="bgm.mp3", size=4096, md5_hex="b" * 32),
+        )
+        sub_102 = _make_forward_sub(
+            1700001200,
+            102,
+            sender="乙",
+            media_blob=_make_media_pb(name="podcast.mp3", size=8192, md5_hex="c" * 32),
+        )
+        fwd = wecom_parser.parse_message(4, _make_forward_card("音频资料", [sub_15, sub_102]))
+        self.assertEqual(fwd["kind"], "record")
+        items = fwd["record"]["items"]
+        self.assertEqual(len(items), 2)
+        self.assertEqual(items[0]["kind"], "file")
+        self.assertEqual(items[0]["text"], "[文件] bgm.mp3")
+        self.assertEqual(items[1]["kind"], "file")
+        self.assertEqual(items[1]["text"], "[文件] podcast.mp3")
+
+        # 3) Info.db :: MESSAGE.extras Protobuf 语音转写精准提取 f20.f7，拦截 f4 发送者姓名与高字段号信封
+        voice_pb = _pb_varint(7, 8) + _pb_str(10, "d" * 32)
+        f20_payload = _pb_str(1, "998877665544332211") + _pb_varint(2, 1700001300) + _pb_str(7, "请确认明天上线时间")
+        extras_transcribed = (
+            _pb_varint(3, 1688850001)
+            + _pb_str(4, "张三")
+            + _pb_varint(57, 1)
+            + _pb_bytes(20, f20_payload)
+        )
+        r_trans = wecom_parser.parse_message(16, voice_pb, raw_extra=extras_transcribed)
+        self.assertEqual(r_trans["kind"], "voice")
+        self.assertEqual(r_trans["text"], "[语音 8″]\n请确认明天上线时间")
+        self.assertNotIn("张三", r_trans["text"])
+
+        # 未转写语音（仅元数据 f3/f4/f57，或仅 f3/f4）绝不把发送者姓名误当转写
+        extras_untrans_57 = _pb_varint(3, 1688850001) + _pb_str(4, "张三") + _pb_varint(57, 1)
+        r_untrans1 = wecom_parser.parse_message(16, voice_pb, raw_extra=extras_untrans_57)
+        self.assertEqual(r_untrans1["text"], "[语音 8″]")
+
+        extras_untrans_34 = _pb_varint(3, 1688850001) + _pb_str(4, "李四")
+        r_untrans2 = wecom_parser.parse_message(16, voice_pb, raw_extra=extras_untrans_34)
+        self.assertEqual(r_untrans2["text"], "[语音 8″]")
+
+        # 主库高字段号信封（>= 1000）不误提取
+        high_fno_extra = _pb_str(1002, "内部路由标记") + _pb_varint(3045, 1)
+        r_high = wecom_parser.parse_message(16, voice_pb, raw_extra=high_fno_extra)
+        self.assertEqual(r_high["text"], "[语音 8″]")
 
 
 if __name__ == "__main__":

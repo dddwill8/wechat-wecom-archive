@@ -4643,3 +4643,362 @@ class WeComBuilderDedupAndHealTest(unittest.TestCase):
                 self.assertEqual(hits_6, ["wecom:conv_81:svr:98106"])
             finally:
                 vcon.close()
+
+    def test_i85_legacy_misclassified_audio_file_and_record_heal(self):
+        """Issue #85：存量误标为 voice 的 .mp3（已落盘/未缓存）与合并转发子项原地纠偏为 file 并刷新 FTS。"""
+        from wxarchive import archive as archive_mod
+
+        def _varint(v: int) -> bytes:
+            out = bytearray()
+            while v >= 0x80:
+                out.append((v & 0x7F) | 0x80)
+                v >>= 7
+            out.append(v)
+            return bytes(out)
+
+        def _pb_bytes(fno: int, b: bytes) -> bytes:
+            return _varint((fno << 3) | 2) + _varint(len(b)) + b
+
+        def _pb_str(fno: int, s: str) -> bytes:
+            return _pb_bytes(fno, s.encode("utf-8"))
+
+        def _pb_varint(fno: int, v: int) -> bytes:
+            return _varint((fno << 3) | 0) + _varint(v)
+
+        def _media_pb(name: str, size: int, md5_hex: str) -> bytes:
+            return _pb_str(2, name) + _pb_varint(4, size) + _pb_str(10, md5_hex)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            acc = self._make_account(tmp)
+            dec_dir = os.path.join(tmp, "dec")
+            out_dir = os.path.join(tmp, "out")
+            os.makedirs(os.path.join(out_dir, "media"), exist_ok=True)
+            data_msg, _, _ = self._init_dec_dirs(dec_dir)
+            archive_db = os.path.join(out_dir, "archive.db")
+
+            # 准备已安全落盘的存量音频文件
+            cached_rel = "media/demo_cached.mp3"
+            rec_rel = "media/rec_bgm.mp3"
+            Path(os.path.join(out_dir, cached_rel)).write_bytes(b"ID3" + b"\x00" * 128)
+            Path(os.path.join(out_dir, rec_rel)).write_bytes(b"ID3" + b"\x01" * 128)
+
+            # 构造源库 data/message.db：ctype=102 两个 .mp3 + ctype=4 合并转发内 sub_ct=15 .mp3
+            pb_cached = _media_pb("demo.mp3", 131, "a" * 32)
+            pb_missing = _media_pb("missing.mp3", 4096, "b" * 32)
+            sub_audio = (
+                _pb_varint(2, 1700008503)
+                + _pb_varint(5, 15)
+                + _pb_str(11, "甲")
+                + _pb_bytes(15, _media_pb("bgm.mp3", 131, "c" * 32))
+            )
+            sub_txt = (
+                _pb_varint(2, 1700008504)
+                + _pb_varint(5, 0)
+                + _pb_str(11, "乙")
+                + _pb_bytes(101, _pb_bytes(1, _pb_bytes(2, _pb_str(1, "请试听"))))
+            )
+            pb_record = _pb_bytes(1, sub_audio) + _pb_bytes(1, sub_txt) + _pb_str(2, "音频资料")
+
+            dcon = self._create_msg_table(data_msg)
+            dcon.execute(
+                "INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)",
+                (1, "8501", "R:85", "2001", 1700008501, 102, pb_cached, ""),
+            )
+            dcon.execute(
+                "INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)",
+                (2, "8502", "R:85", "2001", 1700008502, 102, pb_missing, ""),
+            )
+            dcon.execute(
+                "INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)",
+                (3, "8503", "R:85", "2001", 1700008505, 4, pb_record, ""),
+            )
+            dcon.commit()
+            dcon.close()
+
+            # 预置旧版误标存量 archive.db
+            uid_cached = "wecom:R:85:svr:8501"
+            uid_missing = "wecom:R:85:svr:8502"
+            uid_record = "wecom:R:85:svr:8503"
+            old_rec_json = json.dumps({
+                "title": "音频资料",
+                "items": [
+                    {
+                        "sender": "甲",
+                        "time": "2023-11-15 00:35:03",
+                        "kind": "voice",
+                        "title": "bgm.mp3",
+                        "text": "[语音] bgm.mp3",
+                        "url": "",
+                        "media_path": rec_rel,
+                    },
+                    {
+                        "sender": "乙",
+                        "time": "2023-11-15 00:35:04",
+                        "kind": "text",
+                        "title": "",
+                        "text": "请试听",
+                        "url": "",
+                    },
+                ],
+            }, ensure_ascii=False)
+            pre = sqlite3.connect(archive_db)
+            pre.executescript(archive_mod.SCHEMA)
+            pre.execute(
+                "INSERT INTO messages(uid, talker, talker_name, sender, sender_name, is_self, ts,"
+                " local_type, kind, text, url, quoted, media_path, media_kind, src_table, extra)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    uid_cached, "R:85", "R:85", "2001", "2001", 0, 1700008501,
+                    102, "voice", "[语音] demo.mp3", "", "", cached_rel, "voice", "data:message_table", "",
+                ),
+            )
+            pre.execute(
+                "INSERT INTO media(id, uid, kind, name, src, out, size, status) VALUES(?,?,?,?,?,?,?,?)",
+                (uid_cached, uid_cached, "voice", "demo_cached.mp3", "", cached_rel, 131, "ok"),
+            )
+            pre.execute(
+                "INSERT INTO messages(uid, talker, talker_name, sender, sender_name, is_self, ts,"
+                " local_type, kind, text, url, quoted, media_path, media_kind, src_table, extra)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    uid_missing, "R:85", "R:85", "2001", "2001", 0, 1700008502,
+                    102, "voice", "[语音] missing.mp3", "", "", "", "", "data:message_table", "",
+                ),
+            )
+            pre.execute(
+                "INSERT INTO messages(uid, talker, talker_name, sender, sender_name, is_self, ts,"
+                " local_type, kind, text, url, quoted, media_path, media_kind, src_table, extra)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    uid_record, "R:85", "R:85", "2001", "2001", 0, 1700008505,
+                    4, "record", "[聊天记录] 音频资料\n甲: [语音] bgm.mp3", "", "", "", "",
+                    "data:message_table", old_rec_json,
+                ),
+            )
+            for rowid, uid_v, txt_v in pre.execute("SELECT rowid, uid, text FROM messages"):
+                pre.execute(
+                    "INSERT INTO msg_fts(rowid, text, talker_name, uid) VALUES(?,?,?,?)",
+                    (rowid, txt_v, "R:85", uid_v),
+                )
+            pre.commit()
+            pre.close()
+
+            with wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db) as b:
+                b.run()
+                self.assertEqual(b.warnings, [])
+
+            acon = sqlite3.connect(archive_db)
+            try:
+                r1 = acon.execute(
+                    "SELECT kind, text, media_path, media_kind FROM messages WHERE uid=?",
+                    (uid_cached,),
+                ).fetchone()
+                self.assertEqual(r1, ("file", "[文件] demo.mp3", cached_rel, "file"))
+                self.assertTrue(os.path.isfile(os.path.join(out_dir, cached_rel)))
+                m1 = acon.execute("SELECT kind, out, status FROM media WHERE uid=?", (uid_cached,)).fetchone()
+                self.assertEqual(m1, ("file", cached_rel, "ok"))
+
+                r2 = acon.execute(
+                    "SELECT kind, text, media_path, media_kind FROM messages WHERE uid=?",
+                    (uid_missing,),
+                ).fetchone()
+                self.assertEqual(r2, ("file", "[文件] missing.mp3", "", "file"))
+                m2 = acon.execute("SELECT kind, status FROM media WHERE uid=?", (uid_missing,)).fetchone()
+                self.assertEqual(m2, ("file", "missing"))
+
+                r3 = acon.execute(
+                    "SELECT kind, text, extra FROM messages WHERE uid=?",
+                    (uid_record,),
+                ).fetchone()
+                self.assertEqual(r3[0], "record")
+                self.assertIn("[文件] bgm.mp3", r3[1])
+                self.assertNotIn("[语音] bgm.mp3", r3[1])
+                rec_obj = json.loads(r3[2])
+                self.assertEqual(rec_obj["items"][0]["kind"], "file")
+                self.assertEqual(rec_obj["items"][0]["text"], "[文件] bgm.mp3")
+                self.assertEqual(rec_obj["items"][0]["media_path"], rec_rel)
+                self.assertTrue(os.path.isfile(os.path.join(out_dir, rec_rel)))
+
+                # msg_fts（trigram 需 >=3 字符）同步刷新
+                fts_file_hits = {
+                    r[0] for r in acon.execute("SELECT uid FROM msg_fts WHERE msg_fts MATCH '\"[文件]\"'")
+                }
+                self.assertEqual(fts_file_hits, {uid_cached, uid_missing, uid_record})
+                fts_voice_hits = [
+                    r[0] for r in acon.execute("SELECT uid FROM msg_fts WHERE msg_fts MATCH '\"[语音]\"'")
+                ]
+                self.assertEqual(fts_voice_hits, [])
+            finally:
+                acon.close()
+
+            # 再次重跑保持幂等
+            with wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db) as b2:
+                st2 = b2.run()
+                self.assertEqual(st2["new"], 0)
+                self.assertEqual(b2.warnings, [])
+
+    def test_i85_info_db_f20_f7_voice_transcript_short_conv_bridge_and_icu_vtab(self):
+        """Issue #85：Info.db 真实列名 + f20.f7 语音转文字精准回填 + 短号应用会话零分裂 + icu 虚表零告警。"""
+        def _varint(v: int) -> bytes:
+            out = bytearray()
+            while v >= 0x80:
+                out.append((v & 0x7F) | 0x80)
+                v >>= 7
+            out.append(v)
+            return bytes(out)
+
+        def _pb_bytes(fno: int, b: bytes) -> bytes:
+            return _varint((fno << 3) | 2) + _varint(len(b)) + b
+
+        def _pb_str(fno: int, s: str) -> bytes:
+            return _pb_bytes(fno, s.encode("utf-8"))
+
+        def _pb_varint(fno: int, v: int) -> bytes:
+            return _varint((fno << 3) | 0) + _varint(v)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vid = "1688858500000085"
+            peer_vid = "1688858500000099"
+            pid = "D" * 32
+            container = os.path.join(tmp, "container")
+            data_root = os.path.join(container, "Library", "Application Support", "WXWork", "Data", vid)
+            profile_dir = os.path.join(container, "Documents", "Profiles", pid)
+            os.makedirs(os.path.join(data_root, "Data"), exist_ok=True)
+            os.makedirs(os.path.join(profile_dir, "Messages1"), exist_ok=True)
+            acc = WeComAccount(
+                vid=vid,
+                profile_id=pid,
+                container=container,
+                data_root=data_root,
+                data_dir=os.path.join(data_root, "Data"),
+                profile_dir=profile_dir,
+                cache_mapping_dir=os.path.join(data_root, "CacheMapping"),
+            )
+
+            dec_dir = os.path.join(tmp, "dec")
+            out_dir = os.path.join(tmp, "out")
+            os.makedirs(out_dir, exist_ok=True)
+            data_msg, prof_msg, data_sess = self._init_dec_dirs(dec_dir)
+            archive_db = os.path.join(out_dir, "archive.db")
+
+            peer_talker = f"S:{vid}_{peer_vid}"
+            # 1) data/session.db
+            scon = sqlite3.connect(data_sess)
+            scon.execute("CREATE TABLE conversation_table (id TEXT, name TEXT)")
+            scon.execute("INSERT INTO conversation_table VALUES (?, ?)", (peer_talker, "王五"))
+            scon.execute("INSERT INTO conversation_table VALUES (?, ?)", ("Y:10001", "企业通知"))
+            scon.execute("INSERT INTO conversation_table VALUES (?, ?)", ("APPROVAL", "审批"))
+            scon.execute("INSERT INTO conversation_table VALUES (?, ?)", ("WORK_JOURNAL", "汇报"))
+            scon.commit()
+            scon.close()
+
+            # 2) data/message.db（主库：两条语音 + 三条短号应用会话消息）
+            dcon = self._create_msg_table(data_msg)
+            v1_pb = _pb_varint(7, 7) + _pb_str(10, "1" * 32)
+            v1_main_extra = _pb_str(1002, "主库高字段路由") + _pb_varint(3045, 1)
+            v2_pb = _pb_varint(7, 5) + _pb_str(10, "2" * 32)
+            dcon.execute(
+                "INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)",
+                (1, "95001", peer_talker, peer_vid, 1700009501, 16, v1_pb, v1_main_extra),
+            )
+            dcon.execute(
+                "INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)",
+                (2, "95002", peer_talker, peer_vid, 1700009502, 16, v2_pb, b""),
+            )
+            dcon.execute(
+                "INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)",
+                (3, "95003", "Y:10001", "10001", 1700009503, 2, "放假通知", ""),
+            )
+            dcon.execute(
+                "INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)",
+                (4, "95004", "APPROVAL", "20002", 1700009504, 2, "请假审批通过", ""),
+            )
+            dcon.execute(
+                "INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)",
+                (5, "95005", "WORK_JOURNAL", "30003", 1700009505, 2, "周报已提交", ""),
+            )
+            dcon.commit()
+            dcon.close()
+
+            # 3) profile/Messages1/Info.db（真实列名 + fts3(TOKENIZE icu) 虚表与影子表 + 短号 CONVERSATION）
+            pcon = sqlite3.connect(prof_msg)
+            pcon.execute("CREATE TABLE CONVERSATION (LID INTEGER, RID INTEGER, name TEXT)")
+            pcon.execute("INSERT INTO CONVERSATION VALUES (?, ?, ?)", (10, int(peer_vid), "王五"))
+            pcon.execute("INSERT INTO CONVERSATION VALUES (?, ?, ?)", (11, 10001, ""))
+            pcon.execute("INSERT INTO CONVERSATION VALUES (?, ?, ?)", (12, 20002, "审批"))
+            pcon.execute("INSERT INTO CONVERSATION VALUES (?, ?, ?)", (13, 30003, ""))
+
+            pcon.execute(
+                "CREATE TABLE MESSAGE ("
+                "LID INTEGER, RID INTEGER, message_type INTEGER, conv_id INTEGER, seq INTEGER,"
+                " sender_id INTEGER, content_type INTEGER, send_time INTEGER, url TEXT, content BLOB,"
+                " isread INTEGER, flag INTEGER, extras BLOB, devinfo BLOB, refer BLOB, extracontent BLOB, fw_id INTEGER)"
+            )
+            f20_ok = _pb_str(1, "1234567890123456") + _pb_varint(2, 1700009501) + _pb_str(7, "方案已确认请按计划推进")
+            extras_with_trans = (
+                _pb_varint(3, int(peer_vid))
+                + _pb_str(4, "王五")
+                + _pb_varint(57, 1)
+                + _pb_bytes(20, f20_ok)
+            )
+            extras_no_trans = _pb_varint(3, int(peer_vid)) + _pb_str(4, "王五") + _pb_varint(57, 1)
+            pcon.execute(
+                "INSERT INTO MESSAGE VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (501, 95001, 0, 10, 1, int(peer_vid), 16, 1700009501, "", v1_pb, 1, 0, extras_with_trans, b"", b"", b"", 0),
+            )
+            pcon.execute(
+                "INSERT INTO MESSAGE VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (502, 95002, 0, 10, 2, int(peer_vid), 16, 1700009502, "", v2_pb, 1, 0, extras_no_trans, b"", b"", b"", 0),
+            )
+            pcon.execute(
+                "INSERT INTO MESSAGE VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (503, 95003, 0, 11, 3, 10001, 2, 1700009503, "", "放假通知".encode("utf-8"), 1, 0, b"", b"", b"", b"", 0),
+            )
+            pcon.execute(
+                "INSERT INTO MESSAGE VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (504, 95004, 0, 12, 4, 20002, 2, 1700009504, "", "请假审批通过".encode("utf-8"), 1, 0, b"", b"", b"", b"", 0),
+            )
+            pcon.execute(
+                "INSERT INTO MESSAGE VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (505, 95005, 0, 13, 5, 30003, 2, 1700009505, "", "周报已提交".encode("utf-8"), 1, 0, b"", b"", b"", b"", 0),
+            )
+            # 注入真实企微风格的 fts3(TOKENIZE icu) 虚表与影子表，验证 _tables 完整过滤零告警
+            pcon.execute("CREATE TABLE FTS_MESSAGE_content (docid INTEGER PRIMARY KEY, c0content)")
+            pcon.execute("PRAGMA writable_schema=ON")
+            pcon.execute(
+                "INSERT INTO sqlite_master(type, name, tbl_name, rootpage, sql)"
+                " VALUES('table', 'FTS_MESSAGE', 'FTS_MESSAGE', 0,"
+                " 'CREATE VIRTUAL TABLE FTS_MESSAGE USING fts3(content, TOKENIZE icu)')"
+            )
+            pcon.execute("PRAGMA writable_schema=OFF")
+            pcon.commit()
+            pcon.close()
+
+            with wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db) as b:
+                b.run()
+                self.assertEqual(b.warnings, [])
+                # 短号严禁污染全局 num_to_talker
+                for short_id in ("10", "11", "12", "13", "10001", "20002", "30003"):
+                    self.assertNotIn(short_id, b.num_to_talker)
+
+            acon = sqlite3.connect(archive_db)
+            try:
+                rows = dict(acon.execute("SELECT uid, text FROM messages").fetchall())
+                self.assertEqual(len(rows), 5)
+                self.assertEqual(
+                    rows[f"wecom:{peer_talker}:svr:95001"],
+                    "[语音 7″]\n方案已确认请按计划推进",
+                )
+                self.assertNotIn("王五", rows[f"wecom:{peer_talker}:svr:95001"])
+                self.assertEqual(rows[f"wecom:{peer_talker}:svr:95002"], "[语音 5″]")
+                self.assertNotIn("王五", rows[f"wecom:{peer_talker}:svr:95002"])
+
+                # 短号应用会话零重复分裂
+                sessions = {r[0] for r in acon.execute("SELECT talker FROM sessions")}
+                self.assertEqual(sessions, {peer_talker, "Y:10001", "APPROVAL", "WORK_JOURNAL"})
+
+                # FTS5 可检索语音转写正文
+                hits = [r[0] for r in acon.execute("SELECT uid FROM msg_fts WHERE msg_fts MATCH '按计划推进'")]
+                self.assertEqual(hits, [f"wecom:{peer_talker}:svr:95001"])
+            finally:
+                acon.close()
