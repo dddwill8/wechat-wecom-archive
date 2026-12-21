@@ -931,6 +931,97 @@ class SqlcipherTest(unittest.TestCase):
             self.assertEqual((ok_link, failed_link), (0, []))
             self.assertFalse(os.path.exists(stor_link_out))
 
+    def test_diagnose_db_file_and_key_variants_and_redaction(self):
+        with tempfile.TemporaryDirectory() as d:
+            src_db, _ = self._make_encrypted_pair(d)
+            with open(src_db + "-shm", "wb") as f:
+                f.write(b"\x00" * 64)
+
+            # 1) 正常密文库 + 正确密钥 + WAL/SHM 检测
+            d_nokey = sqlcipher.diagnose_db_file(src_db)
+            self.assertEqual(d_nokey["format"], "sqlcipher")
+            self.assertEqual(d_nokey["reason"], "no_key")
+            self.assertFalse(d_nokey["key_checked"])
+            self.assertFalse(d_nokey["key_ok"])
+            self.assertTrue(d_nokey["has_wal"])
+            self.assertGreater(d_nokey["wal_size"], 0)
+            self.assertTrue(d_nokey["has_shm"])
+            self.assertGreater(d_nokey["size"], 0)
+
+            d_ok = sqlcipher.diagnose_key(src_db, self.raw_key, rounds=self.rounds)
+            self.assertTrue(d_ok["ok"])
+            self.assertTrue(d_ok["key_ok"])
+            self.assertEqual(d_ok["format"], "sqlcipher")
+            self.assertEqual(d_ok["reason"], "ok")
+            self.assertEqual(d_ok["rounds"], self.rounds)
+            self.assertNotIn(self.raw_key.hex(), repr(d_ok).lower())
+            self.assertNotIn("base-0-", repr(d_ok))
+
+            # 2) 错误密钥 -> badkey
+            wrong_key = bytes.fromhex("ff" * 32)
+            d_bad = sqlcipher.diagnose_key(src_db, wrong_key, rounds=self.rounds)
+            self.assertFalse(d_bad["ok"])
+            self.assertEqual(d_bad["format"], "sqlcipher")
+            self.assertEqual(d_bad["reason"], "badkey")
+            self.assertNotIn(wrong_key.hex(), repr(d_bad).lower())
+
+            # 3) Page 1 HMAC 篡改 -> hmac_fail（页头结构仍合法但 HMAC 失败）
+            hmac_bad_db = os.path.join(d, "hmac_bad.db")
+            with open(src_db, "rb") as f:
+                tampered = bytearray(f.read())
+            tampered[sqlcipher.PAGE - 1] ^= 0x80
+            with open(hmac_bad_db, "wb") as f:
+                f.write(tampered)
+            d_hmac = sqlcipher.diagnose_key(hmac_bad_db, self.raw_key, rounds=self.rounds)
+            self.assertFalse(d_hmac["ok"])
+            self.assertEqual(d_hmac["format"], "sqlcipher")
+            self.assertEqual(d_hmac["reason"], "hmac_fail")
+            self.assertNotIn(self.raw_key.hex(), repr(d_hmac).lower())
+
+            # 4) 明文 SQLite -> format=sqlite, reason=plaintext
+            plain_db = os.path.join(d, "plain.db")
+            con = sqlite3.connect(plain_db)
+            con.execute("CREATE TABLE t(a TEXT)")
+            con.execute("INSERT INTO t(a) VALUES ('SECRET_CHAT_TEXT_XYZ')")
+            con.commit()
+            con.close()
+            d_plain = sqlcipher.diagnose_key(plain_db, self.raw_key, rounds=self.rounds)
+            self.assertFalse(d_plain["ok"])
+            self.assertEqual(d_plain["format"], "sqlite")
+            self.assertEqual(d_plain["reason"], "plaintext")
+            self.assertNotIn("SECRET_CHAT_TEXT_XYZ", repr(d_plain))
+
+            # 5) 空文件 -> format=empty, reason=empty
+            empty_db = os.path.join(d, "empty.db")
+            with open(empty_db, "wb"):
+                pass
+            d_empty = sqlcipher.diagnose_db_file(empty_db, raw_key=self.raw_key, rounds=self.rounds)
+            self.assertEqual(d_empty["format"], "empty")
+            self.assertEqual(d_empty["reason"], "empty")
+            self.assertEqual(d_empty["size"], 0)
+
+            # 6) 截断文件 -> format=truncated, reason=truncated
+            trunc_db = os.path.join(d, "trunc.db")
+            with open(trunc_db, "wb") as f:
+                f.write(b"\x55" * 1024)
+            d_trunc = sqlcipher.diagnose_db_file(trunc_db, raw_key=self.raw_key, rounds=self.rounds)
+            self.assertEqual(d_trunc["format"], "truncated")
+            self.assertEqual(d_trunc["reason"], "truncated")
+            self.assertEqual(d_trunc["size"], 1024)
+
+            # 7) 不可读（不存在与软链接）-> format=unreadable, reason=unreadable
+            d_miss = sqlcipher.diagnose_db_file(os.path.join(d, "no_such.db"), raw_key=self.raw_key)
+            self.assertEqual(d_miss["format"], "unreadable")
+            self.assertEqual(d_miss["reason"], "unreadable")
+            self.assertTrue(d_miss["error"])
+
+            link_db = os.path.join(d, "sym.db")
+            os.symlink(src_db, link_db)
+            d_link = sqlcipher.diagnose_db_file(link_db, raw_key=self.raw_key)
+            self.assertEqual(d_link["format"], "unreadable")
+            self.assertEqual(d_link["reason"], "unreadable")
+            self.assertTrue(d_link["error"])
+
 
 class MediaTest(unittest.TestCase):
     def test_v0_xor_png_jpg_gif_with_and_without_key(self):

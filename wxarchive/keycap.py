@@ -38,7 +38,11 @@ OUT = {out}
 class C:
     keys = []
     hits = 0
+    skip_reg = 0
+    skip_len = 0
+    skip_mem = 0
     kdf_hit_at = None
+    end_reason = "timeout"
 
 def _dump():
     tmp_path = OUT + ".tmp.%d" % os.getpid()
@@ -66,16 +70,19 @@ def on_kdf(frame, bp_loc, internal_dict):
         r_x2 = frame.FindRegister("x2")
         r_w6 = frame.FindRegister("w6") or frame.FindRegister("x6")
         if not r_x1 or not r_x2 or not r_w6:
+            C.skip_reg += 1
             return False
         x1 = r_x1.GetValueAsUnsigned()
         x2 = r_x2.GetValueAsUnsigned()
         rounds = r_w6.GetValueAsUnsigned() & 0xFFFFFFFF
         if not x1 or not (8 <= x2 <= 128):
+            C.skip_len += 1
             return False
         process = frame.GetThread().GetProcess()
         err = lldb.SBError()
         data = process.ReadMemory(x1, x2, err)
         if not err.Success() or not data:
+            C.skip_mem += 1
             return False
         hx = data.hex()
         if hx not in C.keys:
@@ -94,7 +101,10 @@ def setup(debugger, command, exe_ctx, result, internal_dict):
     process = exe_ctx.GetProcess()
     bp = target.BreakpointCreateByName("CCKeyDerivationPBKDF")
     bp.SetScriptCallbackFunction(__name__ + ".on_kdf")
-    print("WXCAP breakpoint id=%d locs=%d" % (bp.GetID(), bp.GetNumLocations()), flush=True)
+    locs = bp.GetNumLocations()
+    print("WXCAP breakpoint id=%d locs=%d" % (bp.GetID(), locs), flush=True)
+    if locs == 0:
+        print("WXCAP warn=no_locations symbol=CCKeyDerivationPBKDF", flush=True)
     try:
         secs = int(command.strip()) if command.strip() else 45
     except Exception:
@@ -109,11 +119,22 @@ def setup(debugger, command, exe_ctx, result, internal_dict):
         ev = lldb.SBEvent()
         while time.time() < deadline:
             if C.kdf_hit_at is not None and time.time() - C.kdf_hit_at >= 5.0:
+                C.end_reason = "hit_window"
                 break
             if listener.WaitForEvent(1, ev):
                 if lldb.SBProcess.EventIsProcessEvent(ev):
                     st = lldb.SBProcess.GetStateFromEvent(ev)
-                    if st in (lldb.eStateExited, lldb.eStateDetached, lldb.eStateCrashed):
+                    if st == lldb.eStateExited:
+                        C.end_reason = "exited"
+                        print("WXCAP proc_event=exited status=%d" % process.GetExitStatus(), flush=True)
+                        break
+                    if st == lldb.eStateCrashed:
+                        C.end_reason = "crashed"
+                        print("WXCAP proc_event=crashed", flush=True)
+                        break
+                    if st == lldb.eStateDetached:
+                        C.end_reason = "detached"
+                        print("WXCAP proc_event=detached", flush=True)
                         break
                     if st == lldb.eStateStopped and not lldb.SBProcess.GetRestartedFromEvent(ev):
                         process.Continue()
@@ -131,7 +152,11 @@ def setup(debugger, command, exe_ctx, result, internal_dict):
             process.Detach()
         except Exception:
             pass
-        print("WXCAP detached hits=%d keys=%d" % (C.hits, len(C.keys)), flush=True)
+        print(
+            "WXCAP detached hits=%d keys=%d skip_reg=%d skip_len=%d skip_mem=%d end=%s"
+            % (C.hits, len(C.keys), C.skip_reg, C.skip_len, C.skip_mem, C.end_reason),
+            flush=True,
+        )
 '''
 
 
@@ -274,12 +299,88 @@ def _parse_keys(path: str) -> list[str]:
     return out
 
 
+_KV_RE = re.compile(r"([a-zA-Z_]+)=([^\s]+)")
+_DEFAULT_KDF_ROUNDS = (256000, 64000, 4000)
+
+
+def _decode_stream(val) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, bytes):
+        return val.decode("utf-8", errors="replace")
+    return str(val)
+
+
+def _extract_stderr_lines(stderr_text: str, max_lines: int = 3) -> list[str]:
+    lines = [ln.strip() for ln in stderr_text.splitlines() if ln.strip()]
+    if not lines:
+        return []
+    err_lines = [ln for ln in lines if "error:" in ln.lower()]
+    picked = err_lines if err_lines else lines[-max_lines:]
+    return picked[:max_lines]
+
+
+def _parse_wxcap_stats(wxcap_lines: list[str]) -> dict:
+    stats: dict = {
+        "locs": None,
+        "no_locations": False,
+        "proc_event": "",
+        "exit_status": None,
+        "hits": None,
+        "keys": None,
+        "skip_reg": None,
+        "skip_len": None,
+        "skip_mem": None,
+        "end_reason": "",
+    }
+    for ln in wxcap_lines:
+        s = ln.strip()
+        kv = dict(_KV_RE.findall(s))
+        if "WXCAP breakpoint " in s and "locs" in kv:
+            try:
+                stats["locs"] = int(kv["locs"])
+            except ValueError:
+                pass
+            if stats["locs"] == 0:
+                stats["no_locations"] = True
+        if kv.get("warn") == "no_locations":
+            stats["no_locations"] = True
+            if stats["locs"] is None:
+                stats["locs"] = 0
+        if "proc_event" in kv:
+            stats["proc_event"] = kv["proc_event"]
+            if "status" in kv:
+                try:
+                    stats["exit_status"] = int(kv["status"])
+                except ValueError:
+                    pass
+        if "WXCAP detached " in s:
+            for field in ("hits", "keys", "skip_reg", "skip_len", "skip_mem"):
+                if field in kv:
+                    try:
+                        stats[field] = int(kv[field])
+                    except ValueError:
+                        pass
+            if "end" in kv:
+                stats["end_reason"] = kv["end"]
+    if not stats["proc_event"] and stats["end_reason"] in ("exited", "crashed", "detached"):
+        stats["proc_event"] = stats["end_reason"]
+    return stats
+
+
+def _mask_hex_prefix(hx: str) -> str:
+    if len(hx) >= 16:
+        return hx[:8] + "…"
+    return "***"
+
+
 def capture(account, seconds: int = 45, restart: bool = True,
-            keep_candidates: bool = True) -> bytes | None:
+            keep_candidates: bool = True, verbose: bool = False) -> bytes | None:
     """返回 32 字节的数据库密钥；失败返回 None。
 
     ``keep_candidates`` 仅控制候选全部不匹配时是否打印提示语，向后兼容旧签名，
     绝不保留任何临时敏感文件。
+    ``verbose`` 为 True 时输出脱敏的断点统计与逐候选校验失败细分原因。
     """
     if isinstance(seconds, bool) or not isinstance(seconds, int) or seconds < 1:
         raise ValueError("seconds 必须为 >= 1 的整数：%r" % (seconds,))
@@ -323,25 +424,84 @@ def capture(account, seconds: int = 45, restart: bool = True,
                "-o", "command script import %s" % shlex.quote(script_path),
                "-o", "wxcap %d" % seconds,
                "-o", "quit"]
+        wxcap_stats: dict = {}
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=seconds + 60)
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as exc:
             print("      lldb 等待超时（%ds），尝试解析已落盘的候选密钥…" % (seconds + 60))
+            err_text = _decode_stream(getattr(exc, "stderr", ""))
+            for ln in _extract_stderr_lines(err_text, max_lines=10 if verbose else 3):
+                print("      lldb stderr: %s" % ln)
         else:
-            hits = [ln for ln in proc.stdout.splitlines() if "WXCAP" in ln]
+            stdout_text = _decode_stream(proc.stdout)
+            stderr_text = _decode_stream(proc.stderr)
+            hits = [ln for ln in stdout_text.splitlines() if "WXCAP" in ln]
             for ln in hits:
                 print("      " + ln.strip())
-            if not hits and proc.stderr.strip():
-                print("      lldb stderr: %s" % proc.stderr.strip().splitlines()[-1])
+            wxcap_stats = _parse_wxcap_stats(hits)
+
+            has_stderr_error = "error:" in stderr_text.lower()
+            if proc.returncode != 0:
+                print("      [错误] lldb 异常退出（rc=%d）" % proc.returncode)
+            if stderr_text.strip() and (proc.returncode != 0 or has_stderr_error or not hits):
+                for ln in _extract_stderr_lines(stderr_text, max_lines=10 if verbose else 3):
+                    print("      lldb stderr: %s" % ln)
+
+            if wxcap_stats.get("no_locations"):
+                print("      [告警] 断点 CCKeyDerivationPBKDF 未解析到任何位置（locs=0），可能缺少符号、进程未就绪或微信未调用该接口。")
+            proc_event = wxcap_stats.get("proc_event") or ""
+            if proc_event == "crashed":
+                print("      [告警] 微信进程在抓密钥期间异常崩溃（crashed），请重试或检查调试环境。")
+            elif proc_event == "exited":
+                st_code = wxcap_stats.get("exit_status")
+                st_suffix = ("，exit_status=%d" % st_code) if st_code is not None else ""
+                print("      [告警] 微信进程在抓密钥期间提前退出（exited%s），请确认微信正常启动并保持运行。" % st_suffix)
+            elif proc_event == "detached" and verbose:
+                print("      [诊断] 微信进程提前分离（detached）。")
+
+            if verbose and wxcap_stats:
+                locs_s = str(wxcap_stats["locs"]) if wxcap_stats.get("locs") is not None else "未知"
+                hits_s = str(wxcap_stats["hits"]) if wxcap_stats.get("hits") is not None else "未知"
+                keys_s = str(wxcap_stats["keys"]) if wxcap_stats.get("keys") is not None else "未知"
+                s_reg = str(wxcap_stats["skip_reg"]) if wxcap_stats.get("skip_reg") is not None else "0"
+                s_len = str(wxcap_stats["skip_len"]) if wxcap_stats.get("skip_len") is not None else "0"
+                s_mem = str(wxcap_stats["skip_mem"]) if wxcap_stats.get("skip_mem") is not None else "0"
+                end_s = wxcap_stats.get("end_reason") or "未知"
+                print(
+                    "      [诊断] 断点统计：locs=%s，命中=%s，产出候选=%s，跳过(寄存器缺失=%s, 长度/指针无效=%s, 读内存失败=%s)，结束原因=%s"
+                    % (locs_s, hits_s, keys_s, s_reg, s_len, s_mem, end_s)
+                )
 
         candidates = _parse_keys(out_path)
         print("[4/4] 收到 %d 个候选，验证中…" % len(candidates))
+        if verbose:
+            db_diag = sqlcipher.diagnose_db_file(account.message_db)
+            wal_s = ("有(%dB)" % db_diag["wal_size"]) if db_diag["has_wal"] else "无"
+            shm_s = "有" if db_diag["has_shm"] else "无"
+            print(
+                "      [诊断] 目标验证库：格式=%s，大小=%dB，WAL=%s，SHM=%s%s"
+                % (
+                    db_diag["format"],
+                    db_diag["size"],
+                    wal_s,
+                    shm_s,
+                    ("，错误=%s" % db_diag["error"]) if db_diag["error"] else "",
+                )
+            )
+            if candidates:
+                len_desc = ", ".join(
+                    "#%d:%dB(%s)" % (i + 1, len(hx) // 2, _mask_hex_prefix(hx))
+                    for i, hx in enumerate(candidates)
+                )
+                print("      [诊断] 候选列表（共 %d 个，已脱敏）：%s" % (len(candidates), len_desc))
 
         # 用真实库验证，验证不过的不算数
-        for hx in candidates:
+        for idx, hx in enumerate(candidates, 1):
             try:
                 kb = bytes.fromhex(hx)
             except ValueError:
+                if verbose:
+                    print("      [诊断] 候选 #%d：非合法十六进制，已跳过" % idx)
                 continue
             to_try = []
             if len(kb) == 32:
@@ -351,11 +511,29 @@ def capture(account, seconds: int = 45, restart: bool = True,
                     to_try.append(bytes.fromhex(kb.decode("ascii")))
                 except Exception:
                     pass
+            if not to_try:
+                if verbose:
+                    print(
+                        "      [诊断] 候选 #%d（%d B，前缀 %s）：非 32B 原始密钥或 64B ASCII hex，已跳过"
+                        % (idx, len(kb), _mask_hex_prefix(hx))
+                    )
+                continue
             for raw in to_try:
                 rounds = sqlcipher.best_rounds(account.message_db, raw)
                 if rounds:
                     print("      命中：%s…（KDF 轮数 %d）" % (raw.hex()[:8], rounds))
                     return raw
+                if verbose:
+                    parts = []
+                    for r in _DEFAULT_KDF_ROUNDS:
+                        d = sqlcipher.diagnose_key(account.message_db, raw, r)
+                        parts.append("%d→%s" % (r, d["reason"]))
+                        if d["reason"] in ("unreadable", "plaintext", "empty", "truncated"):
+                            break
+                    print(
+                        "      [诊断] 候选 #%d（%d B，前缀 %s）：验证未通过（%s）"
+                        % (idx, len(kb), _mask_hex_prefix(raw.hex()), "，".join(parts))
+                    )
         if candidates and keep_candidates:
             print("      候选都不匹配当前库，可能是别的应用的 PBKDF2 调用。")
         return None

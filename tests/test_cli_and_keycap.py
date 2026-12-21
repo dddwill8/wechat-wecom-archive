@@ -731,7 +731,7 @@ class CliRoutingAndArgsTest(unittest.TestCase):
                 rc = cli.main(["--workdir", tmpdir, "run", "--no-restart", "--viewer-limit", "42"])
 
             self.assertEqual(rc, 0)
-            m_cap.assert_called_once_with(acc, seconds=45, restart=False)
+            m_cap.assert_called_once_with(acc, seconds=45, restart=False, verbose=False)
             m_view.assert_called_once_with(os.path.join(tmpdir, "archive.db"), os.path.join(tmpdir, "index.html"), limit=42)
 
     def test_wecom_key_and_export_pass_max_dump_mb_and_viewer_limit(self) -> None:
@@ -1836,6 +1836,252 @@ class WeComDiagnosticsLoggingTest(unittest.TestCase):
             self.assertIn("[诊断] 核心库逐库检查", out_run)
             for secret in (k_db.hex(), k_other.hex()):
                 self.assertNotIn(secret, out_run.lower())
+
+
+class WeChatDiagnosticsAndLoggingTest(unittest.TestCase):
+    """验证个人微信取钥、自检与解密的关键报错默认曝光与 -v 脱敏诊断输出（Issue #90）。"""
+
+    @staticmethod
+    def _make_encrypted_wx_db(db_path: str, raw_key: bytes, rounds: int = 4000, flip_hmac: bool = False) -> None:
+        from Crypto.Cipher import AES
+        from Crypto.Hash import SHA512
+        from Crypto.Protocol.KDF import PBKDF2
+        import hashlib
+        import hmac
+        import struct
+        from wxarchive import sqlcipher as sc
+
+        os.makedirs(os.path.dirname(db_path), exist_ok=True)
+        plain_tmp = db_path + ".plain.tmp"
+        con = sqlite3.connect(plain_tmp)
+        con.execute("PRAGMA page_size=4096")
+        con.execute("CREATE TABLE msg(id INTEGER PRIMARY KEY, body TEXT)")
+        con.execute("INSERT INTO msg(body) VALUES ('WX_SUPER_SECRET_CHAT_90')")
+        con.commit()
+        con.close()
+        raw = bytearray(Path(plain_tmp).read_bytes())
+        os.unlink(plain_tmp)
+        raw[20] = sc.RES
+        raw[105:107] = (sc.PAGE - sc.RES).to_bytes(2, "big")
+        page1 = bytes(raw[: sc.PAGE])
+
+        salt = b"WXDIAGNOSTICSALT"
+        enc_key = PBKDF2(raw_key, salt, 32, count=rounds, hmac_hash_module=SHA512)
+        mac_salt = bytes(b ^ 0x3A for b in salt)
+        mac_key = PBKDF2(enc_key, mac_salt, 32, count=2, hmac_hash_module=SHA512)
+        iv = b"\x11" * 16
+        ct = AES.new(enc_key, AES.MODE_CBC, iv).encrypt(page1[sc.SALT : sc.PAGE - sc.RES])
+        payload_and_iv = ct + iv
+        mac = bytearray(hmac.new(mac_key, payload_and_iv + struct.pack("<I", 1), hashlib.sha512).digest())
+        if flip_hmac:
+            mac[-1] ^= 0xFF
+        os.makedirs(os.path.dirname(db_path), exist_ok=True)
+        Path(db_path).write_bytes(salt + payload_and_iv + bytes(mac))
+
+    def test_lldb_script_contains_skip_counters_and_no_locations_warn(self) -> None:
+        script = keycap._LLDB_SCRIPT
+        for token in (
+            "skip_reg",
+            "skip_len",
+            "skip_mem",
+            "warn=no_locations",
+            "proc_event=crashed",
+            "proc_event=exited",
+            "end=%s",
+            "hx[:8]",
+        ):
+            self.assertIn(token, script)
+
+    def test_capture_surfaces_nonzero_rc_stderr_locs0_and_proc_crash_even_with_wxcap(self) -> None:
+        acc = SimpleNamespace(message_db="/nonexistent/message_0.db")
+        with tempfile.TemporaryDirectory() as parent_tmp:
+            orig_mkdtemp = tempfile.mkdtemp
+
+            def fake_mkdtemp(prefix: str = "wxcap-") -> str:
+                return orig_mkdtemp(prefix=prefix, dir=parent_tmp)
+
+            def fake_run_err(cmd, capture_output=True, text=True, timeout=None):
+                return subprocess.CompletedProcess(
+                    cmd,
+                    1,
+                    stdout=(
+                        "WXCAP breakpoint id=1 locs=0\n"
+                        "WXCAP warn=no_locations symbol=CCKeyDerivationPBKDF\n"
+                        "WXCAP proc_event=crashed\n"
+                        "WXCAP detached hits=0 keys=0 skip_reg=0 skip_len=0 skip_mem=0 end=crashed\n"
+                    ),
+                    stderr="error: attach failed: process exited during attach\n",
+                )
+
+            buf = io.StringIO()
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch("wxarchive.keycap.platform.machine", return_value="arm64"))
+                stack.enter_context(mock.patch("wxarchive.keycap.shutil.which", return_value="/usr/bin/lldb"))
+                stack.enter_context(mock.patch("wxarchive.keycap.sip_disabled", return_value=True))
+                stack.enter_context(mock.patch("wxarchive.keycap.wechat_pid", return_value=12345))
+                stack.enter_context(mock.patch("wxarchive.keycap.tempfile.mkdtemp", side_effect=fake_mkdtemp))
+                stack.enter_context(mock.patch("wxarchive.keycap.subprocess.run", side_effect=fake_run_err))
+                stack.enter_context(contextlib.redirect_stdout(buf))
+                got = keycap.capture(acc, seconds=5, restart=False, verbose=False)
+
+            self.assertIsNone(got)
+            out = buf.getvalue()
+            # 即使 stdout 含 WXCAP 行，仍必须曝光非零退出码、stderr error:、locs=0 与崩溃告警
+            self.assertIn("异常退出（rc=1）", out)
+            self.assertIn("error: attach failed: process exited during attach", out)
+            self.assertIn("locs=0", out)
+            self.assertIn("异常崩溃（crashed）", out)
+
+    def test_capture_verbose_diagnostics_redacted_no_full_key(self) -> None:
+        raw_real = bytes.fromhex("a1b2c3d4e5f60718293a4b5c6d7e8f90" * 2)
+        raw_wrong = bytes.fromhex("11223344556677889900aabbccddeeff" * 2)
+        raw_short = bytes.fromhex("deadbeefcafebabe")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = os.path.join(tmp, "message_0.db")
+            self._make_encrypted_wx_db(db_path, raw_real, rounds=4000, flip_hmac=True)
+            Path(db_path + "-wal").write_bytes(b"\x00" * 64)
+            acc = SimpleNamespace(message_db=db_path)
+
+            created_dirs: list[str] = []
+            orig_mkdtemp = tempfile.mkdtemp
+
+            def fake_mkdtemp(prefix: str = "wxcap-") -> str:
+                d = orig_mkdtemp(prefix=prefix, dir=tmp)
+                created_dirs.append(d)
+                return d
+
+            def fake_run(cmd, capture_output=True, text=True, timeout=None):
+                out_file = os.path.join(created_dirs[-1], "keys.txt")
+                Path(out_file).write_text(
+                    "\n".join([raw_short.hex(), raw_wrong.hex(), raw_real.hex()]) + "\n",
+                    encoding="utf-8",
+                )
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=(
+                        "WXCAP breakpoint id=1 locs=2\n"
+                        "WXCAP proc_event=exited status=0\n"
+                        "WXCAP detached hits=5 keys=3 skip_reg=1 skip_len=2 skip_mem=1 end=exited\n"
+                    ),
+                    stderr="",
+                )
+
+            buf = io.StringIO()
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch("wxarchive.keycap.platform.machine", return_value="arm64"))
+                stack.enter_context(mock.patch("wxarchive.keycap.shutil.which", return_value="/usr/bin/lldb"))
+                stack.enter_context(mock.patch("wxarchive.keycap.sip_disabled", return_value=True))
+                stack.enter_context(mock.patch("wxarchive.keycap.wechat_pid", return_value=12345))
+                stack.enter_context(mock.patch("wxarchive.keycap.tempfile.mkdtemp", side_effect=fake_mkdtemp))
+                stack.enter_context(mock.patch("wxarchive.keycap.subprocess.run", side_effect=fake_run))
+                stack.enter_context(mock.patch("wxarchive.keycap._DEFAULT_KDF_ROUNDS", (4000,)))
+                stack.enter_context(mock.patch("wxarchive.keycap.sqlcipher.best_rounds", return_value=None))
+                stack.enter_context(contextlib.redirect_stdout(buf))
+                got = keycap.capture(acc, seconds=5, restart=False, verbose=True)
+
+            self.assertIsNone(got)
+            out = buf.getvalue()
+            self.assertIn("[诊断] 断点统计", out)
+            self.assertIn("寄存器缺失=1", out)
+            self.assertIn("长度/指针无效=2", out)
+            self.assertIn("读内存失败=1", out)
+            self.assertIn("提前退出（exited", out)
+            self.assertIn("WAL=有(64B)", out)
+            self.assertIn("候选 #1（8 B", out)
+            self.assertIn("4000→badkey", out)
+            self.assertIn("4000→hmac_fail", out)
+            # 严禁泄露任何 64 位完整密钥明文与聊天正文
+            self.assertNotIn(raw_real.hex(), out.lower())
+            self.assertNotIn(raw_wrong.hex(), out.lower())
+            self.assertNotIn("WX_SUPER_SECRET_CHAT_90", out)
+
+    def test_wx_doctor_key_decrypt_run_verbose_and_redaction(self) -> None:
+        raw_real = bytes.fromhex("0123456789abcdef0123456789abcdef" * 2)
+        raw_wrong = bytes.fromhex("fedcba9876543210fedcba9876543210" * 2)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            acc_root = os.path.join(tmp, "wxid_diag")
+            db_storage = os.path.join(acc_root, "db_storage")
+            msg0 = os.path.join(db_storage, "message", "message_0.db")
+            contact = os.path.join(db_storage, "contact", "contact.db")
+            session = os.path.join(db_storage, "session", "session.db")
+
+            self._make_encrypted_wx_db(msg0, raw_real, rounds=4000, flip_hmac=True)
+            Path(msg0 + "-wal").write_bytes(b"\x00" * 96)
+            self._make_encrypted_wx_db(contact, raw_real, rounds=4000, flip_hmac=False)
+            os.makedirs(os.path.dirname(session), exist_ok=True)
+            Path(session).write_bytes(b"\x42" * 512)  # truncated
+
+            acc = paths.Account(wxid="wxid_diag", root=acc_root, container=tmp)
+            work = os.path.join(tmp, "work")
+            cli.save_keys(work, {"wxid_diag": {"db_key": raw_real.hex(), "kdf_rounds": 4000}})
+
+            # 1) _wx_doctor -v：展示体量、加密形态、WAL 状态与 hmac_fail / truncated 细分原因，不泄露 64 位密钥
+            buf_doc = io.StringIO()
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch("wxarchive.cli.paths.find_app", return_value=None))
+                stack.enter_context(mock.patch("wxarchive.cli.platform.machine", return_value="arm64"))
+                stack.enter_context(mock.patch("wxarchive.cli.keycap.sip_status", return_value="disabled"))
+                stack.enter_context(mock.patch("wxarchive.cli.keycap.sip_disabled", return_value=True))
+                stack.enter_context(mock.patch("wxarchive.cli.shutil.which", return_value="/usr/bin/lldb"))
+                stack.enter_context(mock.patch("wxarchive.cli.paths.find_accounts", return_value=[acc]))
+                stack.enter_context(mock.patch("wxarchive.cli.paths.pick_account", return_value=acc))
+                stack.enter_context(mock.patch("wxarchive.cli.media_mod.derive_media_key", return_value=None))
+                stack.enter_context(contextlib.redirect_stdout(buf_doc))
+                rc_doc = cli._wx_doctor(SimpleNamespace(workdir=work, wxid=None, verbose=True))
+            self.assertEqual(rc_doc, 0)
+            out_doc = buf_doc.getvalue()
+            self.assertIn("[诊断] 核心库逐库检查", out_doc)
+            self.assertIn("message/message_0.db", out_doc)
+            self.assertIn("WAL=有(96B)", out_doc)
+            self.assertIn("hmac_fail", out_doc)
+            self.assertIn("contact/contact.db", out_doc)
+            self.assertIn("校验通过（ok）", out_doc)
+            self.assertIn("session/session.db", out_doc)
+            self.assertIn("truncated", out_doc)
+            self.assertNotIn(raw_real.hex(), out_doc.lower())
+            self.assertNotIn("WX_SUPER_SECRET_CHAT_90", out_doc)
+
+            # 2) _wx_key -v：透传 verbose=True 给 keycap.capture
+            buf_key = io.StringIO()
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch("wxarchive.cli.paths.pick_account", return_value=acc))
+                m_cap = stack.enter_context(mock.patch("wxarchive.cli.keycap.capture", return_value=None))
+                stack.enter_context(contextlib.redirect_stdout(buf_key))
+                rc_key = cli._wx_key(SimpleNamespace(workdir=work, wxid=None, seconds=10, no_restart=True, verbose=True))
+            self.assertEqual(rc_key, 1)
+            m_cap.assert_called_once_with(acc, seconds=10, restart=False, verbose=True)
+            self.assertIn("[诊断] 核心库逐库检查", buf_key.getvalue())
+
+            # 3) _wx_decrypt -v：缓存密钥失效时输出脱敏诊断且不泄露密钥明文
+            cli.save_keys(work, {"wxid_diag": {"db_key": raw_wrong.hex(), "kdf_rounds": 4000}})
+            buf_dec = io.StringIO()
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch("wxarchive.cli.paths.pick_account", return_value=acc))
+                stack.enter_context(contextlib.redirect_stdout(buf_dec))
+                rc_dec = cli._wx_decrypt(SimpleNamespace(workdir=work, wxid=None, verbose=True))
+            self.assertEqual(rc_dec, 1)
+            out_dec = buf_dec.getvalue()
+            self.assertIn("[诊断] 核心库逐库检查", out_dec)
+            self.assertIn("badkey", out_dec)
+            self.assertNotIn(raw_wrong.hex(), out_dec.lower())
+
+            # 4) _wx_run -v：透传 verbose=True 给 keycap.capture
+            buf_run = io.StringIO()
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch("wxarchive.cli.paths.pick_account", return_value=acc))
+                m_cap_run = stack.enter_context(mock.patch("wxarchive.cli.keycap.capture", return_value=None))
+                stack.enter_context(contextlib.redirect_stdout(buf_run))
+                rc_run = cli._wx_run(SimpleNamespace(
+                    workdir=work, wxid=None, seconds=12, no_restart=True, no_capture=False,
+                    max_media_mb=50, viewer_limit=0, verbose=True,
+                ))
+            self.assertEqual(rc_run, 1)
+            m_cap_run.assert_called_once_with(acc, seconds=12, restart=False, verbose=True)
+            self.assertIn("[诊断] 核心库逐库检查", buf_run.getvalue())
+            self.assertNotIn(raw_wrong.hex(), buf_run.getvalue().lower())
 
 
 if __name__ == "__main__":

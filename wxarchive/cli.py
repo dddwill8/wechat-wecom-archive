@@ -223,7 +223,93 @@ def _fts5_status() -> str:
 
 # ================================================================== 个人微信子命令
 
+_WX_DIAG_REASON_LABELS = {
+    "ok": "校验通过（ok）",
+    "badkey": "页头不匹配（badkey）",
+    "hmac_fail": "页 HMAC 校验失败（hmac_fail）",
+    "plaintext": "明文 SQLite（plaintext）",
+    "empty": "空文件（empty）",
+    "truncated": "文件截断不足一页（truncated）",
+    "unreadable": "文件不可读（unreadable）",
+    "no_key": "未提供密钥（no_key）",
+    "invalid_key": "密钥格式异常（invalid_key）",
+}
+
+
+def _collect_wx_core_dbs(acc) -> List[Tuple[str, str]]:
+    """只读收集个人微信核心库（消息库分片、联系人库、会话库）的 (相对标签, 绝对路径)。"""
+    db_storage = getattr(acc, "db_storage", "") or ""
+    seen: set[str] = set()
+    items: List[Tuple[str, str]] = []
+
+    def _add(path: Optional[str], fallback_label: str) -> None:
+        if not isinstance(path, str) or not path or path in seen:
+            return
+        seen.add(path)
+        if db_storage:
+            try:
+                rel = os.path.relpath(path, db_storage)
+                label = rel if not rel.startswith("..") else fallback_label
+            except ValueError:
+                label = fallback_label
+        else:
+            label = fallback_label
+        items.append((label, path))
+
+    shards_fn = getattr(acc, "message_dbs", None)
+    shards = list(shards_fn()) if callable(shards_fn) else []
+    if shards:
+        for p in shards:
+            _add(p, os.path.basename(p))
+    else:
+        msg_db = getattr(acc, "message_db", None)
+        _add(msg_db, os.path.basename(msg_db) if isinstance(msg_db, str) and msg_db else "message_0.db")
+
+    for attr, default_lbl in (("contact_db", "contact/contact.db"), ("session_db", "session/session.db")):
+        p = getattr(acc, attr, None)
+        if isinstance(p, str) and p and os.path.lexists(p):
+            _add(p, default_lbl)
+
+    return items
+
+
+def _print_wx_db_diagnostics(acc, parsed_key: Optional[Tuple[bytes, int, str]], indent: str = "  ") -> None:
+    """打印个人微信核心库的脱敏诊断明细（绝不含 64 位完整密钥明文与聊天正文）。"""
+    core_dbs = _collect_wx_core_dbs(acc)
+    if parsed_key is not None:
+        key_bytes, rounds, key_hex = parsed_key
+        key_desc = "已缓存密钥（前缀 %s…，KDF 轮数 %d）" % (key_hex[:8], rounds)
+    else:
+        key_bytes, rounds = None, sqlcipher.KDF_ROUNDS
+        key_desc = "无缓存密钥"
+
+    if not core_dbs:
+        print("%s[诊断] 核心库逐库检查（%s）：未发现可检查的核心库文件" % (indent, key_desc))
+        return
+
+    print("%s[诊断] 核心库逐库检查（%s）：" % (indent, key_desc))
+    for label, db_path in core_dbs:
+        d = sqlcipher.diagnose_db_file(db_path, raw_key=key_bytes, rounds=rounds)
+        lbl = _clean_term_line(label)
+        fmt = d.get("format") or "unreadable"
+        sz = int(d.get("size") or 0)
+        wal_s = ("有(%dB)" % int(d.get("wal_size") or 0)) if d.get("has_wal") else "无"
+        shm_s = "有" if d.get("has_shm") else "无"
+        reason = d.get("reason") or "unreadable"
+        reason_s = _WX_DIAG_REASON_LABELS.get(reason, reason)
+        extra_err = _clean_term_line(d.get("error") or "")
+        if extra_err:
+            status_s = "%s（%s）" % (reason_s, extra_err)
+        else:
+            status_s = reason_s
+        print(
+            "%s  · %-30s 格式=%-10s 大小=%dB WAL=%s SHM=%s 状态=%s"
+            % (indent, lbl, fmt, sz, wal_s, shm_s, status_s)
+        )
+
+
 def _wx_doctor(args) -> int:
+    verbose = bool(getattr(args, "verbose", False))
     base = workdir(args.workdir)
     print("== 环境（个人微信） ==")
     print("  微信客户端        %s" % (paths.find_app() or "未找到（可继续，但取密钥需要它）"))
@@ -273,6 +359,8 @@ def _wx_doctor(args) -> int:
         print("  数据库密钥       %s（%s）" % ("有效" if ok else "已失效，需要重新抓", key_hex[:8] + "…"))
     else:
         print("  数据库密钥       未抓取（运行 `python3 -m wxarchive key`）")
+    if verbose:
+        _print_wx_db_diagnostics(acc, parsed, indent="  ")
 
     mk = media_mod.derive_media_key(acc)
     if mk:
@@ -312,15 +400,18 @@ def _print_archive_summary(adb: str, indent: str = "  ") -> None:
 
 
 def _wx_key(args) -> int:
+    verbose = bool(getattr(args, "verbose", False))
     base = workdir(args.workdir)
     acc = paths.pick_account(args.wxid)
     print("账号：%s" % acc.wxid)
-    key = keycap.capture(acc, seconds=args.seconds, restart=not args.no_restart)
+    key = keycap.capture(acc, seconds=args.seconds, restart=not args.no_restart, verbose=verbose)
     if not key:
         print("\n没抓到可用的密钥。常见原因：")
         print("  · SIP 没关（csrutil status 应为 disabled）")
         print("  · 断点挂上之前微信已经打开了库 → 换 --seconds 60 再试")
         print("  · 微信版本改了 KDF 实现 → 需要重新逆向")
+        if verbose:
+            _print_wx_db_diagnostics(acc, None, indent="  ")
         return 1
     rounds = sqlcipher.best_rounds(acc.message_db, key) or 256000
     keys = load_keys(base)
@@ -335,18 +426,25 @@ def _wx_key(args) -> int:
 
 
 def _wx_decrypt(args) -> int:
+    verbose = bool(getattr(args, "verbose", False))
     base = workdir(args.workdir)
     acc = paths.pick_account(args.wxid)
     parsed = _parse_wx_key_record(load_keys(base).get(acc.wxid))
     if parsed is None:
         print("还没有可用密钥，先运行：python3 -m wxarchive key")
+        if verbose:
+            _print_wx_db_diagnostics(acc, None, indent="  ")
         return 1
     key, rounds, _key_hex = parsed
     if not sqlcipher.test_key(acc.message_db, key, rounds):
         print("缓存的密钥失效了（微信可能改过库），请重新抓：python3 -m wxarchive key")
+        if verbose:
+            _print_wx_db_diagnostics(acc, parsed, indent="  ")
         return 1
     ok, failed = sqlcipher.decrypt_storage(acc.db_storage, os.path.join(base, "decrypted"), key, rounds)
     print("解密完成：%d 个成功，%d 个失败" % (ok, len(failed)))
+    if verbose:
+        _print_wx_db_diagnostics(acc, parsed, indent="  ")
     return 0 if ok else 1
 
 
@@ -379,6 +477,7 @@ def _wx_export(args) -> int:
 
 
 def _wx_run(args) -> int:
+    verbose = bool(getattr(args, "verbose", False))
     base = workdir(args.workdir)
     acc = paths.pick_account(args.wxid)
     print("账号：%s" % acc.wxid)
@@ -391,16 +490,20 @@ def _wx_run(args) -> int:
         if sqlcipher.test_key(acc.message_db, cand_key, cand_rounds):
             key, rounds = cand_key, cand_rounds
             print("复用已保存的密钥（%s…）" % cand_hex[:8])
+        elif verbose:
+            _print_wx_db_diagnostics(acc, parsed, indent="  ")
 
     if key is None:
         if args.no_capture:
             print("没有可用密钥，且指定了 --no-capture")
+            if verbose and parsed is None:
+                _print_wx_db_diagnostics(acc, None, indent="  ")
             return 1
         if args.no_restart:
             print("需要抓取数据库密钥（不重启微信，请确保微信正在运行）…")
         else:
             print("需要抓取数据库密钥（微信会被自动重启一次）…")
-        key = keycap.capture(acc, seconds=args.seconds, restart=not args.no_restart)
+        key = keycap.capture(acc, seconds=args.seconds, restart=not args.no_restart, verbose=verbose)
         if not key:
             return 1
         rounds = sqlcipher.best_rounds(acc.message_db, key) or 256000
@@ -412,6 +515,8 @@ def _wx_run(args) -> int:
     print("\n解密数据库…")
     ok, failed = sqlcipher.decrypt_storage(acc.db_storage, os.path.join(base, "decrypted"), key, rounds)
     print("  %d 个库解密成功，%d 个失败" % (ok, len(failed)))
+    if verbose:
+        _print_wx_db_diagnostics(acc, (key, rounds, key.hex()), indent="  ")
     if not ok:
         print("解密失败：没有任何数据库成功解密，已中止后续导出。")
         return 1
@@ -1526,7 +1631,7 @@ def build_parser() -> argparse.ArgumentParser:
         sub.choices[name].add_argument(
             "--verbose", "-v",
             action="store_true",
-            help="（企业微信）输出脱敏的详细排查诊断日志（不含密钥明文与聊天内容）",
+            help="输出脱敏的详细排查诊断日志（不含密钥明文与聊天内容）",
         )
     return p
 
