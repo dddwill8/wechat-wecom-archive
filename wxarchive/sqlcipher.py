@@ -356,24 +356,106 @@ def looks_like_sqlite(path: str) -> bool:
         return False
 
 
-def test_key(db_path: str, raw_key: bytes, rounds: int = KDF_ROUNDS) -> bool:
-    """只解第一页来判断密钥对不对，同时强制校验 Page 1 页头与 HMAC。"""
+def _stat_sidecar(path: str) -> Tuple[bool, int]:
+    """只读检查 -wal / -shm 伴生文件（不跟随软链）。"""
     try:
-        f, _st = _open_regular_readonly(db_path)
+        st = os.lstat(path)
+    except OSError:
+        return False, 0
+    if not stat.S_ISREG(st.st_mode):
+        return False, 0
+    return True, int(st.st_size)
+
+
+def diagnose_db_file(
+    db_path: str,
+    raw_key: Optional[bytes] = None,
+    rounds: int = KDF_ROUNDS,
+) -> dict:
+    """只读脱敏诊断单个个人微信数据库文件及可选密钥（绝不返回密钥明文或正文内容）。
+
+    返回字段：
+      - path: 数据库路径
+      - size: 文件字节大小（不可读时为 0）
+      - format: "sqlcipher" | "sqlite" | "empty" | "truncated" | "unreadable"
+      - has_wal / wal_size / has_shm: 伴生 WAL/SHM 状态
+      - rounds: 参与校验的 KDF 轮数
+      - key_checked / key_ok: 是否校验密钥与是否通过
+      - reason: "ok" | "badkey" | "hmac_fail" | "plaintext" | "empty" | "truncated" | "unreadable" | "no_key" | "invalid_key"
+      - error: unreadable 时的 OSError 简述，其余为空字符串
+    """
+    has_wal, wal_size = _stat_sidecar(db_path + "-wal")
+    has_shm, _shm_size = _stat_sidecar(db_path + "-shm")
+    result = {
+        "path": db_path,
+        "size": 0,
+        "format": "unreadable",
+        "has_wal": has_wal,
+        "wal_size": wal_size,
+        "has_shm": has_shm,
+        "rounds": rounds,
+        "key_checked": False,
+        "key_ok": False,
+        "reason": "unreadable",
+        "error": "",
+    }
+    try:
+        f, st = _open_regular_readonly(db_path)
         with f:
             head = f.read(PAGE)
-    except OSError:
-        return False
-    if len(head) < PAGE or head.startswith(SQLITE_HDR):
-        return False
+        result["size"] = int(st.st_size)
+    except OSError as exc:
+        result["error"] = str(exc)
+        return result
+
+    if len(head) == 0:
+        result["format"] = "empty"
+        result["reason"] = "empty"
+        return result
+    if head.startswith(SQLITE_HDR):
+        result["format"] = "sqlite"
+        result["reason"] = "plaintext"
+        return result
+    if len(head) < PAGE:
+        result["format"] = "truncated"
+        result["reason"] = "truncated"
+        return result
+
+    result["format"] = "sqlcipher"
+    if raw_key is None:
+        result["reason"] = "no_key"
+        return result
+    if not isinstance(raw_key, (bytes, bytearray)) or not raw_key:
+        result["reason"] = "invalid_key"
+        return result
+
+    result["key_checked"] = True
     salt = head[:SALT]
-    enc_key = _derive(raw_key, salt, rounds)
+    enc_key = _derive(bytes(raw_key), salt, rounds)
     iv = head[PAGE - RES : PAGE - RES + IV]
     pt16 = AES.new(enc_key, AES.MODE_CBC, iv).decrypt(head[SALT : SALT + 16])
     if not _is_valid_page1_header(pt16):
-        return False
+        result["reason"] = "badkey"
+        return result
     mac_key = _derive_mac_key(enc_key, salt)
-    return _verify_page_hmac(mac_key, head, 1)
+    if not _verify_page_hmac(mac_key, head, 1):
+        result["reason"] = "hmac_fail"
+        return result
+    result["key_ok"] = True
+    result["reason"] = "ok"
+    return result
+
+
+def diagnose_key(db_path: str, raw_key: bytes, rounds: int = KDF_ROUNDS) -> dict:
+    """只读脱敏诊断给定密钥对目标库的验证结果，区分 badkey / hmac_fail / unreadable 等原因。"""
+    diag = diagnose_db_file(db_path, raw_key=raw_key, rounds=rounds)
+    diag["ok"] = bool(diag["key_ok"])
+    return diag
+
+
+def test_key(db_path: str, raw_key: bytes, rounds: int = KDF_ROUNDS) -> bool:
+    """只解第一页来判断密钥对不对，同时强制校验 Page 1 页头与 HMAC。"""
+    return bool(diagnose_key(db_path, raw_key, rounds)["ok"])
 
 
 def decrypt_file(src: str, dst: str, raw_key: bytes,
