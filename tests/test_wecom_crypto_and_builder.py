@@ -5002,3 +5002,121 @@ class WeComBuilderDedupAndHealTest(unittest.TestCase):
                 self.assertEqual(hits, [f"wecom:{peer_talker}:svr:95001"])
             finally:
                 acon.close()
+
+
+class WeComCryptoDiagnosticsTest(unittest.TestCase):
+    """Issue #89：diagnose_db_file 与 diagnose_profile_dbs 脱敏诊断与失败阶段区分测试。"""
+
+    def test_diagnose_db_file_formats_wal_shm_and_fail_stages_redacted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            secret_text = "CONFIDENTIAL_WECOM_BODY_XYZ"
+            plain_db = os.path.join(tmp, "plain.db")
+            con = sqlite3.connect(plain_db)
+            con.execute("PRAGMA page_size=4096")
+            con.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, body TEXT)")
+            con.execute("INSERT INTO t(id, body) VALUES(1, ?)", (secret_text,))
+            con.commit()
+            con.close()
+            plain_p1 = Path(plain_db).read_bytes()[: wecom_crypto.PAGE_SIZE]
+
+            k_ok = bytes.fromhex("0123456789abcdef0123456789abcdef")
+            k_wrong = bytes.fromhex("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+
+            # 1) 明文 SQLite + WAL + SHM
+            Path(plain_db + "-wal").write_bytes(b"\x00" * 64)
+            Path(plain_db + "-shm").write_bytes(b"\x00" * 32)
+            d_plain = wecom_crypto.diagnose_db_file(plain_db, [k_ok])
+            self.assertEqual(d_plain["format"], "sqlite")
+            self.assertEqual(d_plain["page_size"], 4096)
+            self.assertTrue(d_plain["has_wal"])
+            self.assertEqual(d_plain["wal_size"], 64)
+            self.assertTrue(d_plain["has_shm"])
+            self.assertTrue(d_plain["matched"])
+            self.assertEqual(d_plain["fail_stage"], "")
+
+            # 2) 加密库：无候选 / 首块不匹配 / 整页根页字节校验拒收 / 正常匹配
+            enc_ok = os.path.join(tmp, "enc_ok.db")
+            Path(enc_ok).write_bytes(wecom_crypto.encrypt_page(k_ok, plain_p1, 1))
+
+            d_nocand = wecom_crypto.diagnose_db_file(enc_ok, [])
+            self.assertEqual(d_nocand["format"], "wecom-aes128")
+            self.assertEqual(d_nocand["page_size"], 4096)
+            self.assertFalse(d_nocand["matched"])
+            self.assertEqual(d_nocand["fail_stage"], "no_candidates")
+
+            d_mismatch = wecom_crypto.diagnose_db_file(enc_ok, [k_wrong])
+            self.assertFalse(d_mismatch["matched"])
+            self.assertEqual(d_mismatch["candidates_tried"], 1)
+            self.assertEqual(d_mismatch["first_block_mismatch"], 1)
+            self.assertEqual(d_mismatch["full_page_rejected"], 0)
+            self.assertEqual(d_mismatch["fail_stage"], "first_block_mismatch")
+
+            d_matched = wecom_crypto.diagnose_db_file(enc_ok, [k_wrong, k_ok])
+            self.assertTrue(d_matched["matched"])
+            self.assertEqual(d_matched["candidates_tried"], 2)
+            self.assertEqual(d_matched["first_block_mismatch"], 1)
+            self.assertEqual(d_matched["fail_stage"], "")
+
+            bad_root_p1 = bytearray(plain_p1)
+            bad_root_p1[100] = 0x7F
+            enc_bad_root = os.path.join(tmp, "enc_bad_root.db")
+            Path(enc_bad_root).write_bytes(wecom_crypto.encrypt_page(k_ok, bytes(bad_root_p1), 1))
+            d_full_rej = wecom_crypto.diagnose_db_file(enc_bad_root, [k_wrong, k_ok])
+            self.assertFalse(d_full_rej["matched"])
+            self.assertEqual(d_full_rej["candidates_tried"], 2)
+            self.assertEqual(d_full_rej["first_block_mismatch"], 1)
+            self.assertEqual(d_full_rej["full_page_rejected"], 1)
+            self.assertEqual(d_full_rej["fail_stage"], "full_page_rejected")
+
+            # 3) unknown / too_short / unreadable（缺失与软链）
+            unk_db = os.path.join(tmp, "unknown.db")
+            Path(unk_db).write_bytes(b"\x55" * 4096)
+            d_unk = wecom_crypto.diagnose_db_file(unk_db, [k_ok])
+            self.assertEqual(d_unk["format"], "unknown")
+            self.assertEqual(d_unk["fail_stage"], "unknown_header")
+
+            short_db = os.path.join(tmp, "short.db")
+            Path(short_db).write_bytes(b"\x11" * 128)
+            d_short = wecom_crypto.diagnose_db_file(short_db, [k_ok])
+            self.assertEqual(d_short["format"], "too_short")
+            self.assertEqual(d_short["fail_stage"], "too_short")
+
+            d_missing = wecom_crypto.diagnose_db_file(os.path.join(tmp, "missing.db"), [k_ok])
+            self.assertEqual(d_missing["format"], "unreadable")
+            self.assertEqual(d_missing["error"], "missing")
+
+            sym_db = os.path.join(tmp, "sym.db")
+            os.symlink(enc_ok, sym_db)
+            d_sym = wecom_crypto.diagnose_db_file(sym_db, [k_ok])
+            self.assertEqual(d_sym["format"], "unreadable")
+            self.assertEqual(d_sym["error"], "symlink")
+
+            # 4) diagnose_profile_dbs 汇总并断言零密钥明文与零正文泄露
+            vid = "1688850000000091"
+            data_root = os.path.join(tmp, "WXWork", "Data", vid)
+            profile_dir = os.path.join(tmp, "Documents", "Profiles", "E" * 32)
+            os.makedirs(os.path.join(data_root, "Data"), exist_ok=True)
+            os.makedirs(os.path.join(profile_dir, "VOICE_RECORDS"), exist_ok=True)
+            acc = WeComAccount(
+                vid=vid,
+                container=tmp,
+                data_root=data_root,
+                profile_id="E" * 32,
+                profile_dir=profile_dir,
+            )
+            Path(acc.message_db).write_bytes(wecom_crypto.encrypt_page(k_ok, plain_p1, 1))
+            Path(acc.profile_voice_db).write_bytes(wecom_crypto.encrypt_page(k_ok, bytes(bad_root_p1), 1))
+
+            diags = wecom_crypto.diagnose_profile_dbs(
+                acc, {"db_key": k_ok.hex(), "extra_keys": [k_wrong.hex()]}, include_data=True
+            )
+            by_label = {d["label"]: d for d in diags}
+            self.assertIn("data/message.db", by_label)
+            self.assertIn("VOICE_RECORDS/voice_records.db", by_label)
+            self.assertTrue(by_label["data/message.db"]["matched"])
+            self.assertEqual(by_label["VOICE_RECORDS/voice_records.db"]["fail_stage"], "full_page_rejected")
+
+            serialized = json.dumps(diags, ensure_ascii=False).lower()
+            self.assertNotIn(k_ok.hex(), serialized)
+            self.assertNotIn(k_wrong.hex(), serialized)
+            self.assertNotIn(secret_text.lower(), serialized)

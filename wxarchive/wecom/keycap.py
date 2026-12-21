@@ -421,6 +421,8 @@ def wecom_dump(debugger, command, exe_ctx, result, internal_dict):
         time.sleep(0.15)
         info = lldb.SBMemoryRegionInfo()
         addr, idx, total = 0, 0, 0
+        rw_total, skipped_large, read_fail, truncated = 0, 0, 0, 0
+        first_read_err = ""
         while MAX_BYTES <= 0 or total < MAX_BYTES:
             err = process.GetMemoryRegionInfo(addr, info)
             if err.Fail():
@@ -429,29 +431,68 @@ def wecom_dump(debugger, command, exe_ctx, result, internal_dict):
             if end <= base or end <= addr:
                 break
             size = end - base
-            if info.IsWritable() and not info.IsExecutable() and 0 < size <= 256 * 1024 * 1024:
-                read_size = size if MAX_BYTES <= 0 else min(size, MAX_BYTES - total)
-                if read_size <= 0:
-                    break
-                rerr = lldb.SBError()
-                data = process.ReadMemory(base, read_size, rerr)
-                if rerr.Success() and data:
-                    if len(data) < read_size:
-                        print("WECOM_WARN short_read base=0x%x want=%d got=%d" % (base, read_size, len(data)))
-                    p = os.path.join(OUTDIR, "rw_%04d_%x.bin" % (idx, base))
-                    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
-                    try:
-                        os.fchmod(fd, 0o600)
-                        with os.fdopen(fd, "wb") as fh:
-                            fd = -1
-                            fh.write(data)
-                    finally:
-                        if fd >= 0:
-                            os.close(fd)
-                    total += len(data)
-                    idx += 1
+            if info.IsWritable() and not info.IsExecutable() and size > 0:
+                rw_total += 1
+                if size > 256 * 1024 * 1024:
+                    skipped_large += 1
+                else:
+                    read_size = size if MAX_BYTES <= 0 else min(size, MAX_BYTES - total)
+                    if read_size <= 0:
+                        truncated = 1
+                        break
+                    if MAX_BYTES > 0 and read_size < size:
+                        truncated = 1
+                    rerr = lldb.SBError()
+                    data = process.ReadMemory(base, read_size, rerr)
+                    if rerr.Success() and data:
+                        if len(data) < read_size:
+                            print("WECOM_WARN short_read base=0x%x want=%d got=%d" % (base, read_size, len(data)))
+                        p = os.path.join(OUTDIR, "rw_%04d_%x.bin" % (idx, base))
+                        fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+                        try:
+                            os.fchmod(fd, 0o600)
+                            with os.fdopen(fd, "wb") as fh:
+                                fd = -1
+                                fh.write(data)
+                        finally:
+                            if fd >= 0:
+                                os.close(fd)
+                        total += len(data)
+                        idx += 1
+                        if MAX_BYTES > 0 and total >= MAX_BYTES:
+                            if read_size < size:
+                                truncated = 1
+                            else:
+                                probe = lldb.SBMemoryRegionInfo()
+                                paddr = end
+                                while True:
+                                    perr = process.GetMemoryRegionInfo(paddr, probe)
+                                    if perr.Fail():
+                                        break
+                                    pbase, pend = probe.GetRegionBase(), probe.GetRegionEnd()
+                                    if pend <= pbase or pend <= paddr:
+                                        break
+                                    psize = pend - pbase
+                                    if probe.IsWritable() and not probe.IsExecutable() and psize > 0:
+                                        rw_total += 1
+                                        if psize > 256 * 1024 * 1024:
+                                            skipped_large += 1
+                                        else:
+                                            truncated = 1
+                                    paddr = pend
+                            break
+                    else:
+                        read_fail += 1
+                        if not first_read_err:
+                            msg = (rerr.GetCString() or "empty_read").replace("\n", " ").replace("\r", " ")
+                            first_read_err = msg[:120]
             addr = end
-        print("WECOM_DUMP_DONE regions=%d mb=%.1f" % (idx, total / 1e6))
+        if first_read_err:
+            print("WECOM_READ_ERR first=%s" % first_read_err)
+        print(
+            "WECOM_DUMP_DONE regions=%d rw_total=%d mb=%.1f truncated=%d skipped_large=%d read_fail=%d"
+            % (idx, rw_total, total / 1e6, truncated, skipped_large, read_fail)
+        )
     finally:
         try:
             process.Detach()
@@ -573,37 +614,124 @@ def _account_scan_candidates(acc) -> List[Tuple[str, str]]:
     return out
 
 
-def build_scan_targets(accounts: List[paths.WeComAccount]) -> Tuple[List[Tuple[str, str, bytes]], str]:
+def _parse_lldb_dump_stats(stdout: str) -> Dict[str, Any]:
+    """解析 LLDB wecom_dump 输出的脱敏统计指标。"""
+    stats: Dict[str, Any] = {
+        "has_done": False,
+        "regions": None,
+        "rw_total": None,
+        "mb": None,
+        "truncated": None,
+        "skipped_large": None,
+        "read_fail": None,
+        "first_read_err": "",
+        "short_reads": 0,
+    }
+    for raw_ln in (stdout or "").splitlines():
+        ln = raw_ln.strip()
+        if ln.startswith("WECOM_WARN short_read"):
+            stats["short_reads"] += 1
+        elif ln.startswith("WECOM_READ_ERR "):
+            idx = ln.find("first=")
+            if idx >= 0 and not stats["first_read_err"]:
+                stats["first_read_err"] = ln[idx + 6 :].strip()
+        elif ln.startswith("WECOM_DUMP_DONE "):
+            stats["has_done"] = True
+            for tok in ln.split()[1:]:
+                if "=" not in tok:
+                    continue
+                k, v = tok.split("=", 1)
+                if k in ("regions", "rw_total", "truncated", "skipped_large", "read_fail"):
+                    try:
+                        stats[k] = int(v)
+                    except ValueError:
+                        pass
+                elif k == "mb":
+                    try:
+                        stats[k] = float(v)
+                    except ValueError:
+                        pass
+    return stats
+
+
+def build_scan_targets(
+    accounts: List[paths.WeComAccount],
+    verbose: bool = False,
+) -> Tuple[List[Tuple[str, str, bytes]], str]:
     """为所有企业账号构造待匹配的 page1 目标列表：[(label, db_path, page1), ...]。"""
     targets: List[Tuple[str, str, bytes]] = []
     lines = [crypto.page_iv(1).hex()]
     for acc in accounts:
         if not acc.vid or any(ch.isspace() or ch == "\x00" for ch in acc.vid):
             raise ValueError("账号 vid 包含空白或非法控制字符：%r" % (acc.vid,))
-        for role, dbp in _account_scan_candidates(acc):
+        seen_paths = set()
+        for role, attr in _SCAN_ROLE_ATTRS:
             label = "%s:%s" % (acc.vid, role)
+            dbp = getattr(acc, attr, None)
+            if not isinstance(dbp, str) or not dbp:
+                if verbose:
+                    print("      [诊断] 目标 %-28s 跳过（路径未配置）" % label)
+                continue
+            if os.path.islink(dbp):
+                if verbose:
+                    print("      [诊断] 目标 %-28s 跳过（软链接）" % label)
+                continue
+            if not os.path.exists(dbp):
+                if verbose:
+                    print("      [诊断] 目标 %-28s 跳过（文件不存在）" % label)
+                continue
+            if not paths._is_safe_regular_file(dbp):
+                if verbose:
+                    print("      [诊断] 目标 %-28s 跳过（非常规文件）" % label)
+                continue
+            abs_p = os.path.abspath(dbp)
+            if abs_p in seen_paths:
+                if verbose:
+                    print("      [诊断] 目标 %-28s 跳过（重复路径）" % label)
+                continue
+            seen_paths.add(abs_p)
             if len(label.encode("utf-8")) >= 64:
+                if verbose:
+                    print("      [诊断] 目标 %-28s 跳过（标签超长 >=64B）" % label)
                 continue
             try:
-                f, _ = crypto._open_regular_readonly(dbp)
+                f, st = crypto._open_regular_readonly(dbp)
                 with f:
                     p1 = f.read(crypto.PAGE_SIZE)
-            except OSError:
+            except OSError as exc:
+                if verbose:
+                    print("      [诊断] 目标 %-28s 跳过（读取失败：%s）" % (label, exc.strerror or exc.__class__.__name__))
                 continue
-            if len(p1) == crypto.PAGE_SIZE and crypto.has_wecom_shape(p1):
-                frag_hex = p1[16:24].hex()
-                ct0_hex = (p1[8:16] + p1[24:32]).hex()
-                targets.append((label, dbp, p1))
-                lines.append("%s %s %s" % (label, frag_hex, ct0_hex))
+            if len(p1) < crypto.PAGE_SIZE:
+                if verbose:
+                    print("      [诊断] 目标 %-28s 跳过（文件不足 4096B，实际 %dB）" % (label, st.st_size))
+                continue
+            if crypto.is_plain_sqlite(p1):
+                if verbose:
+                    print("      [诊断] 目标 %-28s 跳过（明文 SQLite，无需密钥）" % label)
+                continue
+            if not crypto.has_wecom_shape(p1):
+                if verbose:
+                    print("      [诊断] 目标 %-28s 跳过（非企业微信加密页头，大小 %dB）" % (label, st.st_size))
+                continue
+            frag_hex = p1[16:24].hex()
+            ct0_hex = (p1[8:16] + p1[24:32]).hex()
+            targets.append((label, dbp, p1))
+            lines.append("%s %s %s" % (label, frag_hex, ct0_hex))
+            if verbose:
+                print("      [诊断] 目标 %-28s 已加入扫描表（大小 %dB）" % (label, st.st_size))
     return targets, "\n".join(lines) + "\n"
 
 
 def scan_blobs_for_keys(accounts: List[paths.WeComAccount],
                         blob_files: List[str],
-                        work_tmp: str) -> Dict[str, Dict[str, Any]]:
+                        work_tmp: str,
+                        verbose: bool = False) -> Dict[str, Dict[str, Any]]:
     """在内存切片文件中同时扫描匹配全部账号的密钥，返回 {vid: {"db_key": ..., "profile_key": ..., ...}}。"""
-    targets, spec_text = build_scan_targets(accounts)
+    targets, spec_text = build_scan_targets(accounts, verbose=verbose)
     if not targets or not blob_files:
+        if verbose:
+            print("      [诊断] 跳过扫描：待扫目标库 %d 个，内存切片 %d 个。" % (len(targets), len(blob_files)))
         return {}
     for bf in blob_files:
         if "\n" in bf or "\r" in bf or "\x00" in bf:
@@ -637,6 +765,9 @@ def scan_blobs_for_keys(accounts: List[paths.WeComAccount],
         ))
 
     role_hits: Dict[str, Dict[str, str]] = {}
+    raw_hit_count = 0
+    direct_hits: List[str] = []
+    rejected_by_verify: Dict[str, int] = {}
     for ln in proc.stdout.splitlines():
         if not ln.startswith("HIT\t"):
             continue
@@ -650,11 +781,15 @@ def scan_blobs_for_keys(accounts: List[paths.WeComAccount],
             kb = bytes.fromhex(key_hex)
         except ValueError:
             continue
+        raw_hit_count += 1
         _dbp, p1 = target_map[lbl]
         if not crypto.verify_key_bytes(kb, p1):
+            rejected_by_verify[lbl] = rejected_by_verify.get(lbl, 0) + 1
             continue
         vid, role = lbl.split(":", 1)
         role_hits.setdefault(vid, {})[role] = kb.hex()
+        if lbl not in direct_hits:
+            direct_hits.append(lbl)
 
     # 用已命中的全部 key 交叉补验同一/其他账号的全部待扫核心库（含 Profile 语音/会话/联系人库）
     all_keys: List[bytes] = []
@@ -666,6 +801,7 @@ def scan_blobs_for_keys(accounts: List[paths.WeComAccount],
                 seen_kb.add(kb)
                 all_keys.append(kb)
 
+    cross_hits: List[str] = []
     if all_keys:
         for acc in accounts:
             for role, dbp in _account_scan_candidates(acc):
@@ -674,7 +810,48 @@ def scan_blobs_for_keys(accounts: List[paths.WeComAccount],
                 for kb in all_keys:
                     if crypto.test_key(dbp, kb):
                         role_hits.setdefault(acc.vid, {})[role] = kb.hex()
+                        cross_hits.append("%s:%s" % (acc.vid, role))
                         break
+
+    missed_targets = [
+        (lbl, dbp)
+        for lbl, dbp, _p1 in targets
+        if not role_hits.get(lbl.split(":", 1)[0], {}).get(lbl.split(":", 1)[1])
+    ]
+    if missed_targets:
+        missed_labels = [lbl for lbl, _ in missed_targets]
+        print("      [告警] 以下待扫目标库未在进程内存中命中密钥：%s" % ", ".join(missed_labels))
+
+    if verbose:
+        rej_total = sum(rejected_by_verify.values())
+        print(
+            "      [诊断] 扫描统计：待扫目标 %d 个，内存切片 %d 个，首块 HIT %d 次，整页校验通过 %d 个，verify_key_bytes 拒收 %d 次"
+            % (len(targets), len(blob_files), raw_hit_count, len(direct_hits), rej_total)
+        )
+        if rej_total > 0:
+            rej_detail = ", ".join("%s x%d" % (lbl, cnt) for lbl, cnt in sorted(rejected_by_verify.items()))
+            print("      [诊断] 整页校验拒收明细（verify_key_bytes）：%s" % rej_detail)
+        if cross_hits:
+            print("      [诊断] 交叉补验新增命中 %d 个：%s" % (len(cross_hits), ", ".join(cross_hits)))
+        else:
+            print("      [诊断] 交叉补验：未新增命中")
+        if missed_targets:
+            print("      [诊断] 未命中目标库明细（共 %d 个）：" % len(missed_targets))
+            for lbl, dbp in missed_targets:
+                diag = crypto.diagnose_db_file(dbp, all_keys)
+                wal_tag = "有(%dB)" % diag["wal_size"] if diag["has_wal"] else "无"
+                print(
+                    "        · %-26s 格式=%s 大小=%dB 页大小=%s WAL=%s 已试候选=%d 失败阶段=%s"
+                    % (
+                        lbl,
+                        diag["format"],
+                        diag["size"],
+                        diag["page_size"] if diag["page_size"] is not None else "未知",
+                        wal_tag,
+                        diag["candidates_tried"],
+                        diag["fail_stage"] or "未命中",
+                    )
+                )
 
     found: Dict[str, Dict[str, Any]] = {}
     for vid, rmap in role_hits.items():
@@ -705,7 +882,8 @@ def scan_blobs_for_keys(accounts: List[paths.WeComAccount],
 
 
 def capture_all(accounts: Optional[List[paths.WeComAccount]] = None,
-                max_mb: int = 1536) -> Dict[str, Dict[str, Any]]:
+                max_mb: int = 1536,
+                verbose: bool = False) -> Dict[str, Dict[str, Any]]:
     """附加当前运行的原版企业微信主进程，一次扫描提取内存中所有已加载账号的 16 字节密钥。"""
     if isinstance(max_mb, bool) or not isinstance(max_mb, int) or max_mb < 0:
         raise ValueError("max_mb 必须为 >= 0 的整数：%r" % (max_mb,))
@@ -745,6 +923,7 @@ def capture_all(accounts: Optional[List[paths.WeComAccount]] = None,
             "-o", "wecom_dump",
             "-o", "quit",
         ]
+        dump_stats: Dict[str, Any] = {}
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
         except subprocess.TimeoutExpired as exc:
@@ -757,6 +936,7 @@ def capture_all(accounts: Optional[List[paths.WeComAccount]] = None,
             if err_text:
                 print("      lldb stderr: %s" % err_text.splitlines()[-1])
         else:
+            dump_stats = _parse_lldb_dump_stats(proc.stdout)
             for ln in proc.stdout.splitlines():
                 if "WECOM_" in ln or "error:" in ln.lower():
                     print("      " + ln.strip())
@@ -766,7 +946,43 @@ def capture_all(accounts: Optional[List[paths.WeComAccount]] = None,
                     print("      lldb stderr: %s" % err_lines[-1])
 
         blobs = sorted(glob.glob(os.path.join(dump_dir, "rw_*.bin")))
-        total_mb = sum(os.path.getsize(b) for b in blobs) / 1e6
+        total_bytes = sum(os.path.getsize(b) for b in blobs)
+        total_mb = total_bytes / 1e6
+
+        is_truncated = (
+            dump_stats.get("truncated") == 1
+            or (
+                max_mb > 0
+                and dump_stats.get("truncated") is None
+                and total_bytes >= max_mb * 1024 * 1024
+            )
+        )
+        if is_truncated:
+            print(
+                "      [告警] 内存导出已触顶上限（max_dump_mb=%d MB），后续可写内存段已被截断，可能导致部分库密钥遗漏；可重试并加上 --max-dump-mb 0 取消上限。"
+                % max_mb
+            )
+        if verbose and dump_stats:
+            rw_total_s = str(dump_stats["rw_total"]) if dump_stats.get("rw_total") is not None else "未知"
+            regions_s = str(dump_stats["regions"]) if dump_stats.get("regions") is not None else str(len(blobs))
+            skip_large_s = str(dump_stats["skipped_large"]) if dump_stats.get("skipped_large") is not None else "未知"
+            read_fail_s = str(dump_stats["read_fail"]) if dump_stats.get("read_fail") is not None else "未知"
+            trunc_s = "是" if is_truncated else "否"
+            print(
+                "      [诊断] LLDB 导出统计：可写段总数=%s，已导出=%s（%.1f MB），是否截断=%s，跳过超256MB大段=%s，ReadMemory失败=%s，短读=%d"
+                % (
+                    rw_total_s,
+                    regions_s,
+                    total_mb,
+                    trunc_s,
+                    skip_large_s,
+                    read_fail_s,
+                    int(dump_stats.get("short_reads") or 0),
+                )
+            )
+            if dump_stats.get("first_read_err"):
+                print("      [诊断] ReadMemory 首条错误：%s" % dump_stats["first_read_err"])
+
         if not blobs:
             print("      未能导出任何内存区域（请确认 SIP 已关闭且终端拥有调试权限）。")
             return {}
@@ -774,7 +990,7 @@ def capture_all(accounts: Optional[List[paths.WeComAccount]] = None,
         print("[2/3] 已导出 %d 个内存段（共 %.1f MB，耗时 %.1fs），启动 8 线程校验本机 %d 个企业账号…"
               % (len(blobs), total_mb, time.time() - t0, len(accts)))
         t1 = time.time()
-        found = scan_blobs_for_keys(accts, blobs, tmp_dir)
+        found = scan_blobs_for_keys(accts, blobs, tmp_dir, verbose=verbose)
         print("[3/3] 扫描完成（耗时 %.1fs），成功匹配 %d 个企业账号。" % (time.time() - t1, len(found)))
         return found
     finally:

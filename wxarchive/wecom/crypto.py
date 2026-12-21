@@ -25,7 +25,7 @@ import sys
 import tempfile
 import warnings
 from pathlib import Path
-from typing import BinaryIO, Dict, List, Optional, Set, Tuple
+from typing import Any, BinaryIO, Dict, List, Optional, Set, Tuple
 
 from Crypto.Cipher import AES
 
@@ -759,6 +759,204 @@ def missing_profile_db_labels(account, rec: Optional[Dict]) -> List[str]:
             if rel_norm not in missing:
                 missing.append(rel_norm)
     return missing
+
+
+def _wecom_header_page_size(page: bytes) -> Optional[int]:
+    """从企业微信第 1 页明文碎片 offset 16..18 解析页大小。"""
+    if len(page) < 24 or not has_wecom_shape(page):
+        return None
+    ps = int.from_bytes(page[16:18], "big")
+    if ps == 1:
+        ps = 65536
+    return ps
+
+
+def diagnose_db_file(db_path: str, candidates: Optional[List[bytes]] = None) -> Dict[str, Any]:
+    """只读诊断单个数据库文件的格式、附属 WAL/SHM 状态与候选密钥校验阶段（严格脱敏）。
+
+    绝不返回任何密钥明文或业务正文内容。
+    """
+    info: Dict[str, Any] = {
+        "path": db_path or "",
+        "exists": False,
+        "size": 0,
+        "format": "unreadable",
+        "page_size": None,
+        "has_wal": False,
+        "wal_size": 0,
+        "has_shm": False,
+        "candidates_tried": 0,
+        "matched": False,
+        "fail_stage": "unreadable",
+        "first_block_mismatch": 0,
+        "full_page_rejected": 0,
+        "error": "",
+    }
+    if not isinstance(db_path, str) or not db_path:
+        info["error"] = "empty_path"
+        return info
+
+    wal_path = db_path + "-wal"
+    shm_path = db_path + "-shm"
+    if not os.path.islink(wal_path) and os.path.isfile(wal_path):
+        info["has_wal"] = True
+        try:
+            info["wal_size"] = os.path.getsize(wal_path)
+        except OSError:
+            info["wal_size"] = 0
+    if not os.path.islink(shm_path) and os.path.isfile(shm_path):
+        info["has_shm"] = True
+
+    if os.path.islink(db_path):
+        info["error"] = "symlink"
+        return info
+    if not os.path.exists(db_path):
+        info["error"] = "missing"
+        return info
+
+    info["exists"] = True
+    try:
+        f, st = _open_regular_readonly(db_path)
+        info["size"] = int(st.st_size)
+        with f:
+            head = f.read(PAGE_SIZE)
+    except OSError as exc:
+        info["error"] = exc.strerror or exc.__class__.__name__
+        return info
+
+    if is_plain_sqlite(head):
+        ps = _plain_sqlite_page_size(head)
+        if ps is not None:
+            info["format"] = "sqlite"
+            info["page_size"] = ps
+            info["matched"] = True
+            info["fail_stage"] = ""
+            return info
+        if len(head) < 100:
+            info["format"] = "too_short"
+            info["fail_stage"] = "too_short"
+            return info
+        info["format"] = "unknown"
+        info["fail_stage"] = "unknown_header"
+        return info
+
+    if len(head) < PAGE_SIZE:
+        info["format"] = "too_short"
+        info["fail_stage"] = "too_short"
+        return info
+
+    fmt = database_format(head)
+    info["format"] = fmt
+    if fmt != "wecom-aes128":
+        info["fail_stage"] = "unknown_header"
+        return info
+
+    info["page_size"] = _wecom_header_page_size(head)
+    valid_cands = [kb for kb in (candidates or []) if isinstance(kb, (bytes, bytearray)) and len(kb) == 16]
+    if not valid_cands:
+        info["fail_stage"] = "no_candidates"
+        return info
+
+    frag = head[16:24]
+    ct0 = head[8:16] + head[24:32]
+    iv1 = page_iv(1)
+    first_mismatch = 0
+    full_rejected = 0
+    tried = 0
+    for kb_raw in valid_cands:
+        kb = bytes(kb_raw)
+        tried += 1
+        pt0 = AES.new(page_key(kb, 1), AES.MODE_CBC, iv1).decrypt(ct0)
+        if pt0[:8] != frag:
+            first_mismatch += 1
+            continue
+        try:
+            plain = decrypt_page(kb, head[:PAGE_SIZE], 1)
+        except ValueError:
+            full_rejected += 1
+            continue
+        if is_plain_sqlite(plain) and plain[100] in (0, 2, 5, 10, 13):
+            info["candidates_tried"] = tried
+            info["first_block_mismatch"] = first_mismatch
+            info["full_page_rejected"] = full_rejected
+            info["matched"] = True
+            info["fail_stage"] = ""
+            return info
+        full_rejected += 1
+
+    info["candidates_tried"] = tried
+    info["first_block_mismatch"] = first_mismatch
+    info["full_page_rejected"] = full_rejected
+    info["fail_stage"] = "full_page_rejected" if full_rejected > 0 else "first_block_mismatch"
+    return info
+
+
+def diagnose_profile_dbs(
+    account,
+    rec: Optional[Dict],
+    include_data: bool = False,
+) -> List[Dict[str, Any]]:
+    """只读收集账号核心库（默认 Profile 核心库，可选含主库）的脱敏诊断清单。"""
+    if account is None:
+        return []
+
+    cands = extract_candidate_keys(rec)
+    entries: List[Tuple[str, str]] = []
+    seen_paths: Set[str] = set()
+
+    if include_data:
+        data_files: List[str] = []
+        data_fn = getattr(account, "data_db_files", None)
+        if callable(data_fn):
+            try:
+                data_files = [p for p in (data_fn() or []) if isinstance(p, str) and p]
+            except OSError:
+                data_files = []
+        if not data_files:
+            msg_db = getattr(account, "message_db", None)
+            if isinstance(msg_db, str) and msg_db:
+                data_files = [msg_db]
+        for src in data_files:
+            abs_p = os.path.abspath(src)
+            if abs_p in seen_paths:
+                continue
+            seen_paths.add(abs_p)
+            entries.append(("data/" + os.path.basename(src), src))
+
+    prof_files: List[str] = []
+    prof_fn = getattr(account, "profile_core_db_files", None)
+    if callable(prof_fn):
+        try:
+            prof_files = [p for p in (prof_fn() or []) if isinstance(p, str) and p]
+        except OSError:
+            prof_files = []
+    else:
+        for attr in ("profile_info_db", "profile_session_db", "profile_contact_db", "profile_voice_db"):
+            p = getattr(account, attr, None)
+            if isinstance(p, str) and p:
+                prof_files.append(p)
+
+    profile_dir = getattr(account, "profile_dir", "") or ""
+    for src in prof_files:
+        abs_p = os.path.abspath(src)
+        if abs_p in seen_paths:
+            continue
+        seen_paths.add(abs_p)
+        if profile_dir:
+            try:
+                rel = os.path.relpath(src, profile_dir)
+            except ValueError:
+                rel = os.path.basename(src)
+        else:
+            rel = os.path.basename(src)
+        entries.append((rel.replace("\\", "/"), src))
+
+    results: List[Dict[str, Any]] = []
+    for label, src in entries:
+        item = diagnose_db_file(src, cands)
+        item["label"] = label
+        results.append(item)
+    return results
 
 
 def decrypt_account(account, out_dir: str, rec: Optional[Dict],

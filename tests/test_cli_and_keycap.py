@@ -752,7 +752,7 @@ class CliRoutingAndArgsTest(unittest.TestCase):
                 stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
                 rc = cli.main(["-p", "wecom", "--workdir", tmpdir, "key", "--max-dump-mb", "0"])
             self.assertEqual(rc, 0)
-            m_cap.assert_called_once_with([acc], max_mb=0)
+            m_cap.assert_called_once_with([acc], max_mb=0, verbose=False)
 
             with contextlib.ExitStack() as stack:
                 stack.enter_context(mock.patch("wxarchive.cli.wecom_paths.pick_account", return_value=acc))
@@ -1555,6 +1555,287 @@ class WeComProfileKeycapAndCliHintsTest(unittest.TestCase):
                 self.assertIn("告警", out_err)
                 self.assertIn(str(exc), out_err)
                 self.assertIn("VOICE_RECORDS/voice_records.db", out_err)
+
+
+class WeComDiagnosticsLoggingTest(unittest.TestCase):
+    """Issue #89：企业微信取钥与自检默认关键告警、-v/--verbose 脱敏诊断与防泄密断言。"""
+
+    @staticmethod
+    def _make_plain_page1(tmp: str, name: str = "plain.db", bad_root_byte: bool = False) -> bytes:
+        p = os.path.join(tmp, name)
+        con = sqlite3.connect(p)
+        con.execute("PRAGMA page_size=4096")
+        con.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, body TEXT)")
+        con.execute("INSERT INTO t(id, body) VALUES(1, 'SUPER_SECRET_CHAT_CONTENT_999')")
+        con.commit()
+        con.close()
+        raw = bytearray(Path(p).read_bytes()[: wecom_crypto.PAGE_SIZE])
+        if bad_root_byte:
+            # 保持 SQLite header 与 offset 16..24 合法，但将 B-tree 根页类型字节置为非法值 0x7F
+            raw[100] = 0x7F
+        return bytes(raw)
+
+    def test_build_parser_verbose_flag_for_four_subcommands(self) -> None:
+        parser = cli.build_parser()
+        for cmd in ("doctor", "key", "decrypt", "run"):
+            ns_default = parser.parse_args(["-p", "wecom", cmd])
+            self.assertFalse(ns_default.verbose, msg=cmd)
+            ns_short = parser.parse_args(["-p", "wecom", cmd, "-v"])
+            self.assertTrue(ns_short.verbose, msg=cmd)
+            ns_long = parser.parse_args(["-p", "wecom", cmd, "--verbose"])
+            self.assertTrue(ns_long.verbose, msg=cmd)
+
+    def test_lldb_script_stats_and_capture_all_truncation_warning_and_verbose(self) -> None:
+        rendered = wecom_keycap._LLDB_DUMP_SCRIPT.format(outdir="/tmp/d", max_mb=128)
+        compile(rendered, "<wecom_lldb>", "exec")
+        for token in (
+            "rw_total=",
+            "truncated=",
+            "skipped_large=",
+            "read_fail=",
+            "WECOM_READ_ERR first=",
+        ):
+            self.assertIn(token, rendered)
+
+        with tempfile.TemporaryDirectory() as parent_tmp:
+            created: list[str] = []
+            orig_mkdtemp = tempfile.mkdtemp
+
+            def fake_mkdtemp(prefix: str = "wecom-cap-") -> str:
+                d = orig_mkdtemp(prefix=prefix, dir=parent_tmp)
+                created.append(d)
+                return d
+
+            def fake_lldb_run(cmd, capture_output=True, text=True, timeout=None):
+                dump_dir = os.path.join(created[-1], "regions")
+                Path(os.path.join(dump_dir, "rw_0000_1000.bin")).write_bytes(b"\x00" * 64)
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=(
+                        "WECOM_READ_ERR first=memory read failed for 0x2000\n"
+                        "WECOM_DUMP_DONE regions=12 rw_total=30 mb=1536.0 truncated=1 skipped_large=2 read_fail=3\n"
+                    ),
+                    stderr="",
+                )
+
+            acc = SimpleNamespace(vid="1688850000000089", message_db="/nonexistent/m.db")
+
+            # 默认模式：触顶截断必须输出告警与 --max-dump-mb 0 建议
+            buf_def = io.StringIO()
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch("wxarchive.wecom.keycap.shutil.which", return_value="/usr/bin/lldb"))
+                stack.enter_context(mock.patch("wxarchive.wecom.keycap.wx_keycap.sip_disabled", return_value=True))
+                stack.enter_context(mock.patch("wxarchive.wecom.keycap.wecom_pid", return_value=45678))
+                stack.enter_context(mock.patch("wxarchive.wecom.keycap.tempfile.mkdtemp", side_effect=fake_mkdtemp))
+                stack.enter_context(mock.patch("wxarchive.wecom.keycap.subprocess.run", side_effect=fake_lldb_run))
+                m_scan = stack.enter_context(mock.patch("wxarchive.wecom.keycap.scan_blobs_for_keys", return_value={}))
+                stack.enter_context(contextlib.redirect_stdout(buf_def))
+                wecom_keycap.capture_all(accounts=[acc], max_mb=1536, verbose=False)
+            out_def = buf_def.getvalue()
+            self.assertIn("触顶上限", out_def)
+            self.assertIn("--max-dump-mb 0", out_def)
+            self.assertNotIn("[诊断] LLDB 导出统计", out_def)
+            self.assertEqual(m_scan.call_args.kwargs.get("verbose"), False)
+
+            # -v 模式：额外打印完整 LLDB 导出统计与 ReadMemory 首条错误
+            buf_v = io.StringIO()
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch("wxarchive.wecom.keycap.shutil.which", return_value="/usr/bin/lldb"))
+                stack.enter_context(mock.patch("wxarchive.wecom.keycap.wx_keycap.sip_disabled", return_value=True))
+                stack.enter_context(mock.patch("wxarchive.wecom.keycap.wecom_pid", return_value=45678))
+                stack.enter_context(mock.patch("wxarchive.wecom.keycap.tempfile.mkdtemp", side_effect=fake_mkdtemp))
+                stack.enter_context(mock.patch("wxarchive.wecom.keycap.subprocess.run", side_effect=fake_lldb_run))
+                m_scan_v = stack.enter_context(mock.patch("wxarchive.wecom.keycap.scan_blobs_for_keys", return_value={}))
+                stack.enter_context(contextlib.redirect_stdout(buf_v))
+                wecom_keycap.capture_all(accounts=[acc], max_mb=1536, verbose=True)
+            out_v = buf_v.getvalue()
+            self.assertIn("[诊断] LLDB 导出统计", out_v)
+            self.assertIn("可写段总数=30", out_v)
+            self.assertIn("跳过超256MB大段=2", out_v)
+            self.assertIn("ReadMemory失败=3", out_v)
+            self.assertIn("memory read failed for 0x2000", out_v)
+            self.assertEqual(m_scan_v.call_args.kwargs.get("verbose"), True)
+
+    def test_scan_blobs_missed_targets_verify_reject_count_and_no_key_leak(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            plain_ok = self._make_plain_page1(tmp, "ok.db", bad_root_byte=False)
+            plain_bad_root = self._make_plain_page1(tmp, "bad_root.db", bad_root_byte=True)
+
+            k_db = bytes.fromhex("1234567890abcdef1234567890abcdef")
+            k_voice_rej = bytes.fromhex("fedcba0987654321fedcba0987654321")
+            k_miss = bytes.fromhex("a1b2c3d4e5f60718293a4b5c6d7e8f90")
+
+            vid = "1688850000000089"
+            data_root = os.path.join(tmp, "WXWork", "Data", vid)
+            profile_dir = os.path.join(tmp, "Documents", "Profiles", "C" * 32)
+            os.makedirs(os.path.join(data_root, "Data"), exist_ok=True)
+            os.makedirs(os.path.join(profile_dir, "Messages1"), exist_ok=True)
+            os.makedirs(os.path.join(profile_dir, "VOICE_RECORDS"), exist_ok=True)
+            os.makedirs(os.path.join(profile_dir, "Contact"), exist_ok=True)
+
+            acc = WeComAccount(
+                vid=vid,
+                container=tmp,
+                data_root=data_root,
+                profile_id="C" * 32,
+                profile_dir=profile_dir,
+            )
+            # db 正常命中；prof 用与 db 同密钥测试交叉补验；voice 首块匹配但根页字节非法被 verify_key_bytes 拒收；psess 缺失；pcont 未命中
+            Path(acc.message_db).write_bytes(wecom_crypto.encrypt_page(k_db, plain_ok, 1))
+            Path(acc.profile_info_db).write_bytes(wecom_crypto.encrypt_page(k_db, plain_ok, 1))
+            Path(acc.profile_voice_db).write_bytes(wecom_crypto.encrypt_page(k_voice_rej, plain_bad_root, 1))
+            Path(acc.profile_contact_db).write_bytes(wecom_crypto.encrypt_page(k_miss, plain_ok, 1))
+
+            blob = os.path.join(tmp, "rw_0.bin")
+            Path(blob).write_bytes(b"\x00" * 64)
+
+            fake_proc = subprocess.CompletedProcess(
+                args=["scanner"],
+                returncode=0,
+                stdout=(
+                    f"HIT\t{vid}:db\t{k_db.hex()}\n"
+                    f"HIT\t{vid}:voice\t{k_voice_rej.hex()}\n"
+                ),
+                stderr="",
+            )
+
+            # 1) 默认模式：列出未命中目标库标签，绝不输出任何 32 位密钥明文
+            buf_def = io.StringIO()
+            with mock.patch("wxarchive.wecom.keycap.compile_scanner", return_value="/fake/scan"), \
+                 mock.patch("wxarchive.wecom.keycap.subprocess.run", return_value=fake_proc), \
+                 contextlib.redirect_stdout(buf_def):
+                found_def = wecom_keycap.scan_blobs_for_keys([acc], [blob], tmp, verbose=False)
+            self.assertEqual(found_def, {vid: {"db_key": k_db.hex(), "profile_key": k_db.hex()}})
+            out_def = buf_def.getvalue()
+            self.assertIn("未在进程内存中命中密钥", out_def)
+            self.assertIn(f"{vid}:voice", out_def)
+            self.assertIn(f"{vid}:pcont", out_def)
+            self.assertNotIn(f"{vid}:prof", out_def)  # 交叉补验已命中
+            for secret in (k_db.hex(), k_voice_rej.hex(), k_miss.hex()):
+                self.assertNotIn(secret, out_def.lower())
+
+            # 2) -v 模式：打印目标进表/跳过原因、verify_key_bytes 拒收计数、交叉补验结果与未命中明细，绝不泄露密钥
+            buf_v = io.StringIO()
+            with mock.patch("wxarchive.wecom.keycap.compile_scanner", return_value="/fake/scan"), \
+                 mock.patch("wxarchive.wecom.keycap.subprocess.run", return_value=fake_proc), \
+                 contextlib.redirect_stdout(buf_v):
+                found_v = wecom_keycap.scan_blobs_for_keys([acc], [blob], tmp, verbose=True)
+            self.assertEqual(found_v, found_def)
+            out_v = buf_v.getvalue()
+            self.assertIn("已加入扫描表", out_v)
+            self.assertIn("跳过（文件不存在）", out_v)
+            self.assertIn("verify_key_bytes 拒收 1 次", out_v)
+            self.assertIn(f"{vid}:voice x1", out_v)
+            self.assertIn(f"交叉补验新增命中 1 个：{vid}:prof", out_v)
+            self.assertIn("未命中目标库明细", out_v)
+            for secret in (k_db.hex(), k_voice_rej.hex(), k_miss.hex()):
+                self.assertNotIn(secret, out_v.lower())
+            self.assertNotIn("SUPER_SECRET_CHAT_CONTENT_999", out_v)
+
+    def test_wecom_doctor_key_decrypt_run_verbose_diagnostics_redacted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            plain_ok = self._make_plain_page1(tmp, "ok.db", bad_root_byte=False)
+            plain_bad_root = self._make_plain_page1(tmp, "bad_root.db", bad_root_byte=True)
+            k_db = bytes.fromhex("11223344556677889900aabbccddeeff")
+            k_other = bytes.fromhex("ffeeddccbbaa00998877665544332211")
+
+            vid = "1688850000000090"
+            data_root = os.path.join(tmp, "WXWork", "Data", vid)
+            profile_dir = os.path.join(tmp, "Documents", "Profiles", "D" * 32)
+            os.makedirs(os.path.join(data_root, "Data"), exist_ok=True)
+            os.makedirs(os.path.join(profile_dir, "Messages1"), exist_ok=True)
+            os.makedirs(os.path.join(profile_dir, "VOICE_RECORDS"), exist_ok=True)
+
+            acc = WeComAccount(
+                vid=vid,
+                container=tmp,
+                data_root=data_root,
+                profile_id="D" * 32,
+                profile_dir=profile_dir,
+            )
+            Path(acc.message_db).write_bytes(wecom_crypto.encrypt_page(k_db, plain_ok, 1))
+            Path(acc.message_db + "-wal").write_bytes(b"\x00" * 128)
+            Path(acc.profile_info_db).write_bytes(wecom_crypto.encrypt_page(k_other, plain_ok, 1))
+            Path(acc.profile_voice_db).write_bytes(wecom_crypto.encrypt_page(k_db, plain_bad_root, 1))
+
+            wc_root = os.path.join(tmp, "wecom_data")
+            cli.save_keys(wc_root, {vid: {"db_key": k_db.hex()}})
+
+            # 1) _wecom_doctor -v：展示逐库诊断、首块不匹配与整页校验拒收，且绝不泄露 32 位密钥明文
+            buf_doc = io.StringIO()
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch("wxarchive.cli.wecom_paths.find_app", return_value=None))
+                stack.enter_context(mock.patch("wxarchive.cli.wecom_keycap.wecom_pid", return_value=None))
+                stack.enter_context(mock.patch("wxarchive.cli.keycap.sip_status", return_value="enabled"))
+                stack.enter_context(mock.patch("wxarchive.cli.wecom_paths.find_accounts", return_value=[acc]))
+                stack.enter_context(mock.patch("wxarchive.cli.wecom_paths.pick_account", return_value=acc))
+                stack.enter_context(contextlib.redirect_stdout(buf_doc))
+                rc_doc = cli._wecom_doctor(SimpleNamespace(workdir=wc_root, wxid=None, verbose=True))
+            self.assertEqual(rc_doc, 0)
+            out_doc = buf_doc.getvalue()
+            self.assertIn("[诊断] 核心库逐库检查", out_doc)
+            self.assertIn("data/message.db", out_doc)
+            self.assertIn("WAL=有(128B)", out_doc)
+            self.assertIn("first_block_mismatch", out_doc)
+            self.assertIn("full_page_rejected", out_doc)
+            for secret in (k_db.hex(), k_other.hex()):
+                self.assertNotIn(secret, out_doc.lower())
+            self.assertNotIn("SUPER_SECRET_CHAT_CONTENT_999", out_doc)
+
+            # 2) _wecom_key 默认与 -v：默认补齐未命中目标库提示，-v 透传给 capture_all 并输出逐库诊断
+            buf_key = io.StringIO()
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch("wxarchive.cli.wecom_paths.find_accounts", return_value=[acc]))
+                m_cap = stack.enter_context(
+                    mock.patch("wxarchive.cli.wecom_keycap.capture_all", return_value={vid: {"db_key": k_db.hex()}})
+                )
+                stack.enter_context(contextlib.redirect_stdout(buf_key))
+                rc_key = cli._wecom_key(SimpleNamespace(workdir=wc_root, wxid=None, max_dump_mb=1536, verbose=True))
+            self.assertEqual(rc_key, 0)
+            m_cap.assert_called_once_with([acc], max_mb=1536, verbose=True)
+            out_key = buf_key.getvalue()
+            self.assertIn("仍有未命中目标库", out_key)
+            self.assertIn("VOICE_RECORDS/voice_records.db", out_key)
+            self.assertIn("[诊断] 核心库逐库检查", out_key)
+            for secret in (k_db.hex(), k_other.hex()):
+                self.assertNotIn(secret, out_key.lower())
+
+            # 3) _wecom_decrypt -v：输出逐库脱敏诊断
+            buf_dec = io.StringIO()
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch("wxarchive.cli.wecom_paths.find_accounts", return_value=[acc]))
+                stack.enter_context(mock.patch("wxarchive.cli.wecom_paths.pick_account", return_value=acc))
+                stack.enter_context(mock.patch("wxarchive.cli.wecom_crypto.decrypt_account", return_value=(1, [("profile/VOICE_RECORDS/voice_records.db", "badkey")])))
+                stack.enter_context(contextlib.redirect_stdout(buf_dec))
+                rc_dec = cli._wecom_decrypt(SimpleNamespace(workdir=wc_root, wxid=None, all=False, verbose=True))
+            self.assertEqual(rc_dec, 0)
+            out_dec = buf_dec.getvalue()
+            self.assertIn("[诊断] 核心库逐库检查", out_dec)
+            self.assertIn("full_page_rejected", out_dec)
+            for secret in (k_db.hex(), k_other.hex()):
+                self.assertNotIn(secret, out_dec.lower())
+
+            # 4) _wecom_run -v：透传 verbose=True 给 capture_all 并输出逐库诊断
+            buf_run = io.StringIO()
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch("wxarchive.cli.wecom_paths.find_accounts", return_value=[acc]))
+                stack.enter_context(mock.patch("wxarchive.cli.wecom_paths.pick_account", return_value=acc))
+                m_cap_run = stack.enter_context(mock.patch("wxarchive.cli.wecom_keycap.capture_all", return_value={}))
+                stack.enter_context(mock.patch("wxarchive.cli.wecom_crypto.decrypt_account", return_value=(1, [])))
+                stack.enter_context(mock.patch("wxarchive.cli._wecom_export_one", return_value=0))
+                stack.enter_context(mock.patch("wxarchive.cli.hub_mod.maybe_refresh_default_hub", return_value=None))
+                stack.enter_context(contextlib.redirect_stdout(buf_run))
+                rc_run = cli._wecom_run(SimpleNamespace(
+                    workdir=wc_root, wxid=None, all=False, no_capture=False,
+                    max_dump_mb=1536, max_media_mb=50, viewer_limit=0, verbose=True,
+                ))
+            self.assertEqual(rc_run, 0)
+            m_cap_run.assert_called_once_with([acc], max_mb=1536, verbose=True)
+            out_run = buf_run.getvalue()
+            self.assertIn("[诊断] 核心库逐库检查", out_run)
+            for secret in (k_db.hex(), k_other.hex()):
+                self.assertNotIn(secret, out_run.lower())
 
 
 if __name__ == "__main__":
