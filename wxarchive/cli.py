@@ -518,7 +518,72 @@ def _wecom_merge_captured_keys(root_base: str, captured: dict) -> dict:
     return keys
 
 
+_WECOM_FAIL_STAGE_LABELS = {
+    "first_block_mismatch": "首块不匹配（first_block_mismatch）",
+    "full_page_rejected": "整页/根页字节校验拒收（full_page_rejected）",
+    "no_candidates": "无可用候选密钥（no_candidates）",
+    "too_short": "文件过短（too_short）",
+    "unreadable": "无法读取（unreadable）",
+    "unknown_header": "未知页头（unknown_header）",
+}
+
+
+def _wecom_missing_core_db_labels(acc, rec) -> List[str]:
+    """只读收集账号尚未解锁的核心加密库标签（含主库 message.db 与 Profile 核心库）。"""
+    missing: List[str] = []
+    msg_db = getattr(acc, "message_db", None)
+    if isinstance(msg_db, str) and msg_db:
+        cands = wecom_crypto.extract_candidate_keys(rec)
+        diag = wecom_crypto.diagnose_db_file(msg_db, cands)
+        if diag["format"] == "wecom-aes128" and not diag["matched"]:
+            missing.append("data/" + os.path.basename(msg_db))
+    for lbl in wecom_crypto.missing_profile_db_labels(acc, rec):
+        if lbl not in missing:
+            missing.append(lbl)
+    return missing
+
+
+def _print_wecom_db_diagnostics(acc, rec, indent: str = "      ", include_data: bool = True) -> None:
+    """打印单个企业微信账号核心库的脱敏诊断明细（绝不含密钥明文与业务正文）。"""
+    diags = wecom_crypto.diagnose_profile_dbs(acc, rec, include_data=include_data)
+    cands = wecom_crypto.extract_candidate_keys(rec)
+    if not diags:
+        print("%s[诊断] 核心库逐库检查：未发现可检查的核心库文件（候选密钥 %d 个）" % (indent, len(cands)))
+        return
+    print("%s[诊断] 核心库逐库检查（候选密钥 %d 个）：" % (indent, len(cands)))
+    for d in diags:
+        lbl = _clean_term_line(d.get("label") or os.path.basename(d.get("path") or ""))
+        fmt = d.get("format") or "unknown"
+        sz = int(d.get("size") or 0)
+        ps = d.get("page_size")
+        ps_s = str(ps) if ps is not None else "未知"
+        wal_s = ("有(%dB)" % int(d.get("wal_size") or 0)) if d.get("has_wal") else "无"
+        shm_s = "有" if d.get("has_shm") else "无"
+        if d.get("matched"):
+            status_s = "明文可直接读取" if fmt == "sqlite" else ("已解锁（已试 %d 个候选）" % int(d.get("candidates_tried") or 0))
+        else:
+            stage = d.get("fail_stage") or "unknown"
+            stage_s = _WECOM_FAIL_STAGE_LABELS.get(stage, stage)
+            extra_err = _clean_term_line(d.get("error") or "")
+            if fmt == "wecom-aes128":
+                status_s = "未解锁（已试 %d 个候选，首块不匹配=%d，整页拒收=%d，阶段=%s）" % (
+                    int(d.get("candidates_tried") or 0),
+                    int(d.get("first_block_mismatch") or 0),
+                    int(d.get("full_page_rejected") or 0),
+                    stage_s,
+                )
+            elif extra_err:
+                status_s = "%s（%s）" % (stage_s, extra_err)
+            else:
+                status_s = stage_s
+        print(
+            "%s  · %-34s 格式=%-12s 大小=%dB 页大小=%s WAL=%s SHM=%s 状态=%s"
+            % (indent, lbl, fmt, sz, ps_s, wal_s, shm_s, status_s)
+        )
+
+
 def _wecom_doctor(args) -> int:
+    verbose = bool(getattr(args, "verbose", False))
     root_base = wecom_rootdir(args.workdir)
     app = wecom_paths.find_app()
     ver = wecom_paths.app_version(app) if app else ""
@@ -595,6 +660,8 @@ def _wecom_doctor(args) -> int:
         elif has_prof_core and cands:
             print("      Profile库  核心加密库已全部解锁")
         print("      归档状态   %s" % arch_status)
+        if verbose:
+            _print_wecom_db_diagnostics(a, rec, indent="      ", include_data=True)
 
     print("\n== 密钥缓存文件 ==")
     print("  %s（已记录 %d 个账号）" % (keys_file(root_base), len(keys)))
@@ -602,12 +669,13 @@ def _wecom_doctor(args) -> int:
 
 
 def _wecom_key(args) -> int:
+    verbose = bool(getattr(args, "verbose", False))
     root_base = wecom_rootdir(args.workdir)
     accts = wecom_paths.find_accounts()
     if not accts:
         print("未找到任何本地企业微信账号。")
         return 1
-    captured = wecom_keycap.capture_all(accts, max_mb=args.max_dump_mb)
+    captured = wecom_keycap.capture_all(accts, max_mb=args.max_dump_mb, verbose=verbose)
     if not captured:
         print("\n未提取到可用密钥。常见原因：")
         print("  · SIP 尚未关闭（`csrutil status` 需为 disabled）")
@@ -622,6 +690,15 @@ def _wecom_key(args) -> int:
         if isinstance(extras, list) and extras:
             roles.append("extra_keys x%d" % len(extras))
         print("  · 账号 %s 已解锁（%s）" % (vid, ", ".join(roles)))
+    for acc in accts:
+        missing_dbs = _wecom_missing_core_db_labels(acc, keys.get(acc.vid))
+        if missing_dbs:
+            print(
+                "  ⚠ 账号 %s 仍有未命中目标库：%s（可在企微切换该企业或触发对应功能后重跑，或加 -v / --max-dump-mb 0 排查）"
+                % (_wecom_acc_label(acc), ", ".join(missing_dbs))
+            )
+        if verbose:
+            _print_wecom_db_diagnostics(acc, keys.get(acc.vid), indent="    ", include_data=True)
     if args.wxid and args.wxid not in keys:
         print("  ⚠ 你指定的账号 %s 本次不在企微进程内存中；请在企微切换到该企业后重跑一次 key。" % args.wxid)
     return 0
@@ -638,6 +715,7 @@ def _wecom_select_targets(args, root_base: str, keys: dict) -> List[wecom_paths.
 
 
 def _wecom_decrypt(args) -> int:
+    verbose = bool(getattr(args, "verbose", False))
     root_base = wecom_rootdir(args.workdir)
     keys = load_keys(root_base)
     targets = _wecom_select_targets(args, root_base, keys)
@@ -646,11 +724,15 @@ def _wecom_decrypt(args) -> int:
         rec = keys.get(acc.vid)
         if not wecom_crypto.account_has_valid_key(acc, rec):
             print("账号 %s 尚无有效密钥，请先在企微登录该企业并运行：python3 -m wxarchive -p wecom key" % acc.vid)
+            if verbose:
+                _print_wecom_db_diagnostics(acc, rec, indent="  ", include_data=True)
             continue
         adir = wecom_account_dir(root_base, acc.vid)
         print("== 解密企业账号 %s ==" % acc.vid)
         ok, failed = wecom_crypto.decrypt_account(acc, os.path.join(adir, "decrypted"), rec)
         print("  解密完成：%d 个成功，%d 个失败" % (ok, len(failed)))
+        if verbose:
+            _print_wecom_db_diagnostics(acc, rec, indent="  ", include_data=True)
         if ok:
             any_ok = True
     return 0 if any_ok else 1
@@ -707,6 +789,7 @@ def _wecom_export(args) -> int:
 
 
 def _wecom_run(args) -> int:
+    verbose = bool(getattr(args, "verbose", False))
     root_base = wecom_rootdir(args.workdir)
     keys = load_keys(root_base)
     accts_all = wecom_paths.find_accounts()
@@ -735,14 +818,14 @@ def _wecom_run(args) -> int:
             print("没有可用的缓存密钥，且指定了 --no-capture（请先运行 `python3 -m wxarchive -p wecom key`）")
             return 1
         print("需要提取企业微信数据库密钥（无需重启企微，直接扫描当前运行进程）…")
-        captured = wecom_keycap.capture_all(accts_all, max_mb=args.max_dump_mb)
+        captured = wecom_keycap.capture_all(accts_all, max_mb=args.max_dump_mb, verbose=verbose)
         if not captured:
             return 1
         keys = _wecom_merge_captured_keys(root_base, captured)
     elif missing_prof_capture and not args.no_capture:
         print("检测到部分 Profile 核心加密库缺少密钥，尝试在线扫描补齐（无需重启企微）…")
         try:
-            captured = wecom_keycap.capture_all(accts_all, max_mb=args.max_dump_mb)
+            captured = wecom_keycap.capture_all(accts_all, max_mb=args.max_dump_mb, verbose=verbose)
         except (SystemExit, RuntimeError, OSError) as exc:
             detail = _clean_term_line(exc)
             if detail:
@@ -762,12 +845,16 @@ def _wecom_run(args) -> int:
         rec = keys.get(acc.vid)
         if not wecom_crypto.account_has_valid_key(acc, rec):
             print("账号 %s 仍无有效密钥（请在企微切换到该企业后重新运行 key）" % acc.vid)
+            if verbose:
+                _print_wecom_db_diagnostics(acc, rec, indent="  ", include_data=True)
             continue
         adir = wecom_account_dir(root_base, acc.vid)
         print("\n================ 企业微信账号 %s ================" % acc.vid)
         print("复用已缓存密钥，解密数据库（含 WAL 合并）…")
         ok, failed = wecom_crypto.decrypt_account(acc, os.path.join(adir, "decrypted"), rec)
         print("  %d 个库处理成功，%d 个未解开" % (ok, len(failed)))
+        if verbose:
+            _print_wecom_db_diagnostics(acc, rec, indent="  ", include_data=True)
         if not ok:
             continue
         print("\n附件匹配与归一化入库…")
@@ -1434,6 +1521,12 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument(
             "--viewer-limit", type=_non_negative_int, default=0,
             help="离线 HTML 浏览界面最多嵌入的消息条数，0 表示导出全部（默认 0）",
+        )
+    for name in ("doctor", "key", "decrypt", "run"):
+        sub.choices[name].add_argument(
+            "--verbose", "-v",
+            action="store_true",
+            help="（企业微信）输出脱敏的详细排查诊断日志（不含密钥明文与聊天内容）",
         )
     return p
 
