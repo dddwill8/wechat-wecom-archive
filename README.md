@@ -23,7 +23,7 @@
 - **完整还原复杂消息与附件**：文字、引用回复、**多层嵌套合并转发（连同转发包内的图片、视频与文件）**、图文混排、外链/公众号/小程序卡片、已缓存语音转文字、高清图片、视频与办公文件均自动解开落盘并修正真实后缀。
 - **零服务端单文件离线浏览 (`index.html` / `archive_hub.html`)**：双击即看、全量消息按页懒加载无截断；支持关键词实时检索、日期区间与快捷时间片筛选、合并转发面包屑下钻、图片灯箱放大与视频内联播放，内置勾选批选与交互式 Markdown 导出弹窗；通过 `wxarchive sync` / `wxarchive hub` 可生成双端统一离线导航壳页 `archive_hub.html`，在同一页面内无缝切换查看个人微信与所有已归档企业微信账号（企业微信账号默认自动展示纯离线提取的企业名称，多账号同名时自动消歧，仍支持 `--alias` 自定义覆盖）。
 - **定向 Markdown 切片打包 (`md`)**：支持按会话、起止时间、关键词精准导出独立打包目录（`chat.md` + 精简 `media/`）或直链本机绝对路径的单文件 `.md`，适配知识库沉淀、分享归档与 AI 上下文投喂。
-- **极简依赖与安全增量**：仅依赖 `pycryptodome` 与 `zstandard`；首次抓取密钥缓存至 `0600` 权限的 `keys.json` 后即可重新开启 SIP，日常 `--no-capture` 幂等增量同步、不重复入库，并自动补齐新增语音转文字与自愈升级损坏/低清图片。
+- **极简依赖与安全增量**：仅依赖 `pycryptodome` 与 `zstandard`；首次抓取密钥缓存至 `0600` 权限的 `keys.json` 后即可重新开启 SIP，日常 `--no-capture` 幂等增量同步、不重复入库，自动补齐新增语音转文字与自愈升级损坏/低清图片，并在单账号 `media/` 内按文件内容哈希自动去重（macOS 同盘优先使用 APFS `clonefile` 写时复制克隆，绝不改动源端权限）、自动合并存量重复附件并回收无引用孤儿文件。
 
 ---
 
@@ -177,7 +177,7 @@ wxarchive_data/
 ├── export.jsonl      # 每行一条结构化 JSON 消息（含嵌套合并转发树，便于脚本与大模型消费）
 ├── chats.md          # 按会话汇总导出的全量 Markdown
 ├── md_exports/       # 执行 `md` 子命令时的默认定向切片导出目录（按需生成）
-├── media/            # 解密/提取后的高清图片、视频、办公文件（含合并转发内部媒体）
+├── media/            # 解密/提取后的高清图片、视频、办公文件（含合并转发内部媒体；单账号内按内容哈希自动去重，macOS 同盘优先 APFS clonefile 克隆并自动清理无引用孤儿文件）
 ├── decrypted/        # 解密并完成 WAL 离线合并的核心归档库镜像（仅保留 4 类核心库，未变动库增量跳过重解并自动清理无关旧库）
 └── keys.json         # 数据库密钥缓存（权限 0600，严禁提交到 Git）
 ```
@@ -195,7 +195,7 @@ wecom_data/
     ├── export.jsonl  # 全量消息 JSONL
     ├── chats.md      # 按会话汇总的全量 Markdown
     ├── md_exports/   # 执行 `md` 子命令时的默认定向切片导出目录（按需生成）
-    ├── media/        # 精准匹配并修正真实扩展名后的高清图片、视频、文件
+    ├── media/        # 精准匹配并修正真实扩展名后的高清图片、视频、文件（单账号内按内容哈希自动去重，macOS 同盘优先 APFS clonefile 克隆并自动清理无引用孤儿文件）
     └── decrypted/    # 解密并完成 WAL 离线合并的 data/、profile/ 与 cache_mapping/ 数据库（过滤 FTS 缓存库，未变动库增量跳过重解并自动清理残留旧库）
 ```
 
@@ -257,7 +257,7 @@ wecom_data/
 - **Q：为什么部分高清大图、视频或旧文件没有导出来？**
   本工具 100% 纯离线读取本地磁盘，不会联网向服务器拉取资源。在客户端里从未点开下载的大图/文件，或已被客户端自动清理的过期视频，界面中会如实提示「本地未缓存该媒体文件」。
 - **Q：历史语音或模糊图片在客户端重新点过「转文字」/「查看原图」后，重跑同步会更新吗？**
-  会。再次运行 `run --no-capture` 或 `wxarchive sync` 时，个人微信与企业微信均会自动补齐语音秒级时长与新增的语音转文字正文（企微含 `voice_records.db` 与 `extra_content` / `local_extra_content` / `local_extra_content_translate_info` 多附加列）并刷新全文索引，同时借助 `file.db` 元数据桥接与本地缓存索引对存量损坏、缺失、低清缩略图（含企微合并转发子图与 `_HD` 高清图升级）及旧版视频首帧封面污染执行原地增量自愈并安全清理孤儿旧文件。若企业微信的旧 `keys.json` 是在 `Profile` 绑定前抓取导致 `voice_records.db` 未解锁，可在打开企微并临时关闭 SIP 状态下补跑一次 `wxarchive -p wecom key`，随后 `wxarchive sync` 即可自动解密并回填历史语音转文字。
+  会。再次运行 `run --no-capture` 或 `wxarchive sync` 时，个人微信与企业微信均会自动补齐语音秒级时长与新增的语音转文字正文（企微含 `voice_records.db` 与 `extra_content` / `local_extra_content` / `local_extra_content_translate_info` 多附加列）并刷新全文索引，同时借助 `file.db` 元数据桥接与本地缓存索引对存量损坏、缺失、低清缩略图（含企微合并转发子图与 `_HD` 高清图升级）及旧版视频首帧封面污染执行原地增量自愈，在单账号 `media/` 内自动归并存量重复内容附件并基于全表活跃物理引用安全清理孤儿残留文件。若企业微信的旧 `keys.json` 是在 `Profile` 绑定前抓取导致 `voice_records.db` 未解锁，可在打开企微并临时关闭 SIP 状态下补跑一次 `wxarchive -p wecom key`，随后 `wxarchive sync` 即可自动解密并回填历史语音转文字。
 - **Q：企业微信有多个企业，但某个企业账号没有扫出密钥？**
   企业微信内存中只驻留本次运行期间实际加载过的企业密钥。若 `wxarchive -p wecom doctor` 显示某企业未解锁，只需打开企微左侧栏点选切换到该企业，再重跑一次 `wxarchive -p wecom key` 即可增量补入密钥池。
 - **Q：提示找不到数据目录或读取权限不足？**
@@ -276,7 +276,7 @@ wecom_data/
 | **WAL 实时消息支持** | 离线解析 `*-wal` 已提交帧（校验 WAL 累积校验和与每页 HMAC-SHA512），按帧内 `page_no` 解密覆盖合并至主库镜像并经 `PRAGMA quick_check(1)` 校验（异常自动回退主库镜像），无需退出微信客户端 | 离线解析 `*-wal` 提交帧，按帧内真实 `page_no` 独立解密并覆盖合并到主库镜像并经 `PRAGMA quick_check(1)` 校验回退，无需退出客户端 |
 | **密钥提取机制** | 重启微信瞬间由 `lldb` 在 `CCKeyDerivationPBKDF` 下断点，直接读取寄存器入参拿 32B 原始密钥 | 无需重启，`lldb` 只读导出主进程可写内存段至 `0700` 临时目录，即时编译 8 线程 C 校验器匹配所有账号第 1 页，完毕立即物理清除内存切片 |
 | **消息体编码** | 按会话分表 `Msg_<md5>`，`zstd` 压缩 XML + `packed_info_data` Protobuf | `data/message.db` + `Messages1/Info.db` 双库融合，纯 Python 无 `.proto` 解析多层 Protobuf / XML / 内嵌 JSON，结合 `conv_snapshot` 补全会话名 |
-| **媒体还原策略** | `.dat` V2（AES-128-ECB 头 + 中间明文段 + 单字节 XOR 尾）与 V0（单字节 XOR），支持 PNG/JPG/GIF/WebP/wxgf，由 `kvcomm` 统计文件名中的 UIN `code` 与 `wxid` 经 `MD5(f"{code}{wxid}")[:16]` **纯离线派生**密钥；普通图片与合并转发联合跨月目录、`Rec/`、`RecTmp/Bubble` 与 `hardlink.db` 兜底，并按 `_h > 原图 > _t` 三级画质排序与增量坏图自愈升级 | 本地附件为明文，经「`字节数 + 内容 MD5` → `CacheMapping / file.db / lookup_keys / 32位 Hash (_HD 优先)` → `文件名 + 字节数` → `>=4KB 全局唯一字节数`」四级索引定位（共享 `Downloads/` 严格隔离防串号，并按类型与魔数防图片误充视频），自动剥离内部媒体 CDN 长链，支持 `voice_records.db` 转文字与存量无损增量自愈 |
+| **媒体还原策略** | `.dat` V2（AES-128-ECB 头 + 中间明文段 + 单字节 XOR 尾）与 V0（单字节 XOR），支持 PNG/JPG/GIF/WebP/wxgf，由 `kvcomm` 统计文件名中的 UIN `code` 与 `wxid` 经 `MD5(f"{code}{wxid}")[:16]` **纯离线派生**密钥；普通图片与合并转发联合跨月目录、`Rec/`、`RecTmp/Bubble` 与 `hardlink.db` 兜底，并按 `_h > 原图 > _t` 三级画质排序与增量坏图自愈升级；明文视频/文件同盘优先 macOS APFS `clonefile` 写时复制克隆（`0600` 原子发布、不改源权限），单账号 `media/` 内按 `(size, sha256, ext)` 去重归并并基于活跃 `(st_dev, st_ino)` 清理孤儿残留 | 本地附件为明文，经「`字节数 + 内容 MD5` → `CacheMapping / file.db / lookup_keys / 32位 Hash (_HD 优先)` → `文件名 + 字节数` → `>=4KB 全局唯一字节数`」四级索引定位（共享 `Downloads/` 严格隔离防串号，并按类型与魔数防图片误充视频），自动剥离内部媒体 CDN 长链，支持 `voice_records.db` 转文字与存量无损增量自愈；同盘优先 macOS APFS `clonefile` 写时复制克隆（`0600` 原子发布、不改源权限），单账号 `media/` 内按 `(size, sha256, ext)` 去重归并并基于活跃 `(st_dev, st_ino)` 清理孤儿残留 |
 
 ### 代码模块结构
 

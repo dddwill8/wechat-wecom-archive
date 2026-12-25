@@ -5300,3 +5300,210 @@ class WeComCryptoDiagnosticsTest(unittest.TestCase):
             self.assertNotIn(k_ok.hex(), serialized)
             self.assertNotIn(k_wrong.hex(), serialized)
             self.assertNotIn(secret_text.lower(), serialized)
+
+    def test_wecom_copy_media_clonefile_dedup_prof_record_orphan_and_gc(self):
+        import errno
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1) copy_media_file: clonefile 成功、EXDEV 回退、源端权限不变与硬链接断开
+            src_dir = os.path.join(tmp, "src")
+            m_dir = os.path.join(tmp, "m_test")
+            os.makedirs(src_dir, exist_ok=True)
+            os.makedirs(m_dir, mode=0o700, exist_ok=True)
+            src_pdf = os.path.join(src_dir, "report.pdf")
+            pdf_bytes = b"%PDF-1.7\n" + b"WECOM-CLONE-" * 64
+            Path(src_pdf).write_bytes(pdf_bytes)
+            os.chmod(src_pdf, 0o644)
+
+            with mock.patch("wxarchive.wecom.media.os.read", side_effect=AssertionError("should not stream read")):
+                dst_cow = wecom_media.copy_media_file(src_pdf, m_dir, "cow.pdf")
+            self.assertEqual(Path(dst_cow).read_bytes(), pdf_bytes)
+            self.assertEqual(stat.S_IMODE(os.lstat(dst_cow).st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(os.lstat(src_pdf).st_mode), 0o644)
+            self.assertNotEqual(os.lstat(dst_cow).st_ino, os.lstat(src_pdf).st_ino)
+
+            with mock.patch("wxarchive.media._darwin_clonefile", return_value=errno.EXDEV) as m_cf:
+                dst_fb = wecom_media.copy_media_file(src_pdf, m_dir, "fb.pdf")
+            self.assertTrue(m_cf.called)
+            self.assertEqual(Path(dst_fb).read_bytes(), pdf_bytes)
+            self.assertEqual(stat.S_IMODE(os.lstat(dst_fb).st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(os.lstat(src_pdf).st_mode), 0o644)
+
+            dst_hl = os.path.join(m_dir, "hl.pdf")
+            os.link(src_pdf, dst_hl)
+            wecom_media.copy_media_file(src_pdf, m_dir, "hl.pdf")
+            self.assertEqual(stat.S_IMODE(os.lstat(dst_hl).st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(os.lstat(src_pdf).st_mode), 0o644)
+            self.assertNotEqual(os.lstat(dst_hl).st_ino, os.lstat(src_pdf).st_ino)
+
+            # 2) 企业微信跨群同内容附件去重、存量归并回收、跨账号隔离与零引用清理
+            jpg_bytes = b"\xff\xd8\xff\xe0\x00\x10JFIF" + b"J" * 128
+            jpg_md5 = hashlib.md5(jpg_bytes).hexdigest()
+            ts0 = 1767225600
+
+            def _make_wecom_env(vid: str):
+                container = os.path.join(tmp, f"c_{vid}")
+                data_root = os.path.join(container, "WXWork", "Data", vid)
+                profile_dir = os.path.join(container, "Documents", "Profiles", "A" * 32)
+                cache_img = os.path.join(profile_dir, "Caches", "Images", jpg_md5)
+                os.makedirs(cache_img, exist_ok=True)
+                img_file = os.path.join(cache_img, "img.jpg")
+                Path(img_file).write_bytes(jpg_bytes)
+                os.chmod(img_file, 0o644)
+
+                dec_dir = os.path.join(tmp, f"dec_{vid}")
+                out_dir = os.path.join(tmp, f"out_{vid}")
+                os.makedirs(os.path.join(dec_dir, "data"), exist_ok=True)
+                os.makedirs(out_dir, exist_ok=True)
+
+                con = sqlite3.connect(os.path.join(dec_dir, "data", "message.db"))
+                con.execute(
+                    "CREATE TABLE message_table("
+                    "message_id INTEGER, server_id INTEGER, conversation_id TEXT,"
+                    "sender_id TEXT, send_time INTEGER, content_type INTEGER,"
+                    "content BLOB, extra_content BLOB)"
+                )
+                img_content = b"\x00\x01" + jpg_md5.encode("ascii")
+                con.executemany(
+                    "INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)",
+                    [
+                        (1, "1001", "R:10000001", "20000001", ts0, 14, img_content, ""),
+                        (2, "1002", "R:10000002", "20000002", ts0 + 1, 14, img_content, ""),
+                    ],
+                )
+                con.commit()
+                con.close()
+
+                acc = WeComAccount(
+                    vid=vid,
+                    container=container,
+                    data_root=data_root,
+                    profile_id="A" * 32,
+                    profile_dir=profile_dir,
+                )
+                return acc, dec_dir, out_dir, os.path.join(out_dir, "archive.db"), img_file
+
+            acc1, dec1, out1, db1, src_img1 = _make_wecom_env("1688850000000101")
+            acc2, dec2, out2, db2, _src_img2 = _make_wecom_env("1688850000000102")
+
+            with wecom_builder.WeComBuilder(acc1, dec1, out1, db1) as b1:
+                b1.run()
+            with wecom_builder.WeComBuilder(acc2, dec2, out2, db2) as b2:
+                b2.run()
+
+            m1_files = [n for n in os.listdir(os.path.join(out1, "media")) if not n.startswith(".")]
+            m2_files = [n for n in os.listdir(os.path.join(out2, "media")) if not n.startswith(".")]
+            self.assertEqual(len(m1_files), 1)
+            self.assertEqual(len(m2_files), 1)
+            self.assertEqual(stat.S_IMODE(os.lstat(src_img1).st_mode), 0o644)
+            self.assertEqual(stat.S_IMODE(os.lstat(os.path.join(out1, "media", m1_files[0])).st_mode), 0o600)
+
+            # 3) 存量重复附件归并 + wecom:prof:* record 升级至 svr 后旧子媒体孤儿清理 + 零引用残留清理
+            media1 = os.path.join(out1, "media")
+            dup_jpg = os.path.join(media1, "zzz_dup_legacy.jpg")
+            Path(dup_jpg).write_bytes(jpg_bytes)
+            old_prof_sub_1 = os.path.join(media1, "old_prof_rec_sub_1.jpg")
+            old_prof_sub_2 = os.path.join(media1, "old_prof_rec_sub_2.jpg")
+            orphan_residual = os.path.join(media1, "stale_residual.bin")
+            Path(old_prof_sub_1).write_bytes(b"\xff\xd8\xff\xe0" + b"1" * 40)
+            Path(old_prof_sub_2).write_bytes(b"\xff\xd8\xff\xe0" + b"2" * 40)
+            Path(orphan_residual).write_bytes(b"LEFTOVER")
+            hidden_keep = os.path.join(media1, ".keep")
+            Path(hidden_keep).write_bytes(b"H")
+
+            con1 = sqlite3.connect(db1)
+            con1.execute(
+                "UPDATE messages SET media_path='media/zzz_dup_legacy.jpg' WHERE uid='wecom:R:10000002:svr:1002'"
+            )
+            con1.execute(
+                "UPDATE media SET out='media/zzz_dup_legacy.jpg' WHERE uid='wecom:R:10000002:svr:1002'"
+            )
+            # 构造场景 A：wecom:prof:* record 已被正式 svr record 覆盖（_heal_legacy_prof_duplicates）
+            prof_rec_json = json.dumps({
+                "title": "聊天记录",
+                "items": [{"kind": "image", "text": "[图片]", "media_path": "media/old_prof_rec_sub_1.jpg"}],
+            }, ensure_ascii=False)
+            svr_rec_json = json.dumps({
+                "title": "聊天记录",
+                "items": [{"kind": "image", "text": "[图片]", "media_path": f"media/{m1_files[0]}"}],
+            }, ensure_ascii=False)
+            con1.execute(
+                "INSERT INTO messages(uid,talker,talker_name,sender,sender_name,is_self,ts,local_type,"
+                "kind,text,url,quoted,media_path,media_kind,src_table,extra)"
+                " VALUES(?,?,?,?,?,0,?,4,'record','[聊天记录]','','','','','prof:T',?)",
+                ("wecom:prof:R:10000001:1", "R:10000001", "群1", "20000001", "U1", ts0 + 50, prof_rec_json),
+            )
+            con1.execute(
+                "INSERT INTO messages(uid,talker,talker_name,sender,sender_name,is_self,ts,local_type,"
+                "kind,text,url,quoted,media_path,media_kind,src_table,extra)"
+                " VALUES(?,?,?,?,?,0,?,4,'record','[聊天记录]','','','','','data:T',?)",
+                ("wecom:R:10000001:svr:1050", "R:10000001", "群1", "20000001", "U1", ts0 + 50, svr_rec_json),
+            )
+            con1.commit()
+            con1.close()
+
+            # 构造场景 B：_process_new_or_upgrade_row 将 wecom:prof:* record 升级为 svr（旧子媒体被弃用）
+            os.makedirs(os.path.join(dec1, "profile", "Messages1"), exist_ok=True)
+            pcon = sqlite3.connect(os.path.join(dec1, "profile", "Messages1", "Info.db"))
+            pcon.execute(
+                "CREATE TABLE MESSAGE("
+                "LID INTEGER, RID INTEGER, CONV_ID TEXT, SENDER_ID TEXT,"
+                "SEND_TIME INTEGER, CONTENT_TYPE INTEGER, CONTENT BLOB)"
+            )
+            pcon.execute(
+                "INSERT INTO MESSAGE VALUES(1, 0, 'R:10000001', '20000001', ?, 4, ?)",
+                (ts0 + 50, "[聊天记录]".encode("utf-8")),
+            )
+            pcon.commit()
+            pcon.close()
+
+            with wecom_builder.WeComBuilder(acc1, dec1, out1, db1) as b1_gc:
+                # 在 run() 前预置场景 B 的直接升级单测：验证 _process_new_or_upgrade_row 收集旧 record 子媒体
+                b1_gc.cur.execute(
+                    "INSERT INTO messages(uid,talker,talker_name,sender,sender_name,is_self,ts,local_type,"
+                    "kind,text,url,quoted,media_path,media_kind,src_table,extra)"
+                    " VALUES(?,?,?,?,?,0,?,4,'text','old_rec_upgrade','','','','','prof:T',?)",
+                    (
+                        "wecom:prof:R:10000001:9", "R:10000001", "群1", "20000001", "U1", ts0 + 60,
+                        json.dumps({
+                            "title": "聊天记录",
+                            "items": [{"kind": "image", "media_path": "media/old_prof_rec_sub_2.jpg"}],
+                        }),
+                    ),
+                )
+                fp_b = wecom_builder._msg_fingerprint("R:10000001", "20000001", ts0 + 60, "text", "old_rec_upgrade", "", "")
+                b1_gc._prof_uid_by_fp[fp_b].append("wecom:prof:R:10000001:9")
+                b1_gc._process_new_or_upgrade_row(
+                    "data", "message_table", "R:10000001", "群1", "20000001", ts0 + 60,
+                    0, "1060", "wecom:R:10000001:svr:1060", b"old_rec_upgrade", None,
+                    parsed_info={
+                        "kind": "text", "text": "old_rec_upgrade", "quoted": "", "url": "",
+                        "title": "", "media_items": [], "record": None,
+                    },
+                    parsed_fp=fp_b,
+                )
+                self.assertIn("media/old_prof_rec_sub_2.jpg", b1_gc._orphan_media_candidates)
+                b1_gc.con.commit()
+                b1_gc.run()
+
+            self.assertFalse(os.path.exists(dup_jpg))
+            self.assertFalse(os.path.exists(old_prof_sub_1))
+            self.assertFalse(os.path.exists(old_prof_sub_2))
+            self.assertFalse(os.path.exists(orphan_residual))
+            self.assertTrue(os.path.exists(hidden_keep))
+            self.assertTrue(os.path.exists(os.path.join(media1, m1_files[0])))
+
+            con1 = sqlite3.connect(db1)
+            self.assertEqual(
+                con1.execute(
+                    "SELECT media_path FROM messages WHERE uid='wecom:R:10000002:svr:1002'"
+                ).fetchone()[0],
+                f"media/{m1_files[0]}",
+            )
+            self.assertEqual(
+                con1.execute(
+                    "SELECT out FROM media WHERE uid='wecom:R:10000002:svr:1002'"
+                ).fetchone()[0],
+                f"media/{m1_files[0]}",
+            )
+            con1.close()

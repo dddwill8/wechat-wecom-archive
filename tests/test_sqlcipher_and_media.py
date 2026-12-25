@@ -2159,6 +2159,47 @@ class MediaTest(unittest.TestCase):
         k_zero = media._derive(0, "wxid_demo")
         self.assertEqual(k_zero.xor, 0)
 
+    def test_copy_media_clonefile_fallback_and_source_mode_preserved(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "src_video.mp4")
+            payload = b"APFS-CLONEFILE-TEST-PAYLOAD-" * 64
+            with open(src, "wb") as f:
+                f.write(payload)
+            os.chmod(src, 0o644)
+            src_st_before = os.stat(src)
+            out_dir = os.path.join(d, "media")
+            os.makedirs(out_dir, mode=0o700, exist_ok=True)
+
+            # 1) clonefile 成功路径（macOS 上走真实 clonefile，不进入 shutil.copyfileobj）
+            with mock.patch("wxarchive.media.shutil.copyfileobj", side_effect=AssertionError("should not stream copy")):
+                dst_cow = media.copy_media(src, out_dir, "cow.mp4")
+            self.assertTrue(os.path.isfile(dst_cow))
+            with open(dst_cow, "rb") as f:
+                self.assertEqual(f.read(), payload)
+            self.assertEqual(stat.S_IMODE(os.lstat(dst_cow).st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(os.lstat(src).st_mode), 0o644)
+            self.assertNotEqual(os.lstat(dst_cow).st_ino, src_st_before.st_ino)
+            self.assertEqual([n for n in os.listdir(out_dir) if n.startswith(".tmp_")], [])
+
+            # 2) clonefile 失败（EXDEV）自动无缝回退流式复制
+            with mock.patch("wxarchive.media._darwin_clonefile", return_value=errno.EXDEV) as m_cf:
+                dst_fb = media.copy_media(src, out_dir, "fb.mp4")
+            self.assertTrue(m_cf.called)
+            with open(dst_fb, "rb") as f:
+                self.assertEqual(f.read(), payload)
+            self.assertEqual(stat.S_IMODE(os.lstat(dst_fb).st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(os.lstat(src).st_mode), 0o644)
+
+            # 3) 目标是源文件的硬链接（st_nlink > 1）时断开硬链接新建独立 0o600 副本，绝不修改源权限
+            dst_hl = os.path.join(out_dir, "hl.mp4")
+            os.link(src, dst_hl)
+            self.assertEqual(os.lstat(dst_hl).st_ino, os.lstat(src).st_ino)
+            dst_hl_out = media.copy_media(src, out_dir, "hl.mp4")
+            self.assertEqual(dst_hl_out, dst_hl)
+            self.assertEqual(stat.S_IMODE(os.lstat(dst_hl_out).st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(os.lstat(src).st_mode), 0o644)
+            self.assertNotEqual(os.lstat(dst_hl_out).st_ino, os.lstat(src).st_ino)
+
 
 if __name__ == "__main__":
     unittest.main()

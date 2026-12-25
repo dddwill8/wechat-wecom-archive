@@ -2827,6 +2827,218 @@ class WechatArchiveTest(unittest.TestCase):
             self.assertEqual(misaligned, 0)
             con.close()
 
+    def test_single_account_media_dedup_legacy_merge_shared_heal_and_orphan_gc(self) -> None:
+        import json
+        import stat
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            ts0 = 1767225600
+            month = media_mod._month_dir(ts0)
+
+            png_shared = b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\x0dIHDR" + b"S" * 64 + b"\x00\x00\x00\x00IEND\xae\x42\x60\x82"
+            png_hd = b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\x0dIHDR" + b"H" * 160 + b"\x00\x00\x00\x00IEND\xae\x42\x60\x82"
+            vid_bytes = b"\x00\x00\x00\x18ftypmp42" + b"V" * 128
+            doc_bytes = b"%PDF-1.7\n" + b"D" * 128
+            img_md5 = "11112222333344445555666677778888"
+            vid_md5 = "9999aaaabbbbccccddddeeeeffff0000"
+
+            def _setup_acc(wxid: str, out_name: str):
+                acc_root = base / "xwechat_files" / wxid
+                dec_dir = base / f"dec_{out_name}"
+                out_dir = base / out_name
+                out_dir.mkdir(parents=True)
+                acc = Account(root=str(acc_root), container=tmp, wxid=wxid)
+                t1, t2 = "wxid_chat_a", "123456@chatroom"
+                tbl1, tbl2 = "Msg_" + acc.md5(t1), "Msg_" + acc.md5(t2)
+
+                _init_contact_db(
+                    dec_dir / "contact" / "contact.db",
+                    [(wxid, "", "Me"), (t1, "好友A", "A"), (t2, "转发群", "G")],
+                )
+                _init_session_db(dec_dir / "session" / "session.db", [t1, t2])
+
+                img_d1 = Path(acc.attach_dir) / acc.md5(t1) / month / "Img"
+                img_d2 = Path(acc.attach_dir) / acc.md5(t2) / month / "Img"
+                img_d1.mkdir(parents=True, exist_ok=True)
+                img_d2.mkdir(parents=True, exist_ok=True)
+                (img_d1 / f"{img_md5}.dat").write_bytes(png_shared)
+                (img_d2 / f"{img_md5}.dat").write_bytes(png_shared)
+
+                vid_dir = Path(acc.video_dir) / month
+                vid_dir.mkdir(parents=True, exist_ok=True)
+                vid_file = vid_dir / f"{vid_md5}.mp4"
+                vid_file.write_bytes(vid_bytes)
+                os.chmod(vid_file, 0o644)
+
+                file_dir = Path(acc.file_dir) / month
+                file_dir.mkdir(parents=True, exist_ok=True)
+                doc_file = file_dir / "shared.pdf"
+                doc_file.write_bytes(doc_bytes)
+                os.chmod(doc_file, 0o644)
+
+                img_xml = f'<msg><img md5="{img_md5}" /></msg>'
+                vid_xml = f'<msg><videomsg md5="{vid_md5}" /></msg>'
+                file_xml = "<msg><appmsg><type>6</type><title>shared.pdf</title></appmsg></msg>"
+                fwd_xml = (
+                    "<msg><appmsg><type>19</type><title>聊天记录</title>"
+                    "<recorditem><![CDATA[<recordinfo><datalist>"
+                    '<dataitem datatype="8"><datatitle>shared.pdf</datatitle>'
+                    "<datadesc>shared.pdf</datadesc></dataitem>"
+                    "</datalist></recordinfo>]]></recorditem>"
+                    "</appmsg></msg>"
+                )
+
+                _init_msg_db(
+                    dec_dir / "message" / "message_0.db",
+                    [(1, wxid), (2, t1)],
+                    tbl1,
+                    [
+                        (1, 10, 3, ts0, img_xml, b"", 0, 2),
+                        (2, 11, 43, ts0 + 1, vid_xml, b"", 0, 2),
+                        (3, 12, 49, ts0 + 2, file_xml, b"", 0, 2),
+                    ],
+                )
+                con = sqlite3.connect(str(dec_dir / "message" / "message_0.db"))
+                con.execute(
+                    f"CREATE TABLE [{tbl2}]("
+                    "local_id INTEGER, server_id INTEGER, local_type INTEGER,"
+                    "create_time INTEGER, message_content BLOB, packed_info_data BLOB,"
+                    "WCDB_CT_message_content INTEGER, real_sender_id INTEGER)"
+                )
+                con.executemany(
+                    f"INSERT INTO [{tbl2}] VALUES(?,?,?,?,?,?,?,?)",
+                    [
+                        (1, 20, 3, ts0 + 3, img_xml, b"", 0, 2),
+                        (2, 21, 43, ts0 + 4, vid_xml, b"", 0, 2),
+                        (3, 22, 49, ts0 + 5, file_xml, b"", 0, 2),
+                        (4, 23, 49, ts0 + 6, fwd_xml, b"", 0, 2),
+                    ],
+                )
+                con.commit()
+                con.close()
+                return acc, dec_dir, out_dir, tbl1, tbl2, t1, t2, vid_file, doc_file
+
+            # 1) 跨会话与合并转发去重仅存 1 份，且双账号目录严格隔离
+            acc_a, dec_a, out_a, tbl1_a, tbl2_a, t1_a, t2_a, vid_a, doc_a = _setup_acc("wxid_acc_a", "out_a")
+            acc_b, dec_b, out_b, _tbl1_b, _tbl2_b, _t1_b, _t2_b, _vid_b, _doc_b = _setup_acc("wxid_acc_b", "out_b")
+
+            db_a = out_a / "archive.db"
+            db_b = out_b / "archive.db"
+            with Builder(acc_a, str(dec_a), str(out_a), str(db_a)) as ba:
+                ba.run(verbose=False)
+            with Builder(acc_b, str(dec_b), str(out_b), str(db_b)) as bb:
+                bb.run(verbose=False)
+
+            files_a = sorted(p.name for p in (out_a / "media").iterdir() if not p.name.startswith("."))
+            files_b = sorted(p.name for p in (out_b / "media").iterdir() if not p.name.startswith("."))
+            self.assertEqual(len(files_a), 3)  # 1 png + 1 mp4 + 1 pdf
+            self.assertEqual(len(files_b), 3)
+            for p in (out_a / "media").iterdir():
+                if p.is_file():
+                    self.assertEqual(stat.S_IMODE(os.lstat(str(p)).st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(os.lstat(str(vid_a)).st_mode), 0o644)
+            self.assertEqual(stat.S_IMODE(os.lstat(str(doc_a)).st_mode), 0o644)
+
+            con_a = sqlite3.connect(str(db_a))
+            mpaths_a = {
+                uid: mp for uid, mp in con_a.execute("SELECT uid, media_path FROM messages")
+            }
+            self.assertEqual(mpaths_a[f"{tbl1_a}:1"], mpaths_a[f"{tbl2_a}:1"])
+            self.assertEqual(mpaths_a[f"{tbl1_a}:2"], mpaths_a[f"{tbl2_a}:2"])
+            self.assertEqual(mpaths_a[f"{tbl1_a}:3"], mpaths_a[f"{tbl2_a}:3"])
+            rec_extra = json.loads(
+                con_a.execute("SELECT extra FROM messages WHERE uid=?", (f"{tbl2_a}:4",)).fetchone()[0]
+            )
+            self.assertEqual(rec_extra["items"][0]["media_path"], mpaths_a[f"{tbl1_a}:3"])
+            con_a.close()
+
+            # 2) 存量多份重复附件 + 零引用残留文件（及保留隐藏文件与软链）在下次 run() 后自动归并回收
+            media_a = out_a / "media"
+            dup_png = media_a / "zzz_legacy_dup.png"
+            dup_png.write_bytes(png_shared)
+            dup_rec_pdf = media_a / "zzz_legacy_rec_dup.pdf"
+            dup_rec_pdf.write_bytes(doc_bytes)
+            orphan_file = media_a / "stale_orphan.dat"
+            orphan_file.write_bytes(b"ORPHAN-DATA")
+            hidden_keep = media_a / ".keep_hidden"
+            hidden_keep.write_bytes(b"KEEP")
+            outside_target = base / "outside_keep.txt"
+            outside_target.write_text("KEEP_LINK_TARGET", encoding="utf-8")
+            sym_keep = media_a / "sym_keep.txt"
+            os.symlink(str(outside_target), str(sym_keep))
+
+            con_a = sqlite3.connect(str(db_a))
+            con_a.execute(
+                "UPDATE messages SET media_path='media/zzz_legacy_dup.png' WHERE uid=?",
+                (f"{tbl2_a}:1",),
+            )
+            con_a.execute(
+                "UPDATE media SET out='media/zzz_legacy_dup.png' WHERE uid=?",
+                (f"{tbl2_a}:1",),
+            )
+            rec_extra["items"][0]["media_path"] = "media/zzz_legacy_rec_dup.pdf"
+            con_a.execute(
+                "UPDATE messages SET extra=? WHERE uid=?",
+                (json.dumps(rec_extra, ensure_ascii=False), f"{tbl2_a}:4"),
+            )
+            con_a.commit()
+            con_a.close()
+
+            with Builder(acc_a, str(dec_a), str(out_a), str(db_a)) as ba2:
+                ba2.run(verbose=False)
+
+            self.assertFalse(dup_png.exists())
+            self.assertFalse(dup_rec_pdf.exists())
+            self.assertFalse(orphan_file.exists())
+            self.assertTrue(hidden_keep.exists())
+            self.assertTrue(sym_keep.is_symlink())
+            self.assertTrue(outside_target.exists())
+
+            con_a = sqlite3.connect(str(db_a))
+            canon_img = con_a.execute(
+                "SELECT media_path FROM messages WHERE uid=?", (f"{tbl1_a}:1",)
+            ).fetchone()[0]
+            self.assertEqual(
+                con_a.execute("SELECT media_path FROM messages WHERE uid=?", (f"{tbl2_a}:1",)).fetchone()[0],
+                canon_img,
+            )
+            self.assertEqual(
+                con_a.execute("SELECT out FROM media WHERE uid=?", (f"{tbl2_a}:1",)).fetchone()[0],
+                canon_img,
+            )
+            rec_after = json.loads(
+                con_a.execute("SELECT extra FROM messages WHERE uid=?", (f"{tbl2_a}:4",)).fetchone()[0]
+            )
+            canon_pdf = con_a.execute(
+                "SELECT media_path FROM messages WHERE uid=?", (f"{tbl1_a}:3",)
+            ).fetchone()[0]
+            self.assertEqual(rec_after["items"][0]["media_path"], canon_pdf)
+            con_a.close()
+
+            # 3) 多消息共享同一媒体文件时，仅单条自愈升级为高清图不误删共享文件
+            img_d1 = Path(acc_a.attach_dir) / acc_a.md5(t1_a) / month / "Img"
+            (img_d1 / f"{img_md5}_h.dat").write_bytes(png_hd)
+            with Builder(acc_a, str(dec_a), str(out_a), str(db_a)) as ba3:
+                ba3.run(verbose=False)
+
+            self.assertTrue((out_a / canon_img).is_file())
+            con_a = sqlite3.connect(str(db_a))
+            p_after_1 = con_a.execute(
+                "SELECT media_path FROM messages WHERE uid=?", (f"{tbl1_a}:1",)
+            ).fetchone()[0]
+            p_after_2 = con_a.execute(
+                "SELECT media_path FROM messages WHERE uid=?", (f"{tbl2_a}:1",)
+            ).fetchone()[0]
+            con_a.close()
+            self.assertNotEqual(p_after_1, canon_img)
+            self.assertEqual(p_after_2, canon_img)
+            self.assertTrue((out_a / p_after_1).is_file())
+            self.assertTrue((out_a / p_after_2).is_file())
+            self.assertEqual((out_a / p_after_1).read_bytes(), png_hd)
+            self.assertEqual((out_a / p_after_2).read_bytes(), png_shared)
+
 
 if __name__ == "__main__":
     unittest.main()

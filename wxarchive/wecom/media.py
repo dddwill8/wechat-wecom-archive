@@ -21,7 +21,7 @@ import stat
 import tempfile
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from wxarchive.media import _is_safe_regular_file
+from wxarchive.media import _is_safe_regular_file, _try_clonefile_atomic
 
 _HEX32_RE = re.compile(r"([0-9a-fA-F]{32})")
 _HEX32_FULL_RE = re.compile(r"\A[0-9a-fA-F]{32}\Z")
@@ -283,15 +283,14 @@ def copy_media_file(src: str, media_dir: str, out_name: str) -> str:
 
         if dst_st is not None and stat.S_ISREG(dst_st.st_mode):
             if os.path.samestat(src_st, dst_st):
-                try:
-                    os.fchmod(src_fd, 0o600)
-                except OSError:
+                if dst_st.st_nlink == 1:
                     try:
                         os.chmod(dst, 0o600)
                     except OSError:
                         pass
-                return dst
-            if dst_st.st_size == src_st.st_size and _fd_equals_file(src_fd, dst, src_st.st_size):
+                    return dst
+                # 硬链接指向源端时绝不 chmod，转为独立写时复制/流式拷贝断开硬链接
+            elif dst_st.st_size == src_st.st_size and _fd_equals_file(src_fd, dst, src_st.st_size):
                 try:
                     os.chmod(dst, 0o600)
                 except OSError:
@@ -299,6 +298,9 @@ def copy_media_file(src: str, media_dir: str, out_name: str) -> str:
                 return dst
 
         os.makedirs(media_dir, mode=0o700, exist_ok=True)
+        if _try_clonefile_atomic(src, media_dir, dst, src_st):
+            return dst
+
         os.lseek(src_fd, 0, os.SEEK_SET)
         tmp_fd, tmp_path = tempfile.mkstemp(prefix=".tmp_", dir=media_dir)
         try:

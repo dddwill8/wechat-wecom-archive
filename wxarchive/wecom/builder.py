@@ -625,6 +625,7 @@ class WeComBuilder:
             self._claimed_legacy_uids: Set[str] = set()
 
             self.media_index = wecom_media.WeComMediaIndex(account, decrypted_dir=decrypted_dir)
+            self._media_dedup = archive_mod._AccountMediaDedupIndex(self.out_dir)
             self.max_media_bytes = max_media_mb * 1024 * 1024
             self.stats = {
                 "new": 0, "upgraded": 0, "dup": 0,
@@ -1157,12 +1158,22 @@ class WeComBuilder:
             return "", ""
         if req_kind == "voice" and out_ext not in _PLAYABLE_AUDIO_EXTS:
             return "", ""
+        dig = archive_mod._sha256_regular_file(src)
+        if dig is not None:
+            reused = self._media_dedup.find_existing(dig[0], dig[1], out_ext)
+            if reused:
+                return reused, src
         try:
             dst = wecom_media.copy_media_file(src, self.media_dir, out_name)
         except (OSError, ValueError) as exc:
             self._warn("复制企业微信媒体失败 (%s -> %s): %s" % (src, out_name, exc))
             return "", ""
-        return os.path.relpath(dst, self.out_dir), src
+        rel_p = os.path.relpath(dst, self.out_dir)
+        if dig is not None:
+            self._media_dedup.register(rel_p, size=dig[0], sha256=dig[1])
+        else:
+            self._media_dedup.register(rel_p)
+        return rel_p, src
 
     def _save_media_meta(
         self,
@@ -1509,13 +1520,25 @@ class WeComBuilder:
                         self._orphan_media_candidates.add(old_mp)
                 elif media_path and old_mp and old_mp != media_path:
                     self._orphan_media_candidates.add(old_mp)
-                if info["kind"] == "record" and isinstance(info.get("record"), dict) and old_row[2]:
+                old_rec_paths: Set[str] = set()
+                old_rec = None
+                if old_row[2]:
                     try:
-                        old_rec = json.loads(old_row[2])
+                        parsed_old = json.loads(old_row[2])
+                        if isinstance(parsed_old, dict):
+                            old_rec = parsed_old
+                            self._collect_record_media_paths(old_rec, old_rec_paths)
                     except (TypeError, ValueError, RecursionError):
                         old_rec = None
-                    if isinstance(old_rec, dict) and self._merge_record_media(info["record"], old_rec):
+                if info["kind"] == "record" and isinstance(info.get("record"), dict):
+                    if old_rec is not None and self._merge_record_media(info["record"], old_rec):
                         extra_json = json.dumps(info["record"], ensure_ascii=False)
+                    new_rec_paths: Set[str] = set()
+                    self._collect_record_media_paths(info["record"], new_rec_paths)
+                    for rp in old_rec_paths - new_rec_paths:
+                        self._orphan_media_candidates.add(rp)
+                elif old_rec_paths:
+                    self._orphan_media_candidates.update(old_rec_paths)
 
         media_kind = info["kind"] if (media_path or is_required_media) else ""
         fts_text = (info["text"] or "") + ("\n" + info["quoted"] if info.get("quoted") else "")
@@ -2421,42 +2444,10 @@ class WeComBuilder:
                 self._collect_record_media_paths(it["record"], out, depth + 1, max_depth=max_depth, _seen=next_seen)
 
     def _cleanup_orphan_media(self) -> None:
-        """在事务 commit() 成功后，安全删除引用计数归零且位于 out_dir/media/ 内的非软链常规孤儿文件。"""
-        if not self._orphan_media_candidates:
-            return
-        referenced: Set[str] = set()
-        for mp, extra in self.cur.execute(
-            "SELECT media_path, extra FROM messages"
-            " WHERE (media_path IS NOT NULL AND media_path != '')"
-            " OR (kind='record' AND extra IS NOT NULL AND extra != '')"
-        ):
-            mp_s = str(mp or "").strip()
-            if mp_s:
-                referenced.add(mp_s)
-            if extra:
-                try:
-                    rec = json.loads(extra)
-                except (TypeError, ValueError, RecursionError):
-                    rec = None
-                if isinstance(rec, dict):
-                    self._collect_record_media_paths(rec, referenced)
-        for (out_p,) in self.cur.execute("SELECT out FROM media WHERE out IS NOT NULL AND out != ''"):
-            op_s = str(out_p or "").strip()
-            if op_s:
-                referenced.add(op_s)
-
-        for rel_p in sorted(self._orphan_media_candidates):
-            if rel_p in referenced:
-                continue
-            if not self._is_safe_archive_media(rel_p):
-                continue
-            abs_p = os.path.join(self.out_dir, rel_p)
-            try:
-                st = os.lstat(abs_p)
-                if stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(st.st_mode):
-                    os.unlink(abs_p)
-            except OSError:
-                continue
+        """在事务 commit() 成功后，按全表活跃引用及物理 (st_dev, st_ino) 核验清理孤儿及零引用残留。"""
+        archive_mod._cleanup_orphan_and_unreferenced_media(
+            self.cur, self.out_dir, self._orphan_media_candidates
+        )
         self._orphan_media_candidates.clear()
 
     def _record_media_status(self, uid: str, info: Dict[str, Any],
@@ -2571,18 +2562,37 @@ class WeComBuilder:
                         " VALUES(?,?,?,?,?,?,?,?)",
                         (s_uid, s_uid, kind, m_name, m_src, p_mpath, m_size, "ok"),
                     )
-                if kind == "record" and p_extra and s_extra:
+                elif p_mpath and p_mpath != s_mpath:
+                    self._orphan_media_candidates.add(p_mpath)
+                p_rec_paths: Set[str] = set()
+                p_rec = None
+                if p_extra:
                     try:
-                        p_rec = json.loads(p_extra)
+                        parsed_p = json.loads(p_extra)
+                        if isinstance(parsed_p, dict):
+                            p_rec = parsed_p
+                            self._collect_record_media_paths(p_rec, p_rec_paths)
+                    except (TypeError, ValueError, RecursionError):
+                        p_rec = None
+                if kind == "record" and p_rec is not None and s_extra:
+                    try:
                         s_rec = json.loads(s_extra)
                     except (TypeError, ValueError, RecursionError):
-                        p_rec, s_rec = None, None
-                    if isinstance(p_rec, dict) and isinstance(s_rec, dict):
+                        s_rec = None
+                    if isinstance(s_rec, dict):
                         if self._merge_record_media(s_rec, p_rec):
                             self.cur.execute(
                                 "UPDATE messages SET extra=? WHERE uid=?",
                                 (json.dumps(s_rec, ensure_ascii=False), s_uid),
                             )
+                        s_rec_paths: Set[str] = set()
+                        self._collect_record_media_paths(s_rec, s_rec_paths)
+                        for rp in p_rec_paths - s_rec_paths:
+                            self._orphan_media_candidates.add(rp)
+                    elif p_rec_paths:
+                        self._orphan_media_candidates.update(p_rec_paths)
+                elif p_rec_paths:
+                    self._orphan_media_candidates.update(p_rec_paths)
                 self.cur.execute("DELETE FROM messages WHERE rowid=?", (int(p_rowid),))
                 self.cur.execute("DELETE FROM media WHERE uid=? OR id=?", (p_uid, p_uid))
                 self._delete_fts_row(int(p_rowid), str(p_uid))
@@ -2918,6 +2928,7 @@ class WeComBuilder:
             self.load_sessions()
             self.load_voice_records()
             archive_mod.ensure_fts_aligned(self.cur)
+            self._media_dedup.reset_and_preload(archive_mod._collect_db_referenced_media(self.cur))
             hints = self.account.conv_name_hints()
 
             # 先入主库 data/message.db，再用 profile/Messages1/Info.db 补齐最新未落主库的消息
@@ -2926,6 +2937,10 @@ class WeComBuilder:
 
             self._heal_legacy_prof_duplicates()
             self._heal_orphan_db_states()
+            for dup_rel, _dup_key in archive_mod._dedup_archive_db_media(
+                self.cur, self.out_dir, self._media_dedup
+            ):
+                self._orphan_media_candidates.add(dup_rel)
             self._sync_talker_names()
             self._rebuild_sessions()
             self.cur.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('platform', 'wecom')")
