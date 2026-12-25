@@ -360,6 +360,41 @@ def _collect_db_referenced_media(cur: sqlite3.Cursor) -> Set[str]:
     return refs
 
 
+def _truncate_stem_utf8(stem: str, max_bytes: int) -> str:
+    if max_bytes <= 0:
+        return ""
+    raw = stem.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return stem
+    return raw[:max_bytes].decode("utf-8", "ignore")
+
+
+def _resolve_non_colliding_media_name(
+    media_dir: str,
+    name: str,
+    sha256: str = "",
+    avoid_fn=None,
+) -> str:
+    """若目标文件已存在（或命中 avoid_fn），追加短内容哈希后缀（冲突递增）避免原地覆写。"""
+    if not name or "\x00" in name or "/" in name or "\\" in name or name in (".", ".."):
+        return name
+    base_abs = os.path.join(media_dir, name)
+    if not os.path.lexists(base_abs) and (avoid_fn is None or not avoid_fn(base_abs)):
+        return name
+    base_stem, base_ext = os.path.splitext(name)
+    suffix = (sha256 or "new")[:8].lower()
+    ext_bytes = len(base_ext.encode("utf-8"))
+    idx = 1
+    while True:
+        tag = ("_%s" % suffix) if idx == 1 else ("_%s_%d" % (suffix, idx))
+        max_stem_bytes = max(8, 240 - ext_bytes - len(tag.encode("utf-8")))
+        cand = "%s%s%s" % (_truncate_stem_utf8(base_stem, max_stem_bytes), tag, base_ext)
+        cand_abs = os.path.join(media_dir, cand)
+        if not os.path.lexists(cand_abs) and (avoid_fn is None or not avoid_fn(cand_abs)):
+            return cand
+        idx += 1
+
+
 class _AccountMediaDedupIndex:
     """单账号 out_dir/media/ 内基于 (file_size, sha256, normalized_ext) 的惰性内容去重索引。"""
 
@@ -367,10 +402,47 @@ class _AccountMediaDedupIndex:
         self.out_dir = out_dir
         self.media_dir = os.path.join(out_dir, "media")
         self._canonical: Dict[Tuple[int, str, str], str] = {}
+        self._canonical_keys_by_rel: Dict[str, Set[Tuple[int, str, str]]] = {}
         self._pending_by_size_ext: Dict[Tuple[int, str], List[str]] = {}
         self._seen_rels: Set[str] = set()
-        self._digest_by_rel: Dict[str, Tuple[int, str, str]] = {}
-        self._digest_by_ino: Dict[Tuple[int, int], Tuple[int, str]] = {}
+        self._digest_by_rel: Dict[str, Tuple[Tuple[int, int, int, int], Tuple[int, str, str]]] = {}
+        self._digest_by_ino: Dict[Tuple[int, int], Tuple[Tuple[int, int], str]] = {}
+
+    def _set_canonical(self, key: Tuple[int, str, str], rel_path: str) -> None:
+        old_rel = self._canonical.get(key)
+        if old_rel is not None and old_rel != rel_path:
+            old_keys = self._canonical_keys_by_rel.get(old_rel)
+            if old_keys is not None:
+                old_keys.discard(key)
+                if not old_keys:
+                    self._canonical_keys_by_rel.pop(old_rel, None)
+        self._canonical[key] = rel_path
+        self._canonical_keys_by_rel.setdefault(rel_path, set()).add(key)
+
+    def _pop_canonical(self, key: Tuple[int, str, str]) -> Optional[str]:
+        old_rel = self._canonical.pop(key, None)
+        if old_rel is not None:
+            old_keys = self._canonical_keys_by_rel.get(old_rel)
+            if old_keys is not None:
+                old_keys.discard(key)
+                if not old_keys:
+                    self._canonical_keys_by_rel.pop(old_rel, None)
+        return old_rel
+
+    def _evict_rel_from_canonical(
+        self, rel_path: str, keep_key: Optional[Tuple[int, str, str]] = None,
+    ) -> None:
+        keys = self._canonical_keys_by_rel.get(rel_path)
+        if not keys:
+            return
+        for k in list(keys):
+            if keep_key is not None and k == keep_key:
+                continue
+            if self._canonical.get(k) == rel_path:
+                self._canonical.pop(k, None)
+            keys.discard(k)
+        if not keys:
+            self._canonical_keys_by_rel.pop(rel_path, None)
 
     def _is_healthy_rel(self, rel_path: str) -> bool:
         if not _is_dedup_candidate_rel(rel_path, self.out_dir):
@@ -383,36 +455,44 @@ class _AccountMediaDedupIndex:
             return False
 
     def _digest_for_rel(self, rel_path: str) -> Optional[Tuple[int, str, str]]:
-        if not self._is_healthy_rel(rel_path):
+        if not _is_dedup_candidate_rel(rel_path, self.out_dir):
             self._digest_by_rel.pop(rel_path, None)
+            self._evict_rel_from_canonical(rel_path)
             return None
         abs_p = os.path.join(self.out_dir, rel_path)
         try:
             st = os.lstat(abs_p)
         except OSError:
             self._digest_by_rel.pop(rel_path, None)
+            self._evict_rel_from_canonical(rel_path)
             return None
         if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
             self._digest_by_rel.pop(rel_path, None)
+            self._evict_rel_from_canonical(rel_path)
             return None
         ext = _normalize_media_ext(rel_path)
+        st_meta = (st.st_dev, st.st_ino, int(st.st_size), int(st.st_mtime_ns))
         cached = self._digest_by_rel.get(rel_path)
-        if cached is not None and cached[0] == int(st.st_size) and cached[2] == ext:
-            return cached
+        if cached is not None and cached[0] == st_meta and cached[1][2] == ext:
+            return cached[1]
         ino_key = (st.st_dev, st.st_ino)
+        ino_meta = (int(st.st_size), int(st.st_mtime_ns))
         cached_ino = self._digest_by_ino.get(ino_key)
-        if cached_ino is not None and cached_ino[0] == int(st.st_size):
-            sig = (cached_ino[0], cached_ino[1], ext)
-            self._digest_by_rel[rel_path] = sig
+        if cached_ino is not None and cached_ino[0] == ino_meta:
+            sig = (cached_ino[0][0], cached_ino[1], ext)
+            self._evict_rel_from_canonical(rel_path, keep_key=sig)
+            self._digest_by_rel[rel_path] = (st_meta, sig)
             return sig
         dig = _sha256_regular_file(abs_p)
         if dig is None:
             self._digest_by_rel.pop(rel_path, None)
+            self._evict_rel_from_canonical(rel_path)
             return None
         sz, sha = dig
         sig = (sz, sha, ext)
-        self._digest_by_rel[rel_path] = sig
-        self._digest_by_ino[ino_key] = (sz, sha)
+        self._evict_rel_from_canonical(rel_path, keep_key=sig)
+        self._digest_by_rel[rel_path] = (st_meta, sig)
+        self._digest_by_ino[ino_key] = (ino_meta, sha)
         return sig
 
     def register_lazy(self, rel_path: str) -> None:
@@ -433,6 +513,7 @@ class _AccountMediaDedupIndex:
 
     def reset_and_preload(self, referenced_rels: Set[str]) -> None:
         self._canonical.clear()
+        self._canonical_keys_by_rel.clear()
         self._pending_by_size_ext.clear()
         self._seen_rels.clear()
         self._digest_by_rel.clear()
@@ -461,9 +542,9 @@ class _AccountMediaDedupIndex:
         key = (int(size), sha256, norm_ext)
         canon = self._canonical.get(key)
         if canon is not None:
-            if self._is_healthy_rel(canon):
+            if self._digest_for_rel(canon) == key:
                 return canon
-            self._canonical.pop(key, None)
+            self._pop_canonical(key)
 
         bucket = self._pending_by_size_ext.get((int(size), norm_ext))
         if not bucket:
@@ -472,39 +553,67 @@ class _AccountMediaDedupIndex:
             sig = self._digest_for_rel(cand_rel)
             if sig is None:
                 continue
+            if (sig[0], sig[2]) != (int(size), norm_ext):
+                continue
             existing_canon = self._canonical.get(sig)
-            if existing_canon is None or not self._is_healthy_rel(existing_canon):
-                self._canonical[sig] = cand_rel
+            if existing_canon is None or (
+                existing_canon != cand_rel and self._digest_for_rel(existing_canon) != sig
+            ):
+                self._set_canonical(sig, cand_rel)
             if sig == key:
                 return self._canonical[key]
         return None
 
     def register(self, rel_path: str, size: int = 0, sha256: str = "") -> Optional[str]:
         if not _is_dedup_candidate_rel(rel_path, self.out_dir):
+            self._digest_by_rel.pop(rel_path, None)
+            self._evict_rel_from_canonical(rel_path)
             return None
         abs_p = os.path.join(self.out_dir, rel_path)
         try:
             st = os.lstat(abs_p)
         except OSError:
+            self._digest_by_rel.pop(rel_path, None)
+            self._evict_rel_from_canonical(rel_path)
             return None
         if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+            self._digest_by_rel.pop(rel_path, None)
+            self._evict_rel_from_canonical(rel_path)
             return None
         ext = _normalize_media_ext(rel_path)
-        if size <= 0 or not sha256:
+        if size <= 0 or not sha256 or int(size) != int(st.st_size):
             dig = _sha256_regular_file(abs_p)
             if dig is None:
+                self._digest_by_rel.pop(rel_path, None)
+                self._evict_rel_from_canonical(rel_path)
                 return None
             size, sha256 = dig
         key = (int(size), sha256, ext)
-        self._digest_by_rel[rel_path] = key
-        self._digest_by_ino[(st.st_dev, st.st_ino)] = (int(size), sha256)
+        st_meta = (st.st_dev, st.st_ino, int(st.st_size), int(st.st_mtime_ns))
+        ino_meta = (int(st.st_size), int(st.st_mtime_ns))
+
+        # 主动驱逐该 rel_path 在 _canonical 与旧 _pending_by_size_ext 中的过期映射
+        self._evict_rel_from_canonical(rel_path, keep_key=key)
+        prev = self._digest_by_rel.get(rel_path)
+        if prev is not None and prev[1] != key:
+            old_bkey = (prev[1][0], prev[1][2])
+            new_bkey = (int(size), ext)
+            if old_bkey != new_bkey:
+                old_bucket = self._pending_by_size_ext.get(old_bkey)
+                if old_bucket and rel_path in old_bucket:
+                    old_bucket.remove(rel_path)
+                    if not old_bucket:
+                        self._pending_by_size_ext.pop(old_bkey, None)
+
+        self._digest_by_rel[rel_path] = (st_meta, key)
+        self._digest_by_ino[(st.st_dev, st.st_ino)] = (ino_meta, sha256)
         self._seen_rels.add(rel_path)
         bucket = self._pending_by_size_ext.setdefault((int(size), ext), [])
         if rel_path not in bucket:
             bucket.append(rel_path)
         canon = self._canonical.get(key)
-        if canon is None or not self._is_healthy_rel(canon):
-            self._canonical[key] = rel_path
+        if canon is None or canon == rel_path or self._digest_for_rel(canon) != key:
+            self._set_canonical(key, rel_path)
             return rel_path
         return canon
 
@@ -537,7 +646,7 @@ class _AccountMediaDedupIndex:
                 if len(group) < 2:
                     continue
                 canon = sorted(group)[0]
-                self._canonical[(sz, sha, ext)] = canon
+                self._set_canonical((sz, sha, ext), canon)
                 for dup_rel in group:
                     if dup_rel != canon:
                         remap[dup_rel] = canon
@@ -1035,18 +1144,14 @@ class Builder:
                 except OSError:
                     pass
 
-        def _resolve_non_colliding_dst(final_out: str, suffix: str) -> str:
-            if avoid_overwrite_fn is None or not os.path.lexists(final_out):
-                return final_out
-            if not avoid_overwrite_fn(final_out):
-                return final_out
-            base_stem, base_ext = os.path.splitext(os.path.basename(final_out))
-            cand = os.path.join(self.media_dir, "%s_%s%s" % (base_stem, suffix, base_ext))
-            idx = 2
-            while os.path.lexists(cand) and avoid_overwrite_fn(cand):
-                cand = os.path.join(self.media_dir, "%s_%s_%d%s" % (base_stem, suffix, idx, base_ext))
-                idx += 1
-            return cand
+        def _resolve_non_colliding_dst(final_out: str, sha256: str) -> str:
+            new_name = _resolve_non_colliding_media_name(
+                self.media_dir,
+                os.path.basename(final_out),
+                sha256=sha256,
+                avoid_fn=avoid_overwrite_fn,
+            )
+            return os.path.join(self.media_dir, new_name)
 
         def _publish_or_reuse(tmp_out: str, final_out: str, ext: str) -> Optional[str]:
             dig = _sha256_regular_file(tmp_out)
@@ -1056,7 +1161,7 @@ class Builder:
                 if reused:
                     _rm(tmp_out)
                     return reused
-                target = _resolve_non_colliding_dst(final_out, sha[:8])
+                target = _resolve_non_colliding_dst(final_out, sha)
                 try:
                     os.replace(tmp_out, target)
                 except (OSError, ValueError):
@@ -1147,16 +1252,19 @@ class Builder:
         )
 
     def _copy_or_reuse_media(self, src: str, name: str) -> Optional[str]:
-        """先按单账号内容哈希索引查重复用；未命中时原子克隆/拷贝并登记索引。"""
+        """先按单账号内容哈希索引查重复用；未命中时防覆写另存并原子克隆/拷贝登记索引。"""
         ext = _normalize_media_ext(name)
         dig = _sha256_regular_file(src)
+        sha_hint = ""
         if dig is not None:
             sz, sha = dig
+            sha_hint = sha
             reused = self._media_dedup.find_existing(sz, sha, ext)
             if reused:
                 return reused
+        safe_name = _resolve_non_colliding_media_name(self.media_dir, name, sha256=sha_hint)
         try:
-            dst = media_mod.copy_media(src, self.media_dir, name)
+            dst = media_mod.copy_media(src, self.media_dir, safe_name)
         except (OSError, ValueError):
             return None
         rel = os.path.relpath(dst, self.out_dir)

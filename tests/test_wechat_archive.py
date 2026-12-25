@@ -1585,10 +1585,18 @@ class WechatArchiveTest(unittest.TestCase):
             self.assertTrue(equiv_file.is_file())
             # 3) 先归零后复活引用的文件未被误删
             self.assertTrue(revive_file.is_file())
-            # 4) 同名 os.replace 升级换 inode 后新图完好保留且 inode 已更新
-            self.assertTrue(same_name_target.is_file())
-            self.assertEqual(same_name_target.read_bytes(), new_same_png)
-            self.assertNotEqual(os.lstat(str(same_name_target)).st_ino, old_same_ino)
+            # 4) 同名升级遵循防原地覆写保护：新图写入带哈希后缀的新路径，旧目标文件在 commit 后清理
+            self.assertFalse(same_name_target.exists())
+            con_chk = sqlite3.connect(str(archive_db))
+            new_same_rel = con_chk.execute(
+                "SELECT media_path FROM messages WHERE uid=?", (f"{tbl}:5",)
+            ).fetchone()[0]
+            con_chk.close()
+            self.assertNotEqual(new_same_rel, f"media/{same_name_target.name}")
+            new_same_path = out_dir / new_same_rel
+            self.assertTrue(new_same_path.is_file())
+            self.assertEqual(new_same_path.read_bytes(), new_same_png)
+            self.assertNotEqual(os.lstat(str(new_same_path)).st_ino, old_same_ino)
 
     def test_builder_sql_injection_table_filter_ro_uri_and_jsonl_limit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -3038,6 +3046,134 @@ class WechatArchiveTest(unittest.TestCase):
             self.assertTrue((out_a / p_after_2).is_file())
             self.assertEqual((out_a / p_after_1).read_bytes(), png_hd)
             self.assertEqual((out_a / p_after_2).read_bytes(), png_shared)
+
+    def test_dedup_index_invalidation_and_non_overwrite_guards(self) -> None:
+        import hashlib
+        import json
+        import time
+        from unittest import mock
+        from wxarchive.archive import _AccountMediaDedupIndex
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            out_dir = base / "out"
+            media_dir = out_dir / "media"
+            media_dir.mkdir(parents=True)
+
+            # BLOCKER-01 A: register() 原地覆写（同大小同 inode）后立即驱逐旧 _canonical 映射
+            data_old = b"\x89PNG\r\n\x1a\n" + b"A" * 64
+            data_new = b"\x89PNG\r\n\x1a\n" + b"B" * 64
+            self.assertEqual(len(data_old), len(data_new))
+            sha_old = hashlib.sha256(data_old).hexdigest()
+            sha_new = hashlib.sha256(data_new).hexdigest()
+
+            fa = media_dir / "a.png"
+            fa.write_bytes(data_old)
+            idx = _AccountMediaDedupIndex(str(out_dir))
+            idx.register_lazy("media/a.png")
+            self.assertEqual(idx.find_existing(len(data_old), sha_old, ".png"), "media/a.png")
+
+            # 同大小原地覆写（保持 inode）并显式 register 新内容
+            with open(str(fa), "r+b") as f:
+                f.seek(0)
+                f.write(data_new)
+                f.truncate(len(data_new))
+            idx.register("media/a.png", size=len(data_new), sha256=sha_new)
+            self.assertIsNone(idx.find_existing(len(data_old), sha_old, ".png"))
+            self.assertEqual(idx.find_existing(len(data_new), sha_new, ".png"), "media/a.png")
+
+            # BLOCKER-01 B: 外部原地覆写（未调用 register()）命中 _canonical 时重新核验并回退扫描
+            fb = media_dir / "b.png"
+            fc = media_dir / "c.png"
+            fb.write_bytes(data_old)
+            fc.write_bytes(data_old)
+            idx2 = _AccountMediaDedupIndex(str(out_dir))
+            idx2.register_lazy("media/b.png")
+            idx2.register_lazy("media/c.png")
+            self.assertEqual(idx2.find_existing(len(data_old), sha_old, ".png"), "media/b.png")
+            time.sleep(0.02)
+            with open(str(fb), "r+b") as f:
+                f.seek(0)
+                f.write(data_new)
+                f.truncate(len(data_new))
+            st_b = os.lstat(str(fb))
+            os.utime(str(fb), ns=(st_b.st_atime_ns, st_b.st_mtime_ns + 1_000_000_000))
+            self.assertEqual(idx2.find_existing(len(data_old), sha_old, ".png"), "media/c.png")
+
+            # BLOCKER-02: 个人微信 _copy_or_reuse_media 与 _resolve_record_media 防原地覆写
+            acc_root = base / "xwechat_files" / "wxid_ow"
+            dec_dir = base / "dec_ow"
+            ow_out = base / "ow_out"
+            ow_media = ow_out / "media"
+            ow_media.mkdir(parents=True)
+            acc = Account(root=str(acc_root), container=tmp, wxid="wxid_ow")
+            talker = "wxid_peer"
+            tbl = "Msg_" + acc.md5(talker)
+            ts0 = 1767225600
+            month = media_mod._month_dir(ts0)
+
+            _init_contact_db(
+                dec_dir / "contact" / "contact.db",
+                [("wxid_ow", "", "Me"), (talker, "Peer", "P")],
+            )
+            _init_session_db(dec_dir / "session" / "session.db", [talker])
+
+            src_dir = base / "src"
+            src_dir.mkdir()
+            src_f = src_dir / "doc.pdf"
+            doc_v1 = b"%PDF-1.7\n" + b"1" * 40
+            doc_v2 = b"%PDF-1.7\n" + b"2" * 40
+            src_f.write_bytes(doc_v2)
+            existing_target = ow_media / "collision.pdf"
+            existing_target.write_bytes(doc_v1)
+
+            # 预置冲突文件名 + _sha8 碰撞测试
+            sha_v2 = hashlib.sha256(doc_v2).hexdigest()
+            existing_sha8 = ow_media / f"collision_{sha_v2[:8]}.pdf"
+            existing_sha8.write_bytes(b"%PDF-1.7\n" + b"X" * 40)
+
+            _init_msg_db(
+                dec_dir / "message" / "message_0.db",
+                [(1, "wxid_ow"), (2, talker)],
+                tbl,
+                [],
+            )
+            ow_db = ow_out / "archive.db"
+            with Builder(acc, str(dec_dir), str(ow_out), str(ow_db)) as b:
+                new_rel = b._copy_or_reuse_media(str(src_f), "collision.pdf")
+                self.assertEqual(new_rel, f"media/collision_{sha_v2[:8]}_2.pdf")
+                self.assertEqual(existing_target.read_bytes(), doc_v1)
+                self.assertEqual((ow_out / new_rel).read_bytes(), doc_v2)
+
+                # 合并转发子图同文件名自愈升级不覆写共享文件
+                rec_md5 = "abcd1234abcd1234abcd1234abcd1234"
+                img_dir = Path(acc.attach_dir) / acc.md5(talker) / month / "Img"
+                img_dir.mkdir(parents=True, exist_ok=True)
+                img_small = b"\x89PNG\r\n\x1a\n" + b"s" * 40
+                img_big = b"\x89PNG\r\n\x1a\n" + b"H" * 160
+                (img_dir / f"{rec_md5}.dat").write_bytes(img_big)
+
+                uid_rec = f"{tbl}:99"
+                shared_name = f"{_uid_tag(uid_rec)}_r0_{rec_md5[:12]}.png"
+                shared_abs = ow_media / shared_name
+                shared_abs.write_bytes(img_small)
+                shared_rel = f"media/{shared_name}"
+
+                b._media_dedup.reset_and_preload({shared_rel})
+                rec_new = {"title": "聊天记录", "items": [{"kind": "image", "fullmd5": rec_md5}]}
+                rec_old = {"title": "聊天记录", "items": [{"kind": "image", "fullmd5": rec_md5, "media_path": shared_rel}]}
+                # 绕过槽位直接提供候选源验证 _resolve_record_media 内所有 _save_image_from_variants 路径
+                b.rec_index._slots = {}
+                with mock.patch.object(b.rec_index, "find_image", return_value=[str(img_dir / f"{rec_md5}.dat")]):
+                    changed, changes = b._resolve_record_media(
+                        uid_rec, acc.md5(talker), 99, ts0, b"", rec_new, old_rec=rec_old,
+                    )
+                self.assertTrue(changed)
+                upgraded_rel = rec_new["items"][0]["media_path"]
+                self.assertNotEqual(upgraded_rel, shared_rel)
+                self.assertEqual(shared_abs.read_bytes(), img_small)
+                self.assertEqual((ow_out / upgraded_rel).read_bytes(), img_big)
+                self.assertEqual(changes, [(shared_rel, upgraded_rel)])
 
 
 if __name__ == "__main__":

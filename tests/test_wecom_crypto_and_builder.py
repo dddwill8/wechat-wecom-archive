@@ -5363,12 +5363,42 @@ class WeComCryptoDiagnosticsTest(unittest.TestCase):
                     "sender_id TEXT, send_time INTEGER, content_type INTEGER,"
                     "content BLOB, extra_content BLOB)"
                 )
+                def _enc_varint(v: int) -> bytes:
+                    out = bytearray()
+                    while True:
+                        b = v & 0x7F
+                        v >>= 7
+                        if v:
+                            out.append(b | 0x80)
+                        else:
+                            out.append(b)
+                            break
+                    return bytes(out)
+
+                def _pb_varint(fno: int, val: int) -> bytes:
+                    return _enc_varint((fno << 3) | 0) + _enc_varint(val)
+
+                def _pb_bytes(fno: int, data: bytes) -> bytes:
+                    return _enc_varint((fno << 3) | 2) + _enc_varint(len(data)) + data
+
+                def _pb_str(fno: int, text: str) -> bytes:
+                    return _pb_bytes(fno, text.encode("utf-8"))
+
                 img_content = b"\x00\x01" + jpg_md5.encode("ascii")
+                fwd_img_pb = _pb_str(10, jpg_md5) + _pb_varint(4, len(jpg_bytes))
+                fwd_sub = (
+                    _pb_varint(2, ts0 + 2)
+                    + _pb_varint(5, 14)
+                    + _pb_str(11, "U1")
+                    + _pb_bytes(15, fwd_img_pb)
+                )
+                fwd_blob = _pb_bytes(1, fwd_sub) + _pb_str(2, "共享图转发")
                 con.executemany(
                     "INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)",
                     [
                         (1, "1001", "R:10000001", "20000001", ts0, 14, img_content, ""),
                         (2, "1002", "R:10000002", "20000002", ts0 + 1, 14, img_content, ""),
+                        (3, "1003", "R:10000003", "20000003", ts0 + 2, 4, fwd_blob, ""),
                     ],
                 )
                 con.commit()
@@ -5398,10 +5428,22 @@ class WeComCryptoDiagnosticsTest(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(os.lstat(src_img1).st_mode), 0o644)
             self.assertEqual(stat.S_IMODE(os.lstat(os.path.join(out1, "media", m1_files[0])).st_mode), 0o600)
 
-            # 3) 存量重复附件归并 + wecom:prof:* record 升级至 svr 后旧子媒体孤儿清理 + 零引用残留清理
+            # SHOULD_FIX-01: 验证企微合并转发子附件入库命中单账号去重
+            con1_chk = sqlite3.connect(db1)
+            fwd_extra_1 = json.loads(
+                con1_chk.execute(
+                    "SELECT extra FROM messages WHERE uid='wecom:R:10000003:svr:1003'"
+                ).fetchone()[0]
+            )
+            con1_chk.close()
+            self.assertEqual(fwd_extra_1["items"][0]["media_path"], f"media/{m1_files[0]}")
+
+            # 3) 存量重复附件归并（含 record.extra 子附件）+ wecom:prof:* record 升级至 svr 后旧子媒体孤儿清理 + 零引用残留清理
             media1 = os.path.join(out1, "media")
             dup_jpg = os.path.join(media1, "zzz_dup_legacy.jpg")
+            dup_rec_jpg = os.path.join(media1, "zzz_dup_rec_legacy.jpg")
             Path(dup_jpg).write_bytes(jpg_bytes)
+            Path(dup_rec_jpg).write_bytes(jpg_bytes)
             old_prof_sub_1 = os.path.join(media1, "old_prof_rec_sub_1.jpg")
             old_prof_sub_2 = os.path.join(media1, "old_prof_rec_sub_2.jpg")
             orphan_residual = os.path.join(media1, "stale_residual.bin")
@@ -5419,13 +5461,14 @@ class WeComCryptoDiagnosticsTest(unittest.TestCase):
                 "UPDATE media SET out='media/zzz_dup_legacy.jpg' WHERE uid='wecom:R:10000002:svr:1002'"
             )
             # 构造场景 A：wecom:prof:* record 已被正式 svr record 覆盖（_heal_legacy_prof_duplicates）
+            # 同时将存活 svr record 的子附件指向存量重复副本，验证 _dedup_archive_db_media 归并 record.extra
             prof_rec_json = json.dumps({
                 "title": "聊天记录",
                 "items": [{"kind": "image", "text": "[图片]", "media_path": "media/old_prof_rec_sub_1.jpg"}],
             }, ensure_ascii=False)
             svr_rec_json = json.dumps({
                 "title": "聊天记录",
-                "items": [{"kind": "image", "text": "[图片]", "media_path": f"media/{m1_files[0]}"}],
+                "items": [{"kind": "image", "text": "[图片]", "media_path": "media/zzz_dup_rec_legacy.jpg"}],
             }, ensure_ascii=False)
             con1.execute(
                 "INSERT INTO messages(uid,talker,talker_name,sender,sender_name,is_self,ts,local_type,"
@@ -5487,6 +5530,7 @@ class WeComCryptoDiagnosticsTest(unittest.TestCase):
                 b1_gc.run()
 
             self.assertFalse(os.path.exists(dup_jpg))
+            self.assertFalse(os.path.exists(dup_rec_jpg))
             self.assertFalse(os.path.exists(old_prof_sub_1))
             self.assertFalse(os.path.exists(old_prof_sub_2))
             self.assertFalse(os.path.exists(orphan_residual))
@@ -5506,4 +5550,94 @@ class WeComCryptoDiagnosticsTest(unittest.TestCase):
                 ).fetchone()[0],
                 f"media/{m1_files[0]}",
             )
+            rec_1050_extra = json.loads(
+                con1.execute(
+                    "SELECT extra FROM messages WHERE uid='wecom:R:10000001:svr:1050'"
+                ).fetchone()[0]
+            )
+            self.assertEqual(rec_1050_extra["items"][0]["media_path"], f"media/{m1_files[0]}")
             con1.close()
+
+            # 4) BLOCKER-02: 企微共享媒体同文件名自愈升级（_HD 原图）不原地覆写其他消息仍在引用的共享文件
+            canon_rel = f"media/{m1_files[0]}"
+            canon_abs = os.path.join(out1, canon_rel)
+            orig_bytes = Path(canon_abs).read_bytes()
+            hd_bytes = b"\xff\xd8\xff\xe0\x00\x10JFIF" + b"H" * 512
+            hd_sha = hashlib.sha256(hd_bytes).hexdigest()
+            hd_dir = os.path.join(acc1.profile_dir, "Caches", "Images", f"{jpg_md5}_HD")
+            os.makedirs(hd_dir, exist_ok=True)
+            hd_file = os.path.join(hd_dir, "img.jpg")
+            Path(hd_file).write_bytes(hd_bytes)
+
+            with wecom_builder.WeComBuilder(acc1, dec1, out1, db1) as b1_hd:
+                # 仅让 M1(1001) 的 _resolve_media_source 命中 _HD 原图，模拟共享文件单条升级
+                orig_resolve = b1_hd._resolve_media_source
+                tag1 = wecom_builder._uid_tag("wecom:R:10000001:svr:1001")
+                expected_base_name = wecom_media.normalize_target_filename(hd_file, "", tag1)
+                self.assertEqual(expected_base_name, m1_files[0])
+                # 直接校验 _copy_resolved_media 面对同名异内容文件自动追加短哈希后缀且不覆写原文件
+                new_rel, _ = b1_hd._copy_resolved_media(tag1, hd_file, {"kind": "image"}, forced_kind="image")
+                self.assertNotEqual(new_rel, canon_rel)
+                self.assertIn(hd_sha[:8], os.path.basename(new_rel))
+                self.assertEqual(Path(canon_abs).read_bytes(), orig_bytes)
+                self.assertEqual(Path(os.path.join(out1, new_rel)).read_bytes(), hd_bytes)
+                # 清理手动创建的副本再跑完整 _heal_existing_row 与 _merge_record_media_heal 自愈验证
+                from wxarchive import archive as archive_mod
+                os.unlink(os.path.join(out1, new_rel))
+                b1_hd._media_dedup.reset_and_preload(archive_mod._collect_db_referenced_media(b1_hd.cur))
+
+                def _selective_hd(meta, ts, extra_lookup_keys=(), forced_kind=""):
+                    if f"uid:wecom:R:10000001:svr:1001" in extra_lookup_keys or any(
+                        "1001" in str(k) for k in extra_lookup_keys
+                    ):
+                        return hd_file
+                    return orig_resolve(meta, ts, extra_lookup_keys=extra_lookup_keys, forced_kind=forced_kind)
+
+                with mock.patch.object(b1_hd, "_resolve_media_source", side_effect=_selective_hd):
+                    b1_hd._heal_existing_message(
+                        "wecom:R:10000001:svr:1001",
+                        {"kind": "image", "text": "[图片]", "url": "", "quoted": "", "title": "",
+                         "media_items": [{"kind": "image", "hashes": [jpg_md5], "size": len(jpg_bytes)}],
+                         "record": None},
+                        ts0,
+                        svrid="1001",
+                        msgid="1001",
+                    )
+                    # 同时验证 _merge_record_media_heal 对共享子图的 _HD 升级也不原地覆写原共享文件
+                    rec_uid = "wecom:R:10000001:svr:1001"
+                    rec_shared_name = f"{wecom_builder._uid_tag(rec_uid)}_r0_img.jpg"
+                    rec_shared_rel = f"media/{rec_shared_name}"
+                    rec_shared_abs = os.path.join(out1, rec_shared_rel)
+                    Path(rec_shared_abs).write_bytes(orig_bytes)
+                    hd_bytes_2 = b"\xff\xd8\xff\xe0\x00\x10JFIF" + b"R" * 560
+                    hd_file_2_same_name = os.path.join(hd_dir, "rec_sub", "img.jpg")
+                    os.makedirs(os.path.dirname(hd_file_2_same_name), exist_ok=True)
+                    Path(hd_file_2_same_name).write_bytes(hd_bytes_2)
+                    rec_meta = {"kind": "image", "hashes": [jpg_md5], "size": len(jpg_bytes), "name": ""}
+                    rec_new_obj = {"title": "共享图转发", "items": [{"kind": "image", "media_meta": rec_meta}]}
+                    rec_old_obj = {"title": "共享图转发", "items": [{"kind": "image", "media_path": rec_shared_rel}]}
+                    with mock.patch.object(b1_hd, "_resolve_media_source", return_value=hd_file_2_same_name):
+                        b1_hd._merge_record_media_heal(
+                            rec_uid, ts0, rec_new_obj, rec_old_obj,
+                            extra_lookup_keys=("1001",), msgid="1001",
+                        )
+                    rec_upgraded_rel = rec_new_obj["items"][0]["media_path"]
+                    self.assertNotEqual(rec_upgraded_rel, rec_shared_rel)
+                    self.assertEqual(Path(rec_shared_abs).read_bytes(), orig_bytes)
+                    self.assertEqual(Path(os.path.join(out1, rec_upgraded_rel)).read_bytes(), hd_bytes_2)
+                    b1_hd.con.commit()
+                    b1_hd._cleanup_orphan_media()
+
+            self.assertTrue(os.path.isfile(canon_abs))
+            self.assertEqual(Path(canon_abs).read_bytes(), orig_bytes)
+            con1 = sqlite3.connect(db1)
+            m1_after = con1.execute(
+                "SELECT media_path FROM messages WHERE uid='wecom:R:10000001:svr:1001'"
+            ).fetchone()[0]
+            m2_after = con1.execute(
+                "SELECT media_path FROM messages WHERE uid='wecom:R:10000002:svr:1002'"
+            ).fetchone()[0]
+            con1.close()
+            self.assertNotEqual(m1_after, canon_rel)
+            self.assertEqual(m2_after, canon_rel)
+            self.assertEqual(Path(os.path.join(out1, m1_after)).read_bytes(), hd_bytes)

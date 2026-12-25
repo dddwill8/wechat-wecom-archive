@@ -1159,10 +1159,15 @@ class WeComBuilder:
         if req_kind == "voice" and out_ext not in _PLAYABLE_AUDIO_EXTS:
             return "", ""
         dig = archive_mod._sha256_regular_file(src)
+        sha_hint = ""
         if dig is not None:
+            sha_hint = dig[1]
             reused = self._media_dedup.find_existing(dig[0], dig[1], out_ext)
             if reused:
                 return reused, src
+        out_name = archive_mod._resolve_non_colliding_media_name(
+            self.media_dir, out_name, sha256=sha_hint
+        )
         try:
             dst = wecom_media.copy_media_file(src, self.media_dir, out_name)
         except (OSError, ValueError) as exc:
