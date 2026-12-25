@@ -723,7 +723,7 @@ class CliRoutingAndArgsTest(unittest.TestCase):
                 stack.enter_context(mock.patch("wxarchive.cli.sqlcipher.test_key", return_value=False))
                 m_cap = stack.enter_context(mock.patch("wxarchive.cli.keycap.capture", return_value=b"\x01" * 32))
                 stack.enter_context(mock.patch("wxarchive.cli.sqlcipher.best_rounds", return_value=256000))
-                stack.enter_context(mock.patch("wxarchive.cli.sqlcipher.decrypt_storage", return_value=(1, [])))
+                m_dec = stack.enter_context(mock.patch("wxarchive.cli.sqlcipher.decrypt_storage", return_value=(1, [])))
                 stack.enter_context(mock.patch("wxarchive.cli.media_mod.derive_media_key", return_value=None))
                 stack.enter_context(mock.patch("wxarchive.cli.archive_mod.Builder", return_value=mock_builder))
                 m_view = stack.enter_context(mock.patch("wxarchive.cli.viewer.build", return_value=os.path.join(tmpdir, "index.html")))
@@ -732,7 +732,36 @@ class CliRoutingAndArgsTest(unittest.TestCase):
 
             self.assertEqual(rc, 0)
             m_cap.assert_called_once_with(acc, seconds=45, restart=False, verbose=False)
+            m_dec.assert_called_once_with(
+                acc.db_storage,
+                os.path.join(tmpdir, "decrypted"),
+                b"\x01" * 32,
+                256000,
+                only_core=True,
+                prune_stale=True,
+            )
             m_view.assert_called_once_with(os.path.join(tmpdir, "archive.db"), os.path.join(tmpdir, "index.html"), limit=42)
+
+    def test_wx_decrypt_passes_only_core_and_prune_stale(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            key_hex = "ab" * 32
+            cli.save_keys(tmpdir, {"wxid_1": {"db_key": key_hex, "kdf_rounds": 64000}})
+            acc = SimpleNamespace(wxid="wxid_1", message_db="/fake/msg.db", db_storage="/fake/db")
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch("wxarchive.cli.paths.pick_account", return_value=acc))
+                stack.enter_context(mock.patch("wxarchive.cli.sqlcipher.test_key", return_value=True))
+                m_dec = stack.enter_context(mock.patch("wxarchive.cli.sqlcipher.decrypt_storage", return_value=(4, [])))
+                stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+                rc = cli.main(["--workdir", tmpdir, "decrypt"])
+            self.assertEqual(rc, 0)
+            m_dec.assert_called_once_with(
+                acc.db_storage,
+                os.path.join(tmpdir, "decrypted"),
+                bytes.fromhex(key_hex),
+                64000,
+                only_core=True,
+                prune_stale=True,
+            )
 
     def test_wecom_key_and_export_pass_max_dump_mb_and_viewer_limit(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

@@ -5,6 +5,7 @@ import sqlite3
 import stat
 import struct
 import tempfile
+import time
 import unittest
 import warnings
 from pathlib import Path
@@ -1064,6 +1065,185 @@ class WeComCryptoWalTest(unittest.TestCase):
             dcon.close()
             self.assertEqual(len(rows), 45)
             self.assertEqual(rows[-1], (45, ("B" * 400) + "45"))
+
+    def test_decrypt_file_incremental_skip_and_invalidation(self):
+        raw_key = b"0123456789abcdef"
+        wrong_key = b"fedcba9876543210"
+        with tempfile.TemporaryDirectory() as tmp:
+            plain_db = os.path.join(tmp, "plain.db")
+            enc_db = os.path.join(tmp, "enc.db")
+            enc_wal = enc_db + "-wal"
+            dec_db = os.path.join(tmp, "dec.db")
+
+            con = sqlite3.connect(plain_db)
+            con.execute("PRAGMA page_size=4096")
+            con.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, body TEXT)")
+            for i in range(10):
+                con.execute("INSERT INTO t(id, body) VALUES(?, ?)", (i, ("A" * 400) + str(i)))
+            con.commit()
+            _encrypt_plain_db(plain_db, enc_db, raw_key)
+
+            con.execute("PRAGMA journal_mode=WAL")
+            con.execute("PRAGMA wal_autocheckpoint=0")
+            for i in range(10, 35):
+                con.execute("INSERT INTO t(id, body) VALUES(?, ?)", (i, ("B" * 400) + str(i)))
+            con.commit()
+            _encrypt_plain_wal(plain_db + "-wal", enc_wal, raw_key)
+            con.close()
+
+            orig_wal = Path(enc_wal).read_bytes()
+            os.remove(enc_wal)
+
+            t_base = (int(time.time()) - 20) * 1_000_000_000
+            t_wal_1 = t_base + 5_000_000_000
+            t_wal_2 = t_base + 8_000_000_000
+            t_main_2 = t_base + 12_000_000_000
+            os.utime(enc_db, ns=(t_base, t_base))
+
+            # 1) 首次解密对齐 mtime_ns
+            st_msg, wn = wecom_crypto.decrypt_file(enc_db, dec_db, raw_key, apply_wal=True)
+            self.assertEqual((st_msg, wn), ("ok", 0))
+            st1 = os.stat(dec_db)
+            self.assertEqual(st1.st_mtime_ns, t_base)
+
+            # 2) 静置满 2 秒且未变动：跳过重解写盘，st_ino 不变
+            with mock.patch("wxarchive.wecom.crypto.tempfile.NamedTemporaryFile", side_effect=AssertionError("should not write tmp")):
+                self.assertEqual(wecom_crypto.decrypt_file(enc_db, dec_db, raw_key, apply_wal=True), ("ok", 0))
+            self.assertEqual(os.stat(dec_db).st_ino, st1.st_ino)
+
+            # 3) 错误密钥仍返回 badkey，不得跳过
+            self.assertEqual(wecom_crypto.decrypt_file(enc_db, dec_db, wrong_key, apply_wal=True), ("badkey", 0))
+            self.assertEqual(os.stat(dec_db).st_ino, st1.st_ino)
+
+            # 4) 2 秒静置窗口内修改：绝不跳过
+            now_ns = time.time_ns()
+            os.utime(enc_db, ns=(now_ns, now_ns))
+            self.assertEqual(wecom_crypto.decrypt_file(enc_db, dec_db, raw_key, apply_wal=True)[0], "ok")
+            st_f1 = os.stat(dec_db)
+            self.assertNotEqual(st_f1.st_ino, st1.st_ino)
+            self.assertEqual(wecom_crypto.decrypt_file(enc_db, dec_db, raw_key, apply_wal=True)[0], "ok")
+            self.assertNotEqual(os.stat(dec_db).st_ino, st_f1.st_ino)
+
+            # 复原为静置基线
+            os.utime(enc_db, ns=(t_base, t_base))
+            self.assertEqual(wecom_crypto.decrypt_file(enc_db, dec_db, raw_key, apply_wal=True)[0], "ok")
+            st_base = os.stat(dec_db)
+
+            # 5) 新增 -wal：立即重解并合并，对齐 wal mtime_ns
+            Path(enc_wal).write_bytes(orig_wal)
+            os.utime(enc_wal, ns=(t_wal_1, t_wal_1))
+            st_w1, wn_w1 = wecom_crypto.decrypt_file(enc_db, dec_db, raw_key, apply_wal=True)
+            self.assertEqual(st_w1, "ok")
+            self.assertGreater(wn_w1, 0)
+            st_wal1 = os.stat(dec_db)
+            self.assertNotEqual(st_wal1.st_ino, st_base.st_ino)
+            self.assertEqual(st_wal1.st_mtime_ns, t_wal_1)
+            dcon = sqlite3.connect(dec_db)
+            self.assertEqual(dcon.execute("SELECT COUNT(*) FROM t").fetchone()[0], 35)
+            dcon.close()
+
+            # 6) -wal 未变动且静置满 2 秒：跳过重解，st_ino 不变
+            with mock.patch("wxarchive.wecom.crypto.tempfile.NamedTemporaryFile", side_effect=AssertionError("should not write tmp")):
+                self.assertEqual(wecom_crypto.decrypt_file(enc_db, dec_db, raw_key, apply_wal=True), ("ok", 0))
+            self.assertEqual(os.stat(dec_db).st_ino, st_wal1.st_ino)
+
+            # 7) -wal 更新（mtime 变化）：立即重解
+            os.utime(enc_wal, ns=(t_wal_2, t_wal_2))
+            self.assertEqual(wecom_crypto.decrypt_file(enc_db, dec_db, raw_key, apply_wal=True)[0], "ok")
+            st_wal2 = os.stat(dec_db)
+            self.assertNotEqual(st_wal2.st_ino, st_wal1.st_ino)
+            self.assertEqual(st_wal2.st_mtime_ns, t_wal_2)
+
+            # 8) 删除 -wal：立即重解回退至主库
+            os.remove(enc_wal)
+            self.assertEqual(wecom_crypto.decrypt_file(enc_db, dec_db, raw_key, apply_wal=True), ("ok", 0))
+            st_nowal = os.stat(dec_db)
+            self.assertNotEqual(st_nowal.st_ino, st_wal2.st_ino)
+            self.assertEqual(st_nowal.st_mtime_ns, t_base)
+            dcon = sqlite3.connect(dec_db)
+            self.assertEqual(dcon.execute("SELECT COUNT(*) FROM t").fetchone()[0], 10)
+            dcon.close()
+
+            # 9) 主库变动（mtime 变化）：立即重解
+            os.utime(enc_db, ns=(t_main_2, t_main_2))
+            self.assertEqual(wecom_crypto.decrypt_file(enc_db, dec_db, raw_key, apply_wal=True), ("ok", 0))
+            self.assertNotEqual(os.stat(dec_db).st_ino, st_nowal.st_ino)
+
+    def test_decrypt_account_filters_fts_skips_unchanged_and_prunes_stale(self):
+        raw_key = b"0123456789abcdef"
+        with tempfile.TemporaryDirectory() as tmp:
+            container = os.path.join(tmp, "container")
+            data_root = os.path.join(container, "WXWork", "Data", "1688850000000055")
+            profile_dir = os.path.join(container, "Profiles", "E" * 32)
+            acc = WeComAccount(
+                vid="1688850000000055",
+                container=container,
+                data_root=data_root,
+                profile_id="E" * 32,
+                profile_dir=profile_dir,
+            )
+            os.makedirs(acc.data_dir, exist_ok=True)
+            os.makedirs(acc.cache_mapping_dir, exist_ok=True)
+
+            plain_db = os.path.join(tmp, "plain.db")
+            con = sqlite3.connect(plain_db)
+            con.execute("PRAGMA page_size=4096")
+            con.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+            con.execute("INSERT INTO t VALUES(1, 'hello')")
+            con.commit()
+            con.close()
+
+            t_old = (int(time.time()) - 15) * 1_000_000_000
+            _encrypt_plain_db(plain_db, acc.message_db, raw_key)
+            os.utime(acc.message_db, ns=(t_old, t_old))
+            # 放入应被过滤的 FTS 缓存库
+            fts_data = os.path.join(acc.data_dir, "search_fts.db")
+            Path(fts_data).write_bytes(b"not-a-db")
+            map_db = os.path.join(acc.cache_mapping_dir, "map.db")
+            Path(map_db).write_bytes(Path(plain_db).read_bytes())
+            os.utime(map_db, ns=(t_old, t_old))
+            fts_map = os.path.join(acc.cache_mapping_dir, "cache_fts_0.db")
+            Path(fts_map).write_bytes(Path(plain_db).read_bytes())
+
+            # 预置 out_dir 下的残留旧库、空子目录目标、非 .db 文件与软链
+            out_dir = os.path.join(tmp, "decrypted")
+            stale_data = os.path.join(out_dir, "data", "deleted.db")
+            stale_prof = os.path.join(out_dir, "profile", "OldDir", "stale.db")
+            stale_fts = os.path.join(out_dir, "data", "search_fts.db")
+            keep_txt = os.path.join(out_dir, "notes", "keep.txt")
+            outside = os.path.join(tmp, "outside.db")
+            Path(outside).write_bytes(b"sentinel")
+            for p in (stale_data, stale_prof, stale_fts, keep_txt):
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                Path(p).write_bytes(b"stale")
+            sym_db = os.path.join(out_dir, "sym", "linked.db")
+            os.makedirs(os.path.dirname(sym_db), exist_ok=True)
+            os.symlink(outside, sym_db)
+
+            rec = {"db_key": raw_key.hex()}
+            ok1, failed1 = wecom_crypto.decrypt_account(acc, out_dir, rec, verbose=False)
+            self.assertEqual((ok1, failed1), (2, []))
+            self.assertTrue(os.path.isfile(os.path.join(out_dir, "data", "message.db")))
+            self.assertTrue(os.path.isfile(os.path.join(out_dir, "cache_mapping", "map.db")))
+            self.assertFalse(os.path.exists(stale_data))
+            self.assertFalse(os.path.exists(stale_fts))
+            self.assertFalse(os.path.exists(os.path.join(out_dir, "profile")))
+            self.assertFalse(os.path.exists(os.path.join(out_dir, "cache_mapping", "cache_fts_0.db")))
+            self.assertTrue(os.path.isfile(keep_txt))
+            self.assertTrue(os.path.islink(sym_db))
+            self.assertEqual(Path(outside).read_bytes(), b"sentinel")
+            for _b, _ds, fs in os.walk(out_dir, followlinks=False):
+                for name in fs:
+                    self.assertFalse(name.startswith("."), msg=f"unexpected hidden file: {name}")
+
+            # 二次调用：未变动库跳过写盘（st_ino 不变），仍计入 ok_count
+            ino_msg = os.stat(os.path.join(out_dir, "data", "message.db")).st_ino
+            ino_map = os.stat(os.path.join(out_dir, "cache_mapping", "map.db")).st_ino
+            with mock.patch("wxarchive.wecom.crypto.tempfile.NamedTemporaryFile", side_effect=AssertionError("should not write tmp")):
+                ok2, failed2 = wecom_crypto.decrypt_account(acc, out_dir, rec, verbose=False)
+            self.assertEqual((ok2, failed2), (2, []))
+            self.assertEqual(os.stat(os.path.join(out_dir, "data", "message.db")).st_ino, ino_msg)
+            self.assertEqual(os.stat(os.path.join(out_dir, "cache_mapping", "map.db")).st_ino, ino_map)
 
 
 class WeComBuilderDedupAndHealTest(unittest.TestCase):

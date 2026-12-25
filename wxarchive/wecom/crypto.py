@@ -23,17 +23,21 @@ import stat
 import struct
 import sys
 import tempfile
+import time
 import warnings
 from pathlib import Path
 from typing import Any, BinaryIO, Dict, List, Optional, Set, Tuple
 
 from Crypto.Cipher import AES
 
+from .. import paths as wx_paths
+
 PAGE_SIZE = 4096
 SQLITE_HDR = b"SQLite format 3\x00"
 KEY_TAG = b"sAlT"
 _WAL_VERSION = 3007000
 _MAX_WAL_PAGES = 0x7FFFFFFE
+_MIN_SETTLE_NS = 2_000_000_000
 _FTS_SHADOW_SUFFIXES = (
     "_content",
     "_segments",
@@ -85,6 +89,133 @@ def _open_regular_readonly(path: str) -> Tuple[BinaryIO, os.stat_result]:
 
 def _stat_sig(st: os.stat_result) -> Tuple[int, int, int]:
     return (st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def _align_mtime_ns(path: str, mtime_ns: int) -> None:
+    try:
+        os.utime(path, ns=(mtime_ns, mtime_ns))
+    except OSError:
+        pass
+
+
+def _source_mtime_info(src: str, apply_wal: bool) -> Optional[Tuple[os.stat_result, int, bool]]:
+    """返回 (src_stat, effective_mtime_ns, has_nonempty_wal)；若 src 或 -wal 非常规/为软链则返回 None。"""
+    try:
+        src_st = os.lstat(src)
+    except OSError:
+        return None
+    if not stat.S_ISREG(src_st.st_mode):
+        return None
+    effective_mtime_ns = src_st.st_mtime_ns
+    has_nonempty_wal = False
+    if apply_wal:
+        wal_path = src + "-wal"
+        try:
+            wal_st = os.lstat(wal_path)
+        except FileNotFoundError:
+            wal_st = None
+        except OSError:
+            return None
+        if wal_st is not None:
+            if not stat.S_ISREG(wal_st.st_mode):
+                return None
+            if wal_st.st_size > 0:
+                has_nonempty_wal = True
+                if wal_st.st_mtime_ns > effective_mtime_ns:
+                    effective_mtime_ns = wal_st.st_mtime_ns
+    return src_st, effective_mtime_ns, has_nonempty_wal
+
+
+def _is_plain_sqlite_regular(path: str) -> Optional[os.stat_result]:
+    """安全校验目标为非软链常规明文 SQLite 文件并返回其 fstat。"""
+    try:
+        f, st = _open_regular_readonly(path)
+    except OSError:
+        return None
+    try:
+        with f:
+            hdr = f.read(100)
+    except OSError:
+        return None
+    ps = _plain_sqlite_page_size(hdr)
+    if ps is None or st.st_size < ps or (st.st_size % ps) != 0:
+        return None
+    return st
+
+
+def _check_skip_unchanged(
+    src: str,
+    dst: str,
+    raw_key: Optional[bytes],
+    apply_wal: bool,
+) -> Optional[Tuple[str, int]]:
+    """源库及非空有效 -wal 静置满 2 秒且目标明文库完全对齐时跳过重解与写盘。"""
+    src_info = _source_mtime_info(src, apply_wal)
+    if src_info is None:
+        return None
+    src_st, effective_mtime_ns, has_nonempty_wal = src_info
+    if time.time_ns() - effective_mtime_ns < _MIN_SETTLE_NS:
+        return None
+    dst_st = _is_plain_sqlite_regular(dst)
+    if dst_st is None:
+        return None
+    if dst_st.st_mtime_ns != effective_mtime_ns:
+        return None
+    if not has_nonempty_wal and dst_st.st_size != src_st.st_size:
+        return None
+    try:
+        sf, check_st = _open_regular_readonly(src)
+        with sf:
+            if _stat_sig(check_st) != _stat_sig(src_st):
+                return None
+            head = sf.read(PAGE_SIZE)
+    except OSError:
+        return None
+    if _plain_sqlite_page_size(head) is not None:
+        return "plain", 0
+    if len(head) >= PAGE_SIZE and database_format(head) == "wecom-aes128":
+        if raw_key and len(raw_key) == 16 and verify_key_bytes(raw_key, head):
+            return "ok", 0
+    return None
+
+
+def _prune_stale_dbs(out_dir: str, expected_rels: Set[str]) -> None:
+    """安全删除 out_dir 下不在 expected_rels 中的非软链常规 .db 文件及空子目录。"""
+    try:
+        if os.path.islink(out_dir) or not os.path.isdir(out_dir):
+            return
+    except OSError:
+        return
+    for base, dirs, files in os.walk(out_dir, topdown=False, followlinks=False, onerror=lambda _e: None):
+        for name in files:
+            if not name.lower().endswith(".db"):
+                continue
+            fp = os.path.join(base, name)
+            rel = os.path.relpath(fp, out_dir).replace("\\", "/")
+            if rel in expected_rels:
+                continue
+            try:
+                st = os.lstat(fp)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            try:
+                os.unlink(fp)
+            except OSError:
+                pass
+        for d in dirs:
+            dp = os.path.join(base, d)
+            try:
+                st = os.lstat(dp)
+            except OSError:
+                continue
+            if not stat.S_ISDIR(st.st_mode):
+                continue
+            try:
+                os.rmdir(dp)
+            except OSError:
+                pass
 
 
 def _unlink_quiet(path: Optional[str]) -> None:
@@ -353,12 +484,13 @@ def _apply_wal_streaming(
     fmt: str,
     raw_key: Optional[bytes],
     db_page_size: int = PAGE_SIZE,
-) -> Tuple[Optional[str], int]:
+) -> Tuple[Optional[str], int, Optional[int], bool]:
     """基于同一文件句柄双遍流式扫描并应用 WAL。
 
-    成功时返回 ``(tmp_wal, wal_applied)``（调用方负责发布 ``tmp_wal`` 并删除 ``tmp_main``）；
-    无 WAL / 0 B WAL / 无已提交帧时静默返回 ``(None, 0)``；
-    异常、超界、页头失配或 quick_check 失败时清理 ``tmp_wal``、告警并返回 ``(None, 0)``。
+    成功时返回 ``(tmp_wal, wal_applied, wal_mtime_ns, False)``；
+    无 WAL / 0 B WAL 时返回 ``(None, 0, None, False)``；
+    非空 WAL 无已提交帧时返回 ``(None, 0, wal_mtime_ns, False)``；
+    异常、超界、页头失配或 quick_check 失败时清理 ``tmp_wal``、告警并返回 ``(None, 0, None, True)``。
     """
     wal_path = src + "-wal"
     tmp_wal: Optional[str] = None
@@ -368,15 +500,18 @@ def _apply_wal_streaming(
         if os.path.islink(wal_path):
             raise OSError(errno.ELOOP, "拒绝读取 WAL 符号链接", wal_path)
         try:
-            wf, _ = _open_regular_readonly(wal_path)
+            wf, wal_st = _open_regular_readonly(wal_path)
         except FileNotFoundError:
-            return None, 0
+            return None, 0, None, False
 
         with wf:
+            if wal_st.st_size == 0:
+                return None, 0, None, False
+            wal_mtime_ns = wal_st.st_mtime_ns
             # 第一遍：流式严检 WAL 头与每帧元数据，定位最后一次 commit > 0 的帧边界
             hdr = wf.read(32)
             if len(hdr) == 0:
-                return None, 0
+                return None, 0, None, False
             if len(hdr) < 32:
                 raise ValueError("WAL 头截断: 仅 %d 字节" % len(hdr))
 
@@ -431,7 +566,7 @@ def _apply_wal_streaming(
                 frame_idx += 1
 
             if last_commit_idx < 0:
-                return None, 0
+                return None, 0, wal_mtime_ns, False
 
             # 第一层上界校验（写盘前拦截恶意/损坏大页号与伪造 commit）
             orig_size = os.path.getsize(tmp_main)
@@ -522,14 +657,14 @@ def _apply_wal_streaming(
                     out_f.write(struct.pack(">I", final_pages))
 
         _sqlite_quick_check(tmp_wal)
-        return tmp_wal, wal_applied
+        return tmp_wal, wal_applied, wal_mtime_ns, False
     except Exception as exc:  # noqa: BLE001
         _unlink_quiet(tmp_wal)
         warnings.warn(
             "企业微信 WAL 离线合并失败，已回退为主库解密结果 (%s): %s" % (src, exc),
             stacklevel=2,
         )
-        return None, 0
+        return None, 0, None, True
 
 
 def decrypt_file(src: str, dst: str, raw_key: Optional[bytes],
@@ -538,6 +673,10 @@ def decrypt_file(src: str, dst: str, raw_key: Optional[bytes],
 
     返回 ``(状态码, 合并的 WAL 帧数)``，状态码为 ``ok`` / ``plain`` / ``skip`` / ``badkey`` / ``err:*``。
     """
+    skipped = _check_skip_unchanged(src, dst, raw_key, apply_wal)
+    if skipped is not None:
+        return skipped
+
     tmp_main: Optional[str] = None
     tmp_wal: Optional[str] = None
     max_retries = 2 if apply_wal else 0
@@ -547,15 +686,23 @@ def decrypt_file(src: str, dst: str, raw_key: Optional[bytes],
     try:
         fmt = ""
         wal_applied = 0
+        orig_src_mtime_ns = 0
+        wal_mtime_ns: Optional[int] = None
+        wal_failed = False
+        main_changed_during_wal = False
         for attempt in range(max_retries + 1):
             _unlink_quiet(tmp_wal)
             tmp_wal = None
             _unlink_quiet(tmp_main)
             tmp_main = None
             wal_applied = 0
+            wal_mtime_ns = None
+            wal_failed = False
+            main_changed_during_wal = False
 
             src_f, src_st = _open_regular_readonly(src)
             sig_open = _stat_sig(src_st)
+            orig_src_mtime_ns = src_st.st_mtime_ns
             with src_f:
                 first_chunk = src_f.read(PAGE_SIZE)
                 if is_plain_sqlite(first_chunk):
@@ -612,6 +759,7 @@ def decrypt_file(src: str, dst: str, raw_key: Optional[bytes],
                 sig_before = None
 
             if sig_before != sig_open:
+                main_changed_during_wal = True
                 if attempt < max_retries:
                     continue
                 warnings.warn(
@@ -621,7 +769,9 @@ def decrypt_file(src: str, dst: str, raw_key: Optional[bytes],
                 wal_applied = 0
                 break
 
-            tmp_wal, wal_applied = _apply_wal_streaming(src, tmp_main, fmt, raw_key, db_page_size)
+            tmp_wal, wal_applied, wal_mtime_ns, wal_failed = _apply_wal_streaming(
+                src, tmp_main, fmt, raw_key, db_page_size
+            )
 
             try:
                 sig_after = _stat_sig(os.stat(src, follow_symlinks=False))
@@ -629,6 +779,7 @@ def decrypt_file(src: str, dst: str, raw_key: Optional[bytes],
                 sig_after = None
 
             if sig_after != sig_open:
+                main_changed_during_wal = True
                 _unlink_quiet(tmp_wal)
                 tmp_wal = None
                 if attempt < max_retries:
@@ -652,6 +803,14 @@ def decrypt_file(src: str, dst: str, raw_key: Optional[bytes],
                 _sqlite_quick_check(tmp_main)
             except (sqlite3.Error, ValueError) as exc:
                 return "err:corrupt:%s" % exc, 0
+
+        if wal_applied > 0:
+            align_ns = max(orig_src_mtime_ns, wal_mtime_ns) if wal_mtime_ns is not None else orig_src_mtime_ns
+        elif apply_wal and not wal_failed and not main_changed_during_wal and wal_mtime_ns is not None:
+            align_ns = max(orig_src_mtime_ns, wal_mtime_ns)
+        else:
+            align_ns = orig_src_mtime_ns
+        _align_mtime_ns(tmp_main, align_ns)
 
         os.replace(tmp_main, dst)
         tmp_main = None
@@ -961,26 +1120,34 @@ def diagnose_profile_dbs(
 
 def decrypt_account(account, out_dir: str, rec: Optional[Dict],
                     verbose: bool = True) -> Tuple[int, List[Tuple[str, str]]]:
-    """解密一个企业微信账号的两套核心库与明文 CacheMapping 库到 out_dir。"""
+    """解密一个企业微信账号的两套核心库与明文 CacheMapping 库到 out_dir，并清理残留旧库。"""
     cands = extract_candidate_keys(rec)
     ok_count = 0
     failed: List[Tuple[str, str]] = []
+    expected_rels: Set[str] = set()
 
     tasks: List[Tuple[str, str]] = []
     for src in account.data_db_files():
+        if wx_paths.is_fts_index_db(os.path.basename(src)):
+            continue
         rel = os.path.join("data", os.path.basename(src))
         tasks.append((src, os.path.join(out_dir, rel)))
 
     for src in account.profile_core_db_files():
+        if wx_paths.is_fts_index_db(os.path.basename(src)):
+            continue
         rel = os.path.join("profile", os.path.relpath(src, account.profile_dir))
         tasks.append((src, os.path.join(out_dir, rel)))
 
     for src in account.cache_mapping_dbs():
+        if wx_paths.is_fts_index_db(os.path.basename(src)):
+            continue
         rel = os.path.join("cache_mapping", os.path.basename(src))
         tasks.append((src, os.path.join(out_dir, rel)))
 
     for src, dst in tasks:
         rel_label = os.path.relpath(dst, out_dir)
+        rel_norm = rel_label.replace("\\", "/")
         if os.path.islink(src):
             continue
         try:
@@ -990,6 +1157,7 @@ def decrypt_account(account, out_dir: str, rec: Optional[Dict],
         except OSError as exc:
             if exc.errno == errno.ELOOP:
                 continue
+            expected_rels.add(rel_norm)
             failed.append((rel_label, f"err:{exc}"))
             continue
 
@@ -1003,12 +1171,15 @@ def decrypt_account(account, out_dir: str, rec: Optional[Dict],
 
         key = None
         if fmt == "wecom-aes128":
+            expected_rels.add(rel_norm)
             key = next((kb for kb in cands if verify_key_bytes(kb, head)), None)
             if not key:
                 failed.append((rel_label, "badkey"))
                 if verbose:
                     print("  FAIL %-44s 缺少匹配密钥" % rel_label)
                 continue
+        elif fmt == "sqlite":
+            expected_rels.add(rel_norm)
         elif fmt == "unknown":
             continue
 
@@ -1024,4 +1195,5 @@ def decrypt_account(account, out_dir: str, rec: Optional[Dict],
             if verbose:
                 print("  FAIL %-44s %s" % (rel_label, status))
 
+    _prune_stale_dbs(out_dir, expected_rels)
     return ok_count, failed

@@ -28,9 +28,10 @@ import stat
 import struct
 import sys
 import tempfile
+import time
 import warnings
 from pathlib import Path
-from typing import BinaryIO, Optional, Tuple
+from typing import BinaryIO, Optional, Set, Tuple
 
 from Crypto.Cipher import AES
 from Crypto.Hash import SHA512
@@ -48,6 +49,7 @@ WAL_FRAME_HDR_SIZE = 24
 WAL_VERSION = 3007000
 _MAX_WAL_PAGES = 0x7FFFFFFE
 _MAX_LIVE_RETRIES = 2
+_MIN_SETTLE_NS = 2_000_000_000
 
 _CLONEFILE_FUNC = None
 if sys.platform == "darwin":
@@ -153,6 +155,128 @@ def _src_changed(src: str, orig_sig: Tuple[int, int, int]) -> bool:
     return _src_stat_sig(cur) != orig_sig
 
 
+def _align_mtime_ns(path: str, mtime_ns: int) -> None:
+    try:
+        os.utime(path, ns=(mtime_ns, mtime_ns))
+    except OSError:
+        pass
+
+
+def _source_mtime_info(src: str, apply_wal: bool) -> Optional[Tuple[os.stat_result, int, bool]]:
+    """返回 (src_stat, effective_mtime_ns, has_nonempty_wal)；若 src 或 -wal 非常规/为软链则返回 None。"""
+    try:
+        src_st = os.lstat(src)
+    except OSError:
+        return None
+    if not stat.S_ISREG(src_st.st_mode):
+        return None
+    effective_mtime_ns = src_st.st_mtime_ns
+    has_nonempty_wal = False
+    if apply_wal:
+        wal_path = src + "-wal"
+        try:
+            wal_st = os.lstat(wal_path)
+        except FileNotFoundError:
+            wal_st = None
+        except OSError:
+            return None
+        if wal_st is not None:
+            if not stat.S_ISREG(wal_st.st_mode):
+                return None
+            if wal_st.st_size > 0:
+                has_nonempty_wal = True
+                if wal_st.st_mtime_ns > effective_mtime_ns:
+                    effective_mtime_ns = wal_st.st_mtime_ns
+    return src_st, effective_mtime_ns, has_nonempty_wal
+
+
+def _is_plain_sqlite_regular(path: str) -> Optional[os.stat_result]:
+    """安全校验目标为非软链常规明文 SQLite 文件并返回其 fstat。"""
+    try:
+        f, st = _open_regular_readonly(path)
+    except OSError:
+        return None
+    try:
+        with f:
+            if st.st_size < 100:
+                return None
+            hdr = f.read(16)
+    except OSError:
+        return None
+    if hdr != SQLITE_HDR:
+        return None
+    return st
+
+
+def _can_skip_unchanged(src: str, dst: str, apply_wal: bool) -> bool:
+    """源库及非空有效 -wal 静置满 2 秒且目标明文库完全对齐时跳过重解与写盘。"""
+    src_info = _source_mtime_info(src, apply_wal)
+    if src_info is None:
+        return False
+    src_st, effective_mtime_ns, has_nonempty_wal = src_info
+    if src_st.st_size < PAGE:
+        return False
+    if time.time_ns() - effective_mtime_ns < _MIN_SETTLE_NS:
+        return False
+    dst_st = _is_plain_sqlite_regular(dst)
+    if dst_st is None:
+        return False
+    if dst_st.st_mtime_ns != effective_mtime_ns:
+        return False
+    if not has_nonempty_wal and dst_st.st_size != src_st.st_size:
+        return False
+    try:
+        sf, check_st = _open_regular_readonly(src)
+        with sf:
+            if _src_stat_sig(check_st) != _src_stat_sig(src_st):
+                return False
+            hdr = sf.read(16)
+    except OSError:
+        return False
+    if hdr == SQLITE_HDR:
+        return False
+    return True
+
+
+def _prune_stale_dbs(out_dir: str, expected_rels: Set[str]) -> None:
+    """安全删除 out_dir 下不在 expected_rels 中的非软链常规 .db 文件及空子目录。"""
+    try:
+        if os.path.islink(out_dir) or not os.path.isdir(out_dir):
+            return
+    except OSError:
+        return
+    for base, dirs, files in os.walk(out_dir, topdown=False, followlinks=False, onerror=lambda _e: None):
+        for name in files:
+            if not name.lower().endswith(".db"):
+                continue
+            fp = os.path.join(base, name)
+            rel = os.path.relpath(fp, out_dir).replace("\\", "/")
+            if rel in expected_rels:
+                continue
+            try:
+                st = os.lstat(fp)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            try:
+                os.unlink(fp)
+            except OSError:
+                pass
+        for d in dirs:
+            dp = os.path.join(base, d)
+            try:
+                st = os.lstat(dp)
+            except OSError:
+                continue
+            if not stat.S_ISDIR(st.st_mode):
+                continue
+            try:
+                os.rmdir(dp)
+            except OSError:
+                pass
+
+
 def _clone_or_copy_temp(src_path: str, dst_dir: str, prefix: str) -> str:
     """在 dst_dir 中创建 0o600 临时副本：macOS 优先 CoW clonefile，失败回退流式复制。"""
     if _CLONEFILE_FUNC is not None:
@@ -207,24 +331,25 @@ def _try_apply_wal(
     orig_pages: int,
     enc_key: bytes,
     mac_key: bytes,
-) -> Tuple[Optional[str], Optional[str]]:
-    """两遍流式校验并应用 WAL，返回 (tmp_wal_path, warn_msg)。"""
+) -> Tuple[Optional[str], Optional[str], Optional[int]]:
+    """两遍流式校验并应用 WAL，返回 (tmp_wal_path, warn_msg, wal_mtime_ns)。"""
     wal_path = src + "-wal"
     tmp_wal: Optional[str] = None
     try:
         try:
             wf, wal_st = _open_regular_readonly(wal_path)
         except FileNotFoundError:
-            return None, None
+            return None, None, None
 
         with wf:
             if wal_st.st_size == 0:
-                return None, None
+                return None, None, None
+            wal_mtime_ns = wal_st.st_mtime_ns
 
             # 第一遍：只读流式预检 WAL 头、校验和及已提交区段上界
             hdr = wf.read(WAL_HDR_SIZE)
             if len(hdr) == 0:
-                return None, None
+                return None, None, None
             if len(hdr) < WAL_HDR_SIZE:
                 raise ValueError("WAL 头长度不足")
 
@@ -283,7 +408,7 @@ def _try_apply_wal(
                 idx += 1
 
             if last_commit_idx < 0:
-                return None, None
+                return None, None, wal_mtime_ns
 
             # 第一层上界校验（写盘前拦截恶意稀疏扩展）
             committed_frames = last_commit_idx + 1
@@ -342,10 +467,10 @@ def _try_apply_wal(
                         )
 
         _sqlite_quick_check(tmp_wal)
-        return tmp_wal, None
+        return tmp_wal, None, wal_mtime_ns
     except Exception as exc:  # noqa: BLE001
         _safe_unlink(tmp_wal)
-        return None, "WAL 离线合并失败，已回退为主库解密结果 (%s): %s" % (src, exc)
+        return None, "WAL 离线合并失败，已回退为主库解密结果 (%s): %s" % (src, exc), None
 
 
 def looks_like_sqlite(path: str) -> bool:
@@ -461,6 +586,8 @@ def test_key(db_path: str, raw_key: bytes, rounds: int = KDF_ROUNDS) -> bool:
 def decrypt_file(src: str, dst: str, raw_key: bytes,
                  rounds: int = KDF_ROUNDS, apply_wal: bool = True) -> str:
     """解密单个库；返回 ok / skip（已经是明文或空文件）/ badkey / err:*。"""
+    if _can_skip_unchanged(src, dst, apply_wal):
+        return "ok"
     dst_dir = os.path.dirname(dst) or "."
     dst_base = os.path.basename(dst) or "db"
     try:
@@ -471,6 +598,7 @@ def decrypt_file(src: str, dst: str, raw_key: bytes,
                 sf, src_st = _open_regular_readonly(src)
                 try:
                     orig_sig = _src_stat_sig(src_st)
+                    orig_src_mtime_ns = src_st.st_mtime_ns
                     page1 = sf.read(PAGE)
                     if page1.startswith(SQLITE_HDR):
                         return "skip"
@@ -515,8 +643,12 @@ def decrypt_file(src: str, dst: str, raw_key: bytes,
                     sf.close()
 
                 wal_verified = False
+                wal_warn: Optional[str] = None
+                wal_mtime_ns: Optional[int] = None
+                main_changed_during_wal = False
                 if apply_wal:
                     if _src_changed(src, orig_sig):
+                        main_changed_during_wal = True
                         if attempt < _MAX_LIVE_RETRIES:
                             continue
                         warnings.warn(
@@ -524,10 +656,11 @@ def decrypt_file(src: str, dst: str, raw_key: bytes,
                             stacklevel=2,
                         )
                     else:
-                        tmp_wal, wal_warn = _try_apply_wal(
+                        tmp_wal, wal_warn, wal_mtime_ns = _try_apply_wal(
                             src, tmp_main, dst_dir, dst_base, orig_pages, enc_key, mac_key
                         )
                         if _src_changed(src, orig_sig):
+                            main_changed_during_wal = True
                             _safe_unlink(tmp_wal)
                             tmp_wal = None
                             if attempt < _MAX_LIVE_RETRIES:
@@ -542,6 +675,8 @@ def decrypt_file(src: str, dst: str, raw_key: bytes,
                             wal_verified = True
 
                 if wal_verified and tmp_wal is not None:
+                    align_ns = max(orig_src_mtime_ns, wal_mtime_ns) if wal_mtime_ns is not None else orig_src_mtime_ns
+                    _align_mtime_ns(tmp_wal, align_ns)
                     os.replace(tmp_wal, dst)
                     tmp_wal = None
                     return "ok"
@@ -551,6 +686,11 @@ def decrypt_file(src: str, dst: str, raw_key: bytes,
                 except Exception as exc:  # noqa: BLE001
                     return "err:corrupt:%s" % exc
 
+                if apply_wal and wal_warn is None and not main_changed_during_wal and wal_mtime_ns is not None:
+                    align_ns = max(orig_src_mtime_ns, wal_mtime_ns)
+                else:
+                    align_ns = orig_src_mtime_ns
+                _align_mtime_ns(tmp_main, align_ns)
                 os.replace(tmp_main, dst)
                 tmp_main = None
                 return "ok"
@@ -563,14 +703,16 @@ def decrypt_file(src: str, dst: str, raw_key: bytes,
 
 
 def decrypt_storage(db_storage: str, out_dir: str, raw_key: bytes,
-                    rounds: int = KDF_ROUNDS, verbose: bool = True):
-    """解密整个 db_storage 目录，返回 (成功数, 失败列表)。"""
+                    rounds: int = KDF_ROUNDS, verbose: bool = True,
+                    only_core: bool = False, prune_stale: bool = False):
+    """解密整个 db_storage 目录（或仅核心归档库），返回 (成功数, 失败列表)。"""
     try:
         if os.path.islink(db_storage) or not os.path.isdir(db_storage):
             return 0, []
     except OSError:
         return 0, []
     ok, failed = 0, []
+    expected_rels: Set[str] = set()
     for base, dirs, files in os.walk(db_storage, followlinks=False, onerror=lambda _e: None):
         dirs[:] = sorted(
             d for d in dirs
@@ -591,6 +733,10 @@ def decrypt_storage(db_storage: str, out_dir: str, raw_key: bytes,
             if not stat.S_ISREG(st.st_mode):
                 continue
             rel = os.path.relpath(src, db_storage)
+            rel_norm = rel.replace("\\", "/")
+            if only_core and not paths.is_archive_core_db(rel_norm):
+                continue
+            expected_rels.add(rel_norm)
             dst = os.path.join(out_dir, rel)
             try:
                 r = decrypt_file(src, dst, raw_key, rounds)
@@ -604,6 +750,8 @@ def decrypt_storage(db_storage: str, out_dir: str, raw_key: bytes,
                 failed.append((rel, r))
                 if verbose:
                     print("  FAIL %-42s %s" % (rel, r))
+    if prune_stale:
+        _prune_stale_dbs(out_dir, expected_rels)
     return ok, failed
 
 

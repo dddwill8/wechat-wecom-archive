@@ -11,6 +11,7 @@ import stat
 import struct
 import subprocess
 import tempfile
+import time
 import unittest
 import warnings
 from dataclasses import dataclass
@@ -1021,6 +1022,212 @@ class SqlcipherTest(unittest.TestCase):
             self.assertEqual(d_link["format"], "unreadable")
             self.assertEqual(d_link["reason"], "unreadable")
             self.assertTrue(d_link["error"])
+
+    def test_is_archive_core_db_and_decrypt_storage_only_core_prune_stale(self):
+        from wxarchive import paths as wx_paths
+
+        for rel in (
+            "message/message_0.db",
+            "message/message_12.db",
+            "message\\message_3.db",
+            "contact/contact.db",
+            "session/session.db",
+            "hardlink/hardlink.db",
+        ):
+            self.assertTrue(wx_paths.is_archive_core_db(rel), msg=rel)
+
+        for rel in (
+            "",
+            "sns/sns.db",
+            "favorite/favorite.db",
+            "head_image/head_image.db",
+            "message/message_fts.db",
+            "message/message_fts_0.db",
+            "message/message_.db",
+            "message/message_abc.db",
+            "message/sub/message_0.db",
+            "extra/contact/contact.db",
+            "../contact/contact.db",
+            "contact/contact.db.bak",
+            "misc/other.db",
+        ):
+            self.assertFalse(wx_paths.is_archive_core_db(rel), msg=rel)
+
+        with tempfile.TemporaryDirectory() as d:
+            plain_src_dir = os.path.join(d, "plain_src")
+            os.makedirs(plain_src_dir, exist_ok=True)
+            plain_db, _ = _build_plain_db_and_wal(plain_src_dir)
+            valid_src, _ = self._encrypt_plain_db_and_wal(d, plain_db, None, name="core_tpl")
+            with open(valid_src, "rb") as f:
+                valid_enc = f.read()
+
+            stor_in = os.path.join(d, "db_storage")
+            stor_out = os.path.join(d, "decrypted")
+            old_ns = (int(time.time()) - 10) * 1_000_000_000
+
+            core_rels = [
+                os.path.join("message", "message_0.db"),
+                os.path.join("message", "message_12.db"),
+                os.path.join("contact", "contact.db"),
+                os.path.join("session", "session.db"),
+                os.path.join("hardlink", "hardlink.db"),
+            ]
+            extra_rels = [
+                os.path.join("sns", "sns.db"),
+                os.path.join("favorite", "favorite.db"),
+                os.path.join("misc", "other.db"),
+            ]
+            for rel in core_rels + extra_rels:
+                p = os.path.join(stor_in, rel)
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                with open(p, "wb") as f:
+                    f.write(valid_enc)
+                os.utime(p, ns=(old_ns, old_ns))
+
+            # 预置待清理的历史无关/已删库、保留的非 .db 文件与外部软链（绝不跟随或删除软链）
+            outside_target = os.path.join(d, "outside.db")
+            with open(outside_target, "wb") as f:
+                f.write(b"outside-sentinel")
+            for stale_rel in (
+                os.path.join("sns", "sns.db"),
+                os.path.join("favorite", "favorite.db"),
+                os.path.join("message", "message_99.db"),
+                os.path.join("deep", "nested", "old.db"),
+            ):
+                sp = os.path.join(stor_out, stale_rel)
+                os.makedirs(os.path.dirname(sp), exist_ok=True)
+                with open(sp, "wb") as f:
+                    f.write(b"stale")
+            keep_txt = os.path.join(stor_out, "keep_dir", "note.txt")
+            os.makedirs(os.path.dirname(keep_txt), exist_ok=True)
+            with open(keep_txt, "wb") as f:
+                f.write(b"keep")
+            sym_db = os.path.join(stor_out, "sym_dir", "linked.db")
+            os.makedirs(os.path.dirname(sym_db), exist_ok=True)
+            os.symlink(outside_target, sym_db)
+
+            ok1, failed1 = sqlcipher.decrypt_storage(
+                stor_in, stor_out, self.raw_key, rounds=self.rounds,
+                verbose=False, only_core=True, prune_stale=True,
+            )
+            self.assertEqual(ok1, len(core_rels))
+            self.assertEqual(failed1, [])
+
+            # 仅存在 4 类核心库 + 预置的非 .db 与软链（无隐藏清单文件）
+            actual_files = set()
+            for base, _, files in os.walk(stor_out, followlinks=False):
+                for name in files:
+                    self.assertFalse(name.startswith("."), msg=f"unexpected hidden file: {name}")
+                    actual_files.add(os.path.relpath(os.path.join(base, name), stor_out))
+            self.assertEqual(
+                actual_files,
+                set(core_rels) | {os.path.join("keep_dir", "note.txt"), os.path.join("sym_dir", "linked.db")},
+            )
+            self.assertFalse(os.path.exists(os.path.join(stor_out, "sns")))
+            self.assertFalse(os.path.exists(os.path.join(stor_out, "favorite")))
+            self.assertFalse(os.path.exists(os.path.join(stor_out, "deep")))
+            with open(outside_target, "rb") as f:
+                self.assertEqual(f.read(), b"outside-sentinel")
+
+            # 二次运行：全部未变动核心库跳过写盘，st_ino 不变且仍计入 ok
+            inodes_before = {rel: os.stat(os.path.join(stor_out, rel)).st_ino for rel in core_rels}
+            with mock.patch("wxarchive.sqlcipher.tempfile.NamedTemporaryFile", side_effect=AssertionError("should not write tmp")):
+                ok2, failed2 = sqlcipher.decrypt_storage(
+                    stor_in, stor_out, self.raw_key, rounds=self.rounds,
+                    verbose=False, only_core=True, prune_stale=True,
+                )
+            self.assertEqual(ok2, len(core_rels))
+            self.assertEqual(failed2, [])
+            inodes_after = {rel: os.stat(os.path.join(stor_out, rel)).st_ino for rel in core_rels}
+            self.assertEqual(inodes_after, inodes_before)
+
+    def test_decrypt_file_incremental_skip_and_invalidation(self):
+        with tempfile.TemporaryDirectory() as d:
+            src_db, dst_db = self._make_encrypted_pair(d)
+            wal_path = src_db + "-wal"
+            with open(wal_path, "rb") as f:
+                orig_wal = f.read()
+            os.remove(wal_path)
+
+            t_base = (int(time.time()) - 20) * 1_000_000_000
+            t_wal_1 = t_base + 5_000_000_000
+            t_wal_2 = t_base + 8_000_000_000
+            t_main_2 = t_base + 12_000_000_000
+            os.utime(src_db, ns=(t_base, t_base))
+
+            # 1) 首次解密对齐 mtime_ns
+            self.assertEqual(sqlcipher.decrypt_file(src_db, dst_db, self.raw_key, rounds=self.rounds), "ok")
+            st1 = os.stat(dst_db)
+            self.assertEqual(st1.st_mtime_ns, t_base)
+
+            # 2) 静置满 2 秒且未变动：跳过重解与临时文件写入，st_ino 不变
+            with mock.patch("wxarchive.sqlcipher.tempfile.NamedTemporaryFile", side_effect=AssertionError("should not write tmp")):
+                self.assertEqual(sqlcipher.decrypt_file(src_db, dst_db, self.raw_key, rounds=self.rounds), "ok")
+            self.assertEqual(os.stat(dst_db).st_ino, st1.st_ino)
+
+            # 3) 2 秒静置窗口内新建/修改：绝不跳过
+            now_ns = time.time_ns()
+            os.utime(src_db, ns=(now_ns, now_ns))
+            self.assertEqual(sqlcipher.decrypt_file(src_db, dst_db, self.raw_key, rounds=self.rounds), "ok")
+            st_fresh = os.stat(dst_db)
+            self.assertNotEqual(st_fresh.st_ino, st1.st_ino)
+            self.assertEqual(sqlcipher.decrypt_file(src_db, dst_db, self.raw_key, rounds=self.rounds), "ok")
+            st_fresh2 = os.stat(dst_db)
+            self.assertNotEqual(st_fresh2.st_ino, st_fresh.st_ino)
+
+            # 复原为静置时间并重新基线化
+            os.utime(src_db, ns=(t_base, t_base))
+            self.assertEqual(sqlcipher.decrypt_file(src_db, dst_db, self.raw_key, rounds=self.rounds), "ok")
+            st_base = os.stat(dst_db)
+            self.assertEqual(st_base.st_mtime_ns, t_base)
+
+            # 4) 新增 -wal：立即重解合并 WAL 并对齐为 wal mtime_ns
+            with open(wal_path, "wb") as f:
+                f.write(orig_wal)
+            os.utime(wal_path, ns=(t_wal_1, t_wal_1))
+            self.assertEqual(sqlcipher.decrypt_file(src_db, dst_db, self.raw_key, rounds=self.rounds), "ok")
+            st_wal1 = os.stat(dst_db)
+            self.assertNotEqual(st_wal1.st_ino, st_base.st_ino)
+            self.assertEqual(st_wal1.st_mtime_ns, t_wal_1)
+            con = sqlite3.connect(dst_db)
+            self.assertIn("wal-committed-row", [r[0] for r in con.execute("SELECT body FROM msg").fetchall()])
+            con.close()
+
+            # 5) -wal 未变动且静置满 2 秒：跳过重解，st_ino 不变
+            with mock.patch("wxarchive.sqlcipher.tempfile.NamedTemporaryFile", side_effect=AssertionError("should not write tmp")):
+                self.assertEqual(sqlcipher.decrypt_file(src_db, dst_db, self.raw_key, rounds=self.rounds), "ok")
+            self.assertEqual(os.stat(dst_db).st_ino, st_wal1.st_ino)
+
+            # 6) -wal 追加/修改（mtime 变化）：立即重解
+            os.utime(wal_path, ns=(t_wal_2, t_wal_2))
+            self.assertEqual(sqlcipher.decrypt_file(src_db, dst_db, self.raw_key, rounds=self.rounds), "ok")
+            st_wal2 = os.stat(dst_db)
+            self.assertNotEqual(st_wal2.st_ino, st_wal1.st_ino)
+            self.assertEqual(st_wal2.st_mtime_ns, t_wal_2)
+
+            # 7) 删除 -wal：立即重解并回退为仅含主库内容
+            os.remove(wal_path)
+            self.assertEqual(sqlcipher.decrypt_file(src_db, dst_db, self.raw_key, rounds=self.rounds), "ok")
+            st_nowal = os.stat(dst_db)
+            self.assertNotEqual(st_nowal.st_ino, st_wal2.st_ino)
+            self.assertEqual(st_nowal.st_mtime_ns, t_base)
+            con = sqlite3.connect(dst_db)
+            self.assertNotIn("wal-committed-row", [r[0] for r in con.execute("SELECT body FROM msg").fetchall()])
+            con.close()
+
+            # 8) 主库修改（mtime 变化）：立即重解
+            os.utime(src_db, ns=(t_main_2, t_main_2))
+            self.assertEqual(sqlcipher.decrypt_file(src_db, dst_db, self.raw_key, rounds=self.rounds), "ok")
+            st_main2 = os.stat(dst_db)
+            self.assertNotEqual(st_main2.st_ino, st_nowal.st_ino)
+            self.assertEqual(st_main2.st_mtime_ns, t_main_2)
+
+            # 9) dst 被篡改为非 SQLite 文件但时间戳与大小匹配：不得跳过，必须重解修复
+            with open(dst_db, "wb") as f:
+                f.write(b"\x00" * os.path.getsize(src_db))
+            os.utime(dst_db, ns=(t_main_2, t_main_2))
+            self.assertEqual(sqlcipher.decrypt_file(src_db, dst_db, self.raw_key, rounds=self.rounds), "ok")
+            self.assertTrue(sqlcipher.looks_like_sqlite(dst_db))
 
 
 class MediaTest(unittest.TestCase):
