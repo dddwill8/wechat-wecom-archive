@@ -682,6 +682,44 @@ window.addEventListener("hashchange", () => {
 """
 
 
+_MAX_HUB_READ_BYTES = 64 * 1024 * 1024
+
+
+def _hub_matches_existing(target_hub: str, items: List[dict]) -> bool:
+    """校验既有非软链 archive_hub.html 除动态 generated 时间外是否与当前账号快照完全一致。"""
+    marker = "__HUB_DATA__"
+    if marker not in HUB_HTML:
+        return False
+    prefix, suffix = HUB_HTML.split(marker, 1)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = -1
+    try:
+        fd = os.open(target_hub, flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > _MAX_HUB_READ_BYTES:
+            return False
+        with os.fdopen(fd, "r", encoding="utf-8") as f:
+            fd = -1
+            existing = f.read()
+    except (OSError, UnicodeDecodeError):
+        return False
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    if not existing.startswith(prefix) or not existing.endswith(suffix):
+        return False
+    raw_end = len(existing) - len(suffix) if suffix else len(existing)
+    raw_json = existing[len(prefix):raw_end]
+    try:
+        old_data = json.loads(raw_json)
+    except (ValueError, TypeError):
+        return False
+    return isinstance(old_data, dict) and old_data.get("accounts") == items
+
+
 def build_hub(
     hub_path: Optional[str] = None,
     wechat_dir: Optional[str] = None,
@@ -716,6 +754,9 @@ def build_hub(
             "built_at": a.built_at,
             "src": rel_url,
         })
+
+    if _is_nonlink_regfile(target_hub) and _hub_matches_existing(target_hub, items):
+        return target_hub
 
     data = {
         "generated": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),

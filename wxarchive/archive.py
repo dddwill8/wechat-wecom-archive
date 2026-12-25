@@ -999,21 +999,35 @@ class Builder:
         self.close()
 
     # ---------------------------------------------------------------- 元数据
-    def load_contacts(self) -> None:
+    def load_contacts(self) -> bool:
         p = os.path.join(self.dec, "contact", "contact.db")
         if not media_mod._is_safe_regular_file(p, self.dec):
-            return
+            return False
+        existing = {
+            u: (n or "", r or "", nk or "")
+            for u, n, r, nk in self.cur.execute(
+                "select username, name, remark, nick from contacts"
+            )
+        }
+        pending: Dict[str, Tuple[str, str, str]] = {}
         con = _open_ro_sqlite(p)
         try:
             for username, remark, nick in con.execute(
                     "select username, remark, nick_name from contact"):
                 name = remark or nick or username
                 self.names[username] = name
-                self.cur.execute(
-                    "insert or replace into contacts(username,name,remark,nick) values(?,?,?,?)",
-                    (username, name, remark or "", nick or ""))
+                pending[username] = (name, remark or "", nick or "")
         finally:
             con.close()
+        changed = False
+        for username, row_val in pending.items():
+            if existing.get(username) != row_val:
+                self.cur.execute(
+                    "insert or replace into contacts(username,name,remark,nick) values(?,?,?,?)",
+                    (username, row_val[0], row_val[1], row_val[2]),
+                )
+                changed = True
+        return changed
 
     def load_talkers(self) -> None:
         """Msg_<md5> 表名 → 会话 id：把已知 username 全部算一遍 md5 反查。"""
@@ -1557,7 +1571,7 @@ class Builder:
             (msg_rowid, fts_text, talker_name, uid),
         )
 
-    def _sync_talker_names(self) -> None:
+    def _sync_talker_names(self) -> bool:
         """通讯录有更新时，同步刷新历史消息与 msg_fts 中仍为旧名的 talker_name。"""
         stale = []
         for talker, old_name in self.cur.execute(
@@ -1566,12 +1580,15 @@ class Builder:
             new_name = self.names.get(talker)
             if new_name and new_name != (old_name or ""):
                 stale.append((talker, new_name))
+        changed = False
         for talker, new_name in stale:
             rows = self.cur.execute(
                 "select rowid, uid, text, quoted from messages"
                 " where talker=? and (talker_name is null or talker_name != ?)",
                 (talker, new_name),
             ).fetchall()
+            if not rows:
+                continue
             for msg_rowid, uid, mtext, mquoted in rows:
                 fts_text = (mtext or "") + ("\n" + mquoted if mquoted else "")
                 self._update_fts_row(msg_rowid, uid, fts_text, new_name)
@@ -1579,8 +1596,10 @@ class Builder:
                 "update messages set talker_name=? where talker=? and (talker_name is null or talker_name != ?)",
                 (new_name, talker, new_name),
             )
+            changed = True
+        return changed
 
-    def _rebuild_sessions(self) -> None:
+    def _rebuild_sessions(self) -> bool:
         latest_names: Dict[str, str] = {}
         for talker, tname in self.cur.execute(
             "select talker, talker_name from messages"
@@ -1593,14 +1612,35 @@ class Builder:
             "select talker, count(*), COALESCE(MIN(CASE WHEN ts > 0 THEN ts END), 0),"
             " COALESCE(max(ts), 0) from messages group by talker"
         ).fetchall()
-        self.cur.execute("delete from sessions")
+        existing_sessions = {
+            talker: (name or "", int(cnt or 0), int(first_ts or 0), int(last_ts or 0))
+            for talker, name, cnt, first_ts, last_ts in self.cur.execute(
+                "select talker, name, msg_count, first_ts, last_ts from sessions"
+            )
+        }
+        new_sessions: Dict[str, Tuple[str, int, int, int]] = {}
         for talker, cnt, first_ts, last_ts in agg:
             name = self.names.get(talker) or latest_names.get(talker) or talker
-            self.cur.execute(
-                "insert or replace into sessions(talker,name,msg_count,first_ts,last_ts)"
-                " values(?,?,?,?,?)",
-                (talker, name, cnt, first_ts, last_ts),
-            )
+            new_sessions[talker] = (name, int(cnt or 0), int(first_ts or 0), int(last_ts or 0))
+        if new_sessions == existing_sessions:
+            return False
+        for removed_talker in existing_sessions.keys() - new_sessions.keys():
+            self.cur.execute("delete from sessions where talker=?", (removed_talker,))
+        for talker, row_val in new_sessions.items():
+            if existing_sessions.get(talker) != row_val:
+                self.cur.execute(
+                    "insert or replace into sessions(talker,name,msg_count,first_ts,last_ts)"
+                    " values(?,?,?,?,?)",
+                    (talker, row_val[0], row_val[1], row_val[2], row_val[3]),
+                )
+        return True
+
+    def _set_meta_if_changed(self, key: str, value: str) -> bool:
+        row = self.cur.execute("select v from meta where k=?", (key,)).fetchone()
+        if row is not None and row[0] == value:
+            return False
+        self.cur.execute("insert or replace into meta(k,v) values(?,?)", (key, value))
+        return True
 
     def _record_media_status(self, uid: str, info: Dict,
                              media_path: Optional[str], media_src: str) -> None:
@@ -1637,12 +1677,15 @@ class Builder:
 
         media_ref_counts: Dict[Tuple, int] = {}
         pending_orphans: List[Tuple[str, Tuple]] = []
+        changed = False
 
         try:
-            self.load_contacts()
+            if self.load_contacts():
+                changed = True
             self.load_talkers()
 
-            ensure_fts_aligned(self.cur)
+            if ensure_fts_aligned(self.cur):
+                changed = True
 
             existing: Dict[str, Tuple[int, str, str, str, str, str, str, str, str, str, int]] = {}
             for (
@@ -1786,6 +1829,7 @@ class Builder:
                                         "update messages set sender=?, sender_name=?, is_self=? where uid=?",
                                         (sender, sname, is_self, uid),
                                     )
+                                    changed = True
                                     cur_sender = sender
                                     cur_sname = sname
                                     cur_is_self = is_self
@@ -1820,6 +1864,7 @@ class Builder:
                                     )
                                     fts_text = info["text"] + ("\n" + info["quoted"] if info.get("quoted") else "")
                                     self._update_fts_row(msg_rowid, uid, fts_text, talker_name)
+                                    changed = True
                                     cur_kind = info["kind"]
                                     cur_text = info["text"]
                                     cur_tname = talker_name
@@ -1902,6 +1947,7 @@ class Builder:
                                             (new_mpath, uid),
                                         )
                                         self._record_media_status(uid, info, new_mpath, new_msrc)
+                                        changed = True
                                         abs_new = os.path.join(self.out_dir, new_mpath)
                                         new_size = _safe_file_size(abs_new)
                                         existing_media[uid] = (new_msrc, new_size, "ok")
@@ -1913,6 +1959,7 @@ class Builder:
                                             (uid,),
                                         )
                                         self._record_media_status(uid, info, None, "")
+                                        changed = True
                                         existing_media[uid] = ("", 0, "missing")
                                         _update_media_refs(cur_media_path, "", old_key=old_media_key)
                                         cur_media_path = ""
@@ -1928,6 +1975,7 @@ class Builder:
                                             (media_path, info["kind"], uid),
                                         )
                                         self._record_media_status(uid, info, media_path, media_src)
+                                        changed = True
                                         abs_new = os.path.join(self.out_dir, media_path)
                                         new_size = _safe_file_size(abs_new)
                                         existing_media[uid] = (media_src, new_size, "ok")
@@ -1937,6 +1985,7 @@ class Builder:
                                         old_m_status = existing_media.get(uid, ("", 0, ""))[2]
                                         if old_m_status != "skipped":
                                             self._record_media_status(uid, info, None, media_src)
+                                            changed = True
                                             s_size = _safe_file_size(media_src)
                                             existing_media[uid] = (media_src, s_size, "skipped")
                                 elif info["kind"] == "record" and info.get("record"):
@@ -1961,6 +2010,7 @@ class Builder:
                                             "update messages set extra=? where uid=?",
                                             (new_extra, uid),
                                         )
+                                        changed = True
                                         cur_extra = new_extra
                                         for old_p, new_p in rec_changes:
                                             _update_media_refs(old_p, new_p, old_key=old_rec_keys.get(old_p))
@@ -2028,19 +2078,35 @@ class Builder:
                                 else:
                                     existing_media[uid] = ("", 0, "missing")
                             self.stats["new"] += 1
+                            changed = True
                 finally:
                     src.close()
 
-            pending_orphans.extend(
-                _dedup_archive_db_media(self.cur, self.out_dir, self._media_dedup)
-            )
-            self._sync_talker_names()
-            self._rebuild_sessions()
-            self.cur.execute("insert or replace into meta(k,v) values('platform','wechat')")
-            self.cur.execute("insert or replace into meta(k,v) values('wxid',?)", (self.account.wxid,))
-            self.cur.execute("insert or replace into meta(k,v) values('built_at',?)",
-                             (datetime.datetime.now().isoformat(timespec="seconds"),))
-            self.con.commit()
+            before_dedup = self.con.total_changes
+            dedup_retired = _dedup_archive_db_media(self.cur, self.out_dir, self._media_dedup)
+            if dedup_retired or self.con.total_changes != before_dedup:
+                changed = True
+            pending_orphans.extend(dedup_retired)
+            if self._sync_talker_names():
+                changed = True
+            if self._rebuild_sessions():
+                changed = True
+            if self._set_meta_if_changed("platform", "wechat"):
+                changed = True
+            if self._set_meta_if_changed("wxid", self.account.wxid):
+                changed = True
+            if not changed:
+                built_row = self.cur.execute("select v from meta where k='built_at'").fetchone()
+                if built_row is None or not built_row[0]:
+                    changed = True
+            if changed:
+                self.cur.execute(
+                    "insert or replace into meta(k,v) values('built_at',?)",
+                    (datetime.datetime.now().isoformat(timespec="seconds"),),
+                )
+                self.con.commit()
+            elif self.con.in_transaction:
+                self.con.rollback()
         except BaseException:
             try:
                 self.con.rollback()
@@ -2051,6 +2117,7 @@ class Builder:
         # 事务提交成功后，基于全表实际活跃物理文件 (st_dev, st_ino) 集合清理孤儿及零引用残留
         _cleanup_orphan_and_unreferenced_media(self.cur, self.out_dir, pending_orphans)
 
+        self.stats["changed"] = changed
         return self.stats
 
     # ---------------------------------------------------------------- 导出

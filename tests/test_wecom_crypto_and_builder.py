@@ -5183,6 +5183,145 @@ class WeComBuilderDedupAndHealTest(unittest.TestCase):
             finally:
                 acon.close()
 
+    def test_wecom_builder_noop_skip_and_change_detection(self):
+        """连续两次无变更 WeComBuilder.run() 返回 changed=False 且不刷新 built_at；新增/自愈/企业名或联系人变更返回 changed=True。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            acc = self._make_account(tmp)
+            dec_dir = os.path.join(tmp, "dec")
+            out_dir = os.path.join(tmp, "out")
+            os.makedirs(out_dir, exist_ok=True)
+            data_msg, _prof_msg, _prof_sess = self._init_dec_dirs(dec_dir)
+            archive_db = os.path.join(out_dir, "archive.db")
+
+            # 创建含同优先级多列（name + real_name）的 user.db，验证次轮不误判 changed
+            user_db = os.path.join(dec_dir, "data", "user.db")
+            ucon = sqlite3.connect(user_db)
+            ucon.execute("CREATE TABLE user_table(id TEXT, name TEXT, real_name TEXT)")
+            ucon.execute("INSERT INTO user_table VALUES('2001', 'Alice', 'Alice Real')")
+            ucon.commit()
+            ucon.close()
+
+            # 创建含超限文件与缺失图片的 message.db
+            big_bytes = b"%PDF-1.7\n" + b"B" * (2 * 1024 * 1024)
+            big_md5 = hashlib.md5(big_bytes).hexdigest()
+            big_dir = os.path.join(acc.profile_dir, "Caches", "Files", "2023-11")
+            os.makedirs(big_dir, exist_ok=True)
+            Path(os.path.join(big_dir, "big.pdf")).write_bytes(big_bytes)
+
+            img_bytes = b"\x89PNG\r\n\x1a\n" + b"I" * 80
+            img_md5 = hashlib.md5(img_bytes).hexdigest()
+
+            dcon = self._create_msg_table(data_msg)
+            dcon.execute(
+                "INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)",
+                (1, "101", "R:NOOP", "2001", 1700000100, 2, b"hello", ""),
+            )
+            dcon.execute(
+                "INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)",
+                (2, "102", "R:NOOP", "2001", 1700000110, 14, b"\x00\x01" + img_md5.encode("ascii"), ""),
+            )
+            dcon.execute(
+                "INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)",
+                (3, "103", "R:NOOP", "2001", 1700000120, 15, f"big.pdf|{len(big_bytes)}|{big_md5}".encode("utf-8"), ""),
+            )
+            dcon.commit()
+            dcon.close()
+
+            # 1) 首轮构建
+            with mock.patch.object(acc, "corp_name", return_value="旧企业"):
+                with wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db, max_media_mb=1) as b1:
+                    st1 = b1.run()
+            self.assertIs(st1["changed"], True)
+            self.assertEqual(st1["new"], 3)
+
+            sentinel_ts = "2020-01-01T00:00:00"
+            acon = sqlite3.connect(archive_db)
+            acon.execute("UPDATE meta SET v=? WHERE k='built_at'", (sentinel_ts,))
+            acon.commit()
+            acon.close()
+
+            # 2) 无变更二次构建（含 user_table 同优先级多列 & 超限跳过文件）：changed=False 且 built_at 不变
+            before_stat = os.lstat(archive_db)
+            with mock.patch.object(acc, "corp_name", return_value="旧企业"):
+                with wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db, max_media_mb=1) as b2:
+                    st2 = b2.run()
+            after_stat = os.lstat(archive_db)
+            self.assertIs(st2["changed"], False)
+            self.assertEqual(st2["new"], 0)
+            self.assertEqual(after_stat.st_mtime_ns, before_stat.st_mtime_ns)
+            acon = sqlite3.connect(archive_db)
+            self.assertEqual(acon.execute("SELECT v FROM meta WHERE k='built_at'").fetchone()[0], sentinel_ts)
+            acon.close()
+
+            # 3) 企业名变更：changed=True
+            with mock.patch.object(acc, "corp_name", return_value="新企业"):
+                with wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db, max_media_mb=1) as b3:
+                    st3 = b3.run()
+            self.assertIs(st3["changed"], True)
+            acon = sqlite3.connect(archive_db)
+            self.assertEqual(acon.execute("SELECT v FROM meta WHERE k='corp_name'").fetchone()[0], "新企业")
+            self.assertNotEqual(acon.execute("SELECT v FROM meta WHERE k='built_at'").fetchone()[0], sentinel_ts)
+            acon.execute("UPDATE meta SET v=? WHERE k='built_at'", (sentinel_ts,))
+            acon.commit()
+            acon.close()
+
+            # 4) 联系人变更：changed=True
+            ucon = sqlite3.connect(user_db)
+            ucon.execute("UPDATE user_table SET real_name='Alice Updated' WHERE id='2001'")
+            ucon.commit()
+            ucon.close()
+            with mock.patch.object(acc, "corp_name", return_value="新企业"):
+                with wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db, max_media_mb=1) as b4:
+                    st4 = b4.run()
+            self.assertIs(st4["changed"], True)
+            acon = sqlite3.connect(archive_db)
+            self.assertEqual(acon.execute("SELECT name FROM contacts WHERE username='2001'").fetchone()[0], "Alice Updated")
+            acon.execute("UPDATE meta SET v=? WHERE k='built_at'", (sentinel_ts,))
+            acon.commit()
+            acon.close()
+
+            # 5) 媒体自愈（补入缺失图片）：changed=True
+            img_dir = os.path.join(acc.profile_dir, "Caches", "Images", "2023-11")
+            os.makedirs(img_dir, exist_ok=True)
+            Path(os.path.join(img_dir, img_md5 + ".png")).write_bytes(img_bytes)
+            with mock.patch.object(acc, "corp_name", return_value="新企业"):
+                with wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db, max_media_mb=1) as b5:
+                    st5 = b5.run()
+            self.assertIs(st5["changed"], True)
+            self.assertEqual(st5["media_ok"], 1)
+            acon = sqlite3.connect(archive_db)
+            self.assertNotEqual(acon.execute("SELECT v FROM meta WHERE k='built_at'").fetchone()[0], sentinel_ts)
+            acon.execute("UPDATE meta SET v=? WHERE k='built_at'", (sentinel_ts,))
+            acon.commit()
+            acon.close()
+
+            # 6) 新增消息：changed=True
+            dcon = sqlite3.connect(data_msg)
+            dcon.execute(
+                "INSERT INTO message_table VALUES(?,?,?,?,?,?,?,?)",
+                (4, "104", "R:NOOP", "2001", 1700000130, 2, b"new msg", ""),
+            )
+            dcon.commit()
+            dcon.close()
+            with mock.patch.object(acc, "corp_name", return_value="新企业"):
+                with wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db, max_media_mb=1) as b6:
+                    st6 = b6.run()
+            self.assertIs(st6["changed"], True)
+            self.assertEqual(st6["new"], 1)
+            acon = sqlite3.connect(archive_db)
+            acon.execute("UPDATE meta SET v=? WHERE k='built_at'", (sentinel_ts,))
+            acon.commit()
+            acon.close()
+
+            # 7) 再次无变更同步：changed=False
+            with mock.patch.object(acc, "corp_name", return_value="新企业"):
+                with wecom_builder.WeComBuilder(acc, dec_dir, out_dir, archive_db, max_media_mb=1) as b7:
+                    st7 = b7.run()
+            self.assertIs(st7["changed"], False)
+            acon = sqlite3.connect(archive_db)
+            self.assertEqual(acon.execute("SELECT v FROM meta WHERE k='built_at'").fetchone()[0], sentinel_ts)
+            acon.close()
+
 
 class WeComCryptoDiagnosticsTest(unittest.TestCase):
     """Issue #89：diagnose_db_file 与 diagnose_profile_dbs 脱敏诊断与失败阶段区分测试。"""
