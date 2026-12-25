@@ -441,7 +441,10 @@ def _wx_decrypt(args) -> int:
         if verbose:
             _print_wx_db_diagnostics(acc, parsed, indent="  ")
         return 1
-    ok, failed = sqlcipher.decrypt_storage(acc.db_storage, os.path.join(base, "decrypted"), key, rounds)
+    ok, failed = sqlcipher.decrypt_storage(
+        acc.db_storage, os.path.join(base, "decrypted"), key, rounds,
+        only_core=True, prune_stale=True,
+    )
     print("解密完成：%d 个成功，%d 个失败" % (ok, len(failed)))
     if verbose:
         _print_wx_db_diagnostics(acc, parsed, indent="  ")
@@ -513,7 +516,10 @@ def _wx_run(args) -> int:
         save_keys(base, keys)
 
     print("\n解密数据库…")
-    ok, failed = sqlcipher.decrypt_storage(acc.db_storage, os.path.join(base, "decrypted"), key, rounds)
+    ok, failed = sqlcipher.decrypt_storage(
+        acc.db_storage, os.path.join(base, "decrypted"), key, rounds,
+        only_core=True, prune_stale=True,
+    )
     print("  %d 个库解密成功，%d 个失败" % (ok, len(failed)))
     if verbose:
         _print_wx_db_diagnostics(acc, (key, rounds, key.hex()), indent="  ")
@@ -1345,7 +1351,10 @@ def _sync_wechat(
     try:
         base = workdir(wx_dir)
         print("账号：%s（复用已保存密钥 %s…）" % (_clean_term_line(acc.wxid), key_hex[:8]))
-        ok, failed = sqlcipher.decrypt_storage(acc.db_storage, os.path.join(base, "decrypted"), key_bytes, rounds)
+        ok, failed = sqlcipher.decrypt_storage(
+            acc.db_storage, os.path.join(base, "decrypted"), key_bytes, rounds,
+            only_core=True, prune_stale=True,
+        )
         print("  解密完成：%d 个成功，%d 个失败" % (ok, len(failed)))
         if not ok:
             print("告警：个人微信账号 %s 没有任何数据库成功解密，已中止导出。" % _clean_term_line(acc.wxid))

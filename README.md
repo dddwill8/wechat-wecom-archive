@@ -178,7 +178,7 @@ wxarchive_data/
 ├── chats.md          # 按会话汇总导出的全量 Markdown
 ├── md_exports/       # 执行 `md` 子命令时的默认定向切片导出目录（按需生成）
 ├── media/            # 解密/提取后的高清图片、视频、办公文件（含合并转发内部媒体）
-├── decrypted/        # 解密并完成 WAL 离线合并的原始微信 SQLCipher 数据库镜像（自动跳过 *_fts.db 缓存库）
+├── decrypted/        # 解密并完成 WAL 离线合并的核心归档库镜像（仅保留 4 类核心库，未变动库增量跳过重解并自动清理无关旧库）
 └── keys.json         # 数据库密钥缓存（权限 0600，严禁提交到 Git）
 ```
 
@@ -196,7 +196,7 @@ wecom_data/
     ├── chats.md      # 按会话汇总的全量 Markdown
     ├── md_exports/   # 执行 `md` 子命令时的默认定向切片导出目录（按需生成）
     ├── media/        # 精准匹配并修正真实扩展名后的高清图片、视频、文件
-    └── decrypted/    # 解密并完成 WAL 离线合并的 data/、profile/ 与 cache_mapping/ 数据库
+    └── decrypted/    # 解密并完成 WAL 离线合并的 data/、profile/ 与 cache_mapping/ 数据库（过滤 FTS 缓存库，未变动库增量跳过重解并自动清理残留旧库）
 ```
 
 ---
@@ -222,7 +222,7 @@ wecom_data/
 | `hub` | `[--hub PATH] [--wechat-dir DIR] [--wecom-dir DIR] [--alias ID=NAME]... [--open]` | 仅应用 `--alias`（覆盖默认企业名称，`ID=` 清除后自动回退）并只读扫描双端有效归档生成/刷新统一导航壳页 `archive_hub.html` |
 | `doctor` | — | 检查客户端、SIP、工具链、Python 依赖、FTS5、账号目录（企微附带企业名称）、密钥有效性与归档统计 |
 | `key` | `[--seconds 45] [--no-restart] [--max-dump-mb 1536]` | 提取并缓存数据库密钥到 `keys.json`（个人微信断点模式用 `--seconds` ≥ 1 与 `--no-restart`；企微内存导出用 `--max-dump-mb` ≥ 0，`0` 不限） |
-| `decrypt` | `[--all]` | 解密原始数据库到 `decrypted/`（双端自动离线合并 `*-wal` 并校验回退；个人微信自动跳过 `*_fts.db`；`--all` 批量解密已解锁企微） |
+| `decrypt` | `[--all]` | 解密原始数据库到 `decrypted/`（双端自动离线合并 `*-wal` 并校验回退；个人微信仅解密核心归档库，双端对未变动库增量跳过重解并清理 `decrypted/` 残留旧库；`--all` 批量解密已解锁企微） |
 | `export` | `[--all] [--max-media-mb 50] [--viewer-limit 0]` | 基于已解密库执行媒体处理、归一化入库并生成全部导出产物（`--max-media-mb` ≥ 0，`0` 不限；`--viewer-limit` ≥ 0，`0` 导出全部） |
 | `run` | `[--no-capture] [--all] [--max-media-mb 50] [--viewer-limit 0] [--seconds 45] [--no-restart] [--max-dump-mb 1536]` | 一键跑通全流程：密钥检查/提取 → 解密 → 媒体处理 → 增量入库 → 导出全部产物（各数值参数边界同上） |
 | `list` | — | 按最近活跃时间倒序列出已归档会话 ID、名称、消息数与起止日期 |
