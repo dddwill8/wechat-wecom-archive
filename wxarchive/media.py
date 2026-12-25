@@ -29,17 +29,21 @@
 """
 from __future__ import annotations
 
+import ctypes
 import datetime
+import errno
 import filecmp
 import hashlib
 import io
 import math
 import os
 import re
+import secrets
 import shutil
 import stat
 import struct
 import subprocess
+import sys
 import tempfile
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
@@ -928,6 +932,96 @@ def find_file(account, title: str, ts: int,
     return None
 
 
+_CLONE_NOFOLLOW = 0x0001
+_CLONE_NOOWNERCOPY = 0x0002
+_LIBC_CLONEFILE = None
+_LIBC_CLONEFILE_CHECKED = False
+
+
+def _get_clonefile_func():
+    global _LIBC_CLONEFILE, _LIBC_CLONEFILE_CHECKED
+    if _LIBC_CLONEFILE_CHECKED:
+        return _LIBC_CLONEFILE
+    _LIBC_CLONEFILE_CHECKED = True
+    if sys.platform != "darwin":
+        return None
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        fn = getattr(libc, "clonefile", None)
+        if fn is None:
+            return None
+        fn.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32]
+        fn.restype = ctypes.c_int
+        _LIBC_CLONEFILE = fn
+    except OSError:
+        _LIBC_CLONEFILE = None
+    return _LIBC_CLONEFILE
+
+
+def _darwin_clonefile(src: str, dst: str) -> int:
+    """调用 macOS libc.clonefile 创建写时复制独立副本；返回 0 成功，否则返回 errno 正整数。"""
+    fn = _get_clonefile_func()
+    if fn is None:
+        return errno.ENOSYS
+    ctypes.set_errno(0)
+    rc = fn(os.fsencode(src), os.fsencode(dst), _CLONE_NOFOLLOW | _CLONE_NOOWNERCOPY)
+    if rc == 0:
+        return 0
+    err = ctypes.get_errno()
+    return err if err else errno.EIO
+
+
+def _try_clonefile_atomic(
+    src: str, out_dir: str, dst: str, src_st: os.stat_result
+) -> bool:
+    """优先使用 macOS APFS clonefile 克隆至同目录独占随机临时文件并收敛 0o600 后原子发布。"""
+    if sys.platform != "darwin":
+        return False
+    for _ in range(8):
+        tmp_path = os.path.join(out_dir, ".tmp_%s" % secrets.token_hex(12))
+        if os.path.lexists(tmp_path):
+            continue
+        err = _darwin_clonefile(src, tmp_path)
+        if err == errno.EEXIST:
+            continue
+        if err != 0:
+            return False
+        tmp_fd = -1
+        try:
+            tmp_fd = os.open(
+                tmp_path,
+                os.O_RDONLY
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0)
+                | getattr(os, "O_CLOEXEC", 0),
+            )
+            tmp_st = os.fstat(tmp_fd)
+            if (
+                not stat.S_ISREG(tmp_st.st_mode)
+                or os.path.samestat(src_st, tmp_st)
+                or tmp_st.st_size != src_st.st_size
+            ):
+                raise OSError("clonefile result validation failed")
+            os.fchmod(tmp_fd, 0o600)
+            os.close(tmp_fd)
+            tmp_fd = -1
+            os.replace(tmp_path, dst)
+            return True
+        except OSError:
+            if tmp_fd >= 0:
+                try:
+                    os.close(tmp_fd)
+                except OSError:
+                    pass
+            try:
+                if os.path.lexists(tmp_path):
+                    os.unlink(tmp_path)
+            except OSError:
+                pass
+            return False
+    return False
+
+
 def copy_media(src: str, out_dir: str, name: str) -> str:
     _validate_output_name(name)
     src_fd = _open_regular_ro(src)
@@ -941,12 +1035,18 @@ def copy_media(src: str, out_dir: str, name: str) -> str:
             dst_st = None
         if dst_st is not None and stat.S_ISREG(dst_st.st_mode):
             if os.path.samestat(src_st, dst_st):
-                os.chmod(dst, 0o600)
-                return dst
-            if dst_st.st_size == src_st.st_size and filecmp.cmp(src, dst, shallow=False):
+                if dst_st.st_nlink == 1:
+                    os.chmod(dst, 0o600)
+                    return dst
+                # 硬链接指向源端时绝不 chmod，转为独立写时复制/流式拷贝断开硬链接
+            elif dst_st.st_size == src_st.st_size and filecmp.cmp(src, dst, shallow=False):
                 os.chmod(dst, 0o600)
                 return dst
 
+        if _try_clonefile_atomic(src, out_dir, dst, src_st):
+            return dst
+
+        os.lseek(src_fd, 0, os.SEEK_SET)
         tmp_fd, tmp_path = tempfile.mkstemp(prefix=".tmp_", dir=out_dir)
         try:
             os.fchmod(tmp_fd, 0o600)
