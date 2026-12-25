@@ -3175,6 +3175,122 @@ class WechatArchiveTest(unittest.TestCase):
                 self.assertEqual((ow_out / upgraded_rel).read_bytes(), img_big)
                 self.assertEqual(changes, [(shared_rel, upgraded_rel)])
 
+    def test_builder_noop_skip_and_change_detection(self) -> None:
+        """连续两次无变更 Builder.run() 返回 changed=False 且不刷新 built_at；新增/改名/自愈返回 changed=True。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            acc_root = base / "xwechat_files" / "wxid_noop"
+            dec_dir = base / "decrypted"
+            out_dir = base / "out"
+            out_dir.mkdir(parents=True)
+            archive_db = out_dir / "archive.db"
+
+            acc = Account(root=str(acc_root), container=tmp, wxid="wxid_noop")
+            talker = "wxid_peer"
+            tbl = "Msg_" + acc.md5(talker)
+            ts0 = 1767225600
+            h_img = "12121212343434345656565678787878"
+
+            _init_contact_db(
+                dec_dir / "contact" / "contact.db",
+                [("wxid_noop", "", "Me"), (talker, "旧备注", "Peer")],
+            )
+            _init_session_db(dec_dir / "session" / "session.db", [talker])
+            _init_msg_db(
+                dec_dir / "message" / "message_0.db",
+                [(1, "wxid_noop"), (2, talker)],
+                tbl,
+                [
+                    (1, 10, 1, ts0, "你好", b"", 0, 2),
+                    (2, 11, 3, ts0 + 5, f'<msg><img md5="{h_img}" /></msg>', b"", 0, 2),
+                ],
+            )
+
+            # 1) 首轮构建：changed=True
+            with Builder(acc, str(dec_dir), str(out_dir), str(archive_db)) as b1:
+                st1 = b1.run(verbose=False)
+            self.assertIs(st1["changed"], True)
+            self.assertEqual(st1["new"], 2)
+
+            # 将 built_at 置为历史值以便无 sleep 精确验证是否刷新
+            sentinel_ts = "2020-01-01T00:00:00"
+            con = sqlite3.connect(str(archive_db))
+            con.execute("UPDATE meta SET v=? WHERE k='built_at'", (sentinel_ts,))
+            con.commit()
+            con.close()
+
+            # 2) 无任何变更的次轮：changed=False，built_at 不变，不改写 archive.db
+            before_stat = os.lstat(str(archive_db))
+            with Builder(acc, str(dec_dir), str(out_dir), str(archive_db)) as b2:
+                st2 = b2.run(verbose=False)
+            after_stat = os.lstat(str(archive_db))
+            self.assertIs(st2["changed"], False)
+            self.assertEqual(st2["new"], 0)
+            self.assertEqual(after_stat.st_mtime_ns, before_stat.st_mtime_ns)
+            con = sqlite3.connect(str(archive_db))
+            self.assertEqual(con.execute("SELECT v FROM meta WHERE k='built_at'").fetchone()[0], sentinel_ts)
+            con.close()
+
+            # 3) 新增消息：changed=True 且 built_at 刷新
+            _init_msg_db(
+                dec_dir / "message" / "message_0.db",
+                [(1, "wxid_noop"), (2, talker)],
+                tbl,
+                [
+                    (1, 10, 1, ts0, "你好", b"", 0, 2),
+                    (2, 11, 3, ts0 + 5, f'<msg><img md5="{h_img}" /></msg>', b"", 0, 2),
+                    (3, 12, 1, ts0 + 10, "新消息", b"", 0, 2),
+                ],
+            )
+            with Builder(acc, str(dec_dir), str(out_dir), str(archive_db)) as b3:
+                st3 = b3.run(verbose=False)
+            self.assertIs(st3["changed"], True)
+            self.assertEqual(st3["new"], 1)
+            con = sqlite3.connect(str(archive_db))
+            self.assertNotEqual(con.execute("SELECT v FROM meta WHERE k='built_at'").fetchone()[0], sentinel_ts)
+            con.execute("UPDATE meta SET v=? WHERE k='built_at'", (sentinel_ts,))
+            con.commit()
+            con.close()
+
+            # 4) 联系人改名：changed=True 且 built_at 刷新
+            _init_contact_db(
+                dec_dir / "contact" / "contact.db",
+                [("wxid_noop", "", "Me"), (talker, "新备注", "Peer")],
+            )
+            with Builder(acc, str(dec_dir), str(out_dir), str(archive_db)) as b4:
+                st4 = b4.run(verbose=False)
+            self.assertIs(st4["changed"], True)
+            self.assertEqual(st4["new"], 0)
+            con = sqlite3.connect(str(archive_db))
+            self.assertNotEqual(con.execute("SELECT v FROM meta WHERE k='built_at'").fetchone()[0], sentinel_ts)
+            self.assertEqual(con.execute("SELECT name FROM sessions WHERE talker=?", (talker,)).fetchone()[0], "新备注")
+            con.execute("UPDATE meta SET v=? WHERE k='built_at'", (sentinel_ts,))
+            con.commit()
+            con.close()
+
+            # 5) 媒体自愈（补入缺失图片）：changed=True 且 built_at 刷新
+            month = media_mod._month_dir(ts0 + 5)
+            img_dir = Path(acc.attach_dir) / acc.md5(talker) / month / "Img"
+            img_dir.mkdir(parents=True, exist_ok=True)
+            (img_dir / f"{h_img}.dat").write_bytes(b"\x89PNG\r\n\x1a\n" + b"P" * 64)
+            with Builder(acc, str(dec_dir), str(out_dir), str(archive_db)) as b5:
+                st5 = b5.run(verbose=False)
+            self.assertIs(st5["changed"], True)
+            self.assertEqual(st5["media_ok"], 1)
+            con = sqlite3.connect(str(archive_db))
+            self.assertNotEqual(con.execute("SELECT v FROM meta WHERE k='built_at'").fetchone()[0], sentinel_ts)
+            con.execute("UPDATE meta SET v=? WHERE k='built_at'", (sentinel_ts,))
+            con.commit()
+            con.close()
+
+            # 6) 自愈完成后的再次无变更同步：changed=False
+            with Builder(acc, str(dec_dir), str(out_dir), str(archive_db)) as b6:
+                st6 = b6.run(verbose=False)
+            self.assertIs(st6["changed"], False)
+            con = sqlite3.connect(str(archive_db))
+            self.assertEqual(con.execute("SELECT v FROM meta WHERE k='built_at'").fetchone()[0], sentinel_ts)
+            con.close()
+
 
 if __name__ == "__main__":
     unittest.main()

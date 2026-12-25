@@ -23,7 +23,7 @@
 - **完整还原复杂消息与附件**：文字、引用回复、**多层嵌套合并转发（连同转发包内的图片、视频与文件）**、图文混排、外链/公众号/小程序卡片、已缓存语音转文字、高清图片、视频与办公文件均自动解开落盘并修正真实后缀。
 - **零服务端单文件离线浏览 (`index.html` / `archive_hub.html`)**：双击即看、全量消息按页懒加载无截断；支持关键词实时检索、日期区间与快捷时间片筛选、合并转发面包屑下钻、图片灯箱放大与视频内联播放，内置勾选批选与交互式 Markdown 导出弹窗；通过 `wxarchive sync` / `wxarchive hub` 可生成双端统一离线导航壳页 `archive_hub.html`，在同一页面内无缝切换查看个人微信与所有已归档企业微信账号（企业微信账号默认自动展示纯离线提取的企业名称，多账号同名时自动消歧，仍支持 `--alias` 自定义覆盖）。
 - **定向 Markdown 切片打包 (`md`)**：支持按会话、起止时间、关键词精准导出独立打包目录（`chat.md` + 精简 `media/`）或直链本机绝对路径的单文件 `.md`，适配知识库沉淀、分享归档与 AI 上下文投喂。
-- **极简依赖与安全增量**：仅依赖 `pycryptodome` 与 `zstandard`；首次抓取密钥缓存至 `0600` 权限的 `keys.json` 后即可重新开启 SIP，日常 `--no-capture` 幂等增量同步、不重复入库，自动补齐新增语音转文字与自愈升级损坏/低清图片，并在单账号 `media/` 内按文件内容哈希自动去重（macOS 同盘优先使用 APFS `clonefile` 写时复制克隆，绝不改动源端权限）、自动合并存量重复附件并回收无引用孤儿文件。
+- **极简依赖与安全增量**：仅依赖 `pycryptodome` 与 `zstandard`；首次抓取密钥缓存至 `0600` 权限的 `keys.json` 后即可重新开启 SIP，日常 `--no-capture` 幂等增量同步、不重复入库，自动补齐新增语音转文字与自愈升级损坏/低清图片，并在单账号 `media/` 内按文件内容哈希自动去重（macOS 同盘优先使用 APFS `clonefile` 写时复制克隆，绝不改动源端权限）、自动合并存量重复附件并回收无引用孤儿文件；本轮无新增消息、无资料变动且无自愈变更时，自动跳过 `archive.db` 构建时间戳刷新及重复重写导出文件与导航壳页，实现定时同步零无效写盘。
 
 ---
 
@@ -218,13 +218,13 @@ wecom_data/
 
 | 子命令 | 主要参数与默认值 | 功能说明 |
 |---|---|---|
-| `sync` | `[--wxid ID] [--hub PATH] [--wechat-dir DIR] [--wecom-dir DIR] [--alias ID=NAME]... [--open] [--max-media-mb 50] [--viewer-limit 0]` | 双端日常免抓密钥增量同步（个人微信 + 全部已解锁企业微信），应用别名并刷新 `archive_hub.html`（企微默认自动展示企业名称，`--open` 自动打开） |
+| `sync` | `[--wxid ID] [--hub PATH] [--wechat-dir DIR] [--wecom-dir DIR] [--alias ID=NAME]... [--open] [--max-media-mb 50] [--viewer-limit 0]` | 双端日常免抓密钥增量同步（个人微信 + 全部已解锁企业微信），应用别名并刷新 `archive_hub.html`（企微默认自动展示企业名称，`--open` 自动打开）；无数据变更且导出文件齐全时静默跳过重复生成 `export.jsonl`、`chats.md`、`index.html` 与 `archive_hub.html`（参数变化或文件缺失时自动重生成） |
 | `hub` | `[--hub PATH] [--wechat-dir DIR] [--wecom-dir DIR] [--alias ID=NAME]... [--open]` | 仅应用 `--alias`（覆盖默认企业名称，`ID=` 清除后自动回退）并只读扫描双端有效归档生成/刷新统一导航壳页 `archive_hub.html` |
 | `doctor` | — | 检查客户端、SIP、工具链、Python 依赖、FTS5、账号目录（企微附带企业名称）、密钥有效性与归档统计 |
 | `key` | `[--seconds 45] [--no-restart] [--max-dump-mb 1536]` | 提取并缓存数据库密钥到 `keys.json`（个人微信断点模式用 `--seconds` ≥ 1 与 `--no-restart`；企微内存导出用 `--max-dump-mb` ≥ 0，`0` 不限） |
 | `decrypt` | `[--all]` | 解密原始数据库到 `decrypted/`（双端自动离线合并 `*-wal` 并校验回退；个人微信仅解密核心归档库，双端对未变动库增量跳过重解并清理 `decrypted/` 残留旧库；`--all` 批量解密已解锁企微） |
-| `export` | `[--all] [--max-media-mb 50] [--viewer-limit 0]` | 基于已解密库执行媒体处理、归一化入库并生成全部导出产物（`--max-media-mb` ≥ 0，`0` 不限；`--viewer-limit` ≥ 0，`0` 导出全部） |
-| `run` | `[--no-capture] [--all] [--max-media-mb 50] [--viewer-limit 0] [--seconds 45] [--no-restart] [--max-dump-mb 1536]` | 一键跑通全流程：密钥检查/提取 → 解密 → 媒体处理 → 增量入库 → 导出全部产物（各数值参数边界同上） |
+| `export` | `[--all] [--max-media-mb 50] [--viewer-limit 0]` | 基于已解密库执行媒体处理、归一化入库并生成全部导出产物（`--max-media-mb` ≥ 0，`0` 不限；`--viewer-limit` ≥ 0，`0` 导出全部）；无数据变更且导出文件齐全时静默跳过重复生成 `export.jsonl`、`chats.md`、`index.html` 与 `archive_hub.html`（参数变化或文件缺失时自动重生成） |
+| `run` | `[--no-capture] [--all] [--max-media-mb 50] [--viewer-limit 0] [--seconds 45] [--no-restart] [--max-dump-mb 1536]` | 一键跑通全流程：密钥检查/提取 → 解密 → 媒体处理 → 增量入库 → 导出全部产物（各数值参数边界同上）；无数据变更且导出文件齐全时静默跳过重复生成 `export.jsonl`、`chats.md`、`index.html` 与 `archive_hub.html`（参数变化或文件缺失时自动重生成） |
 | `list` | — | 按最近活跃时间倒序列出已归档会话 ID、名称、消息数与起止日期 |
 | `search <关键词>` | `[--limit 30]` | 基于 SQLite FTS5 `trigram` 执行中文子串全文检索（`--limit` ≥ 1） |
 | `md` | `[-t/--talker 会话] [--from 起始] [--to 结束] [-k/--keyword 词] [-o/--out 路径] [--no-copy-media]` | 按会话（模糊匹配）、时间范围（`YYYY-MM-DD` 或 `YYYY-MM-DD HH:MM`）与关键词切片导出带图 Markdown |

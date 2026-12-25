@@ -2113,5 +2113,187 @@ class WeChatDiagnosticsAndLoggingTest(unittest.TestCase):
             self.assertNotIn(raw_wrong.hex(), buf_run.getvalue().lower())
 
 
+class SkipNoopExportCliTest(unittest.TestCase):
+    """验证 _wx_export / _wx_run / _wecom_export_one 的零变更跳过与重生成触发条件。"""
+
+    def _init_wx_decrypted(self, work_dir: str, acc: paths.Account, talker: str, msg_text: str) -> None:
+        dec = Path(work_dir) / "decrypted"
+        (dec / "contact").mkdir(parents=True, exist_ok=True)
+        (dec / "session").mkdir(parents=True, exist_ok=True)
+        (dec / "message").mkdir(parents=True, exist_ok=True)
+
+        ccon = sqlite3.connect(str(dec / "contact" / "contact.db"))
+        ccon.execute("CREATE TABLE IF NOT EXISTS contact(username TEXT, remark TEXT, nick_name TEXT)")
+        ccon.execute("DELETE FROM contact")
+        ccon.execute("INSERT INTO contact VALUES(?,?,?)", (acc.wxid, "", "Me"))
+        ccon.execute("INSERT INTO contact VALUES(?,?,?)", (talker, "Alice", "Alice"))
+        ccon.commit()
+        ccon.close()
+
+        scon = sqlite3.connect(str(dec / "session" / "session.db"))
+        scon.execute("CREATE TABLE IF NOT EXISTS SessionTable(username TEXT)")
+        scon.execute("DELETE FROM SessionTable")
+        scon.execute("INSERT INTO SessionTable VALUES(?)", (talker,))
+        scon.commit()
+        scon.close()
+
+        tbl = "Msg_" + acc.md5(talker)
+        mcon = sqlite3.connect(str(dec / "message" / "message_0.db"))
+        mcon.execute("CREATE TABLE IF NOT EXISTS Name2Id(user_name TEXT)")
+        mcon.execute("DELETE FROM Name2Id")
+        mcon.execute("INSERT INTO Name2Id(rowid, user_name) VALUES(1, ?)", (acc.wxid,))
+        mcon.execute("INSERT INTO Name2Id(rowid, user_name) VALUES(2, ?)", (talker,))
+        mcon.execute(f"DROP TABLE IF EXISTS [{tbl}]")
+        mcon.execute(
+            f"CREATE TABLE [{tbl}]("
+            "local_id INTEGER, server_id INTEGER, local_type INTEGER,"
+            "create_time INTEGER, message_content BLOB, packed_info_data BLOB,"
+            "WCDB_CT_message_content INTEGER, real_sender_id INTEGER)"
+        )
+        mcon.execute(f"INSERT INTO [{tbl}] VALUES(1, 10, 1, 1767225600, ?, ?, 0, 2)", (msg_text, b""))
+        mcon.commit()
+        mcon.close()
+
+    def test_wx_export_and_run_skip_noop_and_regenerate_on_triggers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = os.path.join(tmp, "wx_work")
+            acc = paths.Account(wxid="wxid_skip", root=os.path.join(tmp, "wxid_skip"), container=tmp)
+            self._init_wx_decrypted(work, acc, "wxid_peer", "hello")
+            cli.save_keys(work, {"wxid_skip": {"db_key": "aa" * 32, "kdf_rounds": 4000}})
+
+            exports = [os.path.join(work, f) for f in ("export.jsonl", "chats.md", "index.html")]
+            args = SimpleNamespace(workdir=work, wxid=None, max_media_mb=50, viewer_limit=0)
+
+            # 1) 首轮 _wx_export 生成全部产物并记录 meta['viewer_limit']
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch("wxarchive.cli.paths.pick_account", return_value=acc))
+                stack.enter_context(mock.patch("wxarchive.cli.media_mod.derive_media_key", return_value=None))
+                stack.enter_context(mock.patch("wxarchive.cli.hub_mod.maybe_refresh_default_hub", return_value=None))
+                stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+                self.assertEqual(cli._wx_export(args), 0)
+
+            inos_1 = [os.lstat(p).st_ino for p in exports]
+            adb = os.path.join(work, "archive.db")
+            self.assertEqual(cli._read_archive_meta_value(adb, "viewer_limit"), "0")
+
+            # 2) 无变更次轮 _wx_export：3 个文件 st_ino 全部保持不变，且输出正常汇总
+            buf_skip = io.StringIO()
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch("wxarchive.cli.paths.pick_account", return_value=acc))
+                stack.enter_context(mock.patch("wxarchive.cli.media_mod.derive_media_key", return_value=None))
+                stack.enter_context(mock.patch("wxarchive.cli.hub_mod.maybe_refresh_default_hub", return_value=None))
+                stack.enter_context(contextlib.redirect_stdout(buf_skip))
+                self.assertEqual(cli._wx_export(args), 0)
+            self.assertEqual([os.lstat(p).st_ino for p in exports], inos_1)
+            self.assertIn("1 条", buf_skip.getvalue())
+            self.assertIn("1 个会话", buf_skip.getvalue())
+
+            # 3) 无变更 _wx_run：3 个文件 st_ino 同样保持不变
+            run_args = SimpleNamespace(
+                workdir=work, wxid=None, max_media_mb=50, viewer_limit=0,
+                no_capture=True, no_restart=True, seconds=10, verbose=False,
+            )
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch("wxarchive.cli.paths.pick_account", return_value=acc))
+                stack.enter_context(mock.patch("wxarchive.cli.sqlcipher.test_key", return_value=True))
+                stack.enter_context(mock.patch("wxarchive.cli.sqlcipher.decrypt_storage", return_value=(1, [])))
+                stack.enter_context(mock.patch("wxarchive.cli.media_mod.derive_media_key", return_value=None))
+                stack.enter_context(mock.patch("wxarchive.cli.hub_mod.maybe_refresh_default_hub", return_value=None))
+                stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+                self.assertEqual(cli._wx_run(run_args), 0)
+            self.assertEqual([os.lstat(p).st_ino for p in exports], inos_1)
+
+            # 4) 删除任一导出文件（export.jsonl / chats.md / index.html）立即触发重生成
+            for missing_p in exports:
+                os.unlink(missing_p)
+                with contextlib.ExitStack() as stack:
+                    stack.enter_context(mock.patch("wxarchive.cli.paths.pick_account", return_value=acc))
+                    stack.enter_context(mock.patch("wxarchive.cli.media_mod.derive_media_key", return_value=None))
+                    stack.enter_context(mock.patch("wxarchive.cli.hub_mod.maybe_refresh_default_hub", return_value=None))
+                    stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+                    self.assertEqual(cli._wx_export(args), 0)
+                self.assertTrue(os.path.isfile(missing_p))
+
+            # 5) 调整 viewer_limit 立即触发重生成并更新 meta['viewer_limit']
+            old_index_ino = os.lstat(exports[2]).st_ino
+            args_lim = SimpleNamespace(workdir=work, wxid=None, max_media_mb=50, viewer_limit=10)
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch("wxarchive.cli.paths.pick_account", return_value=acc))
+                stack.enter_context(mock.patch("wxarchive.cli.media_mod.derive_media_key", return_value=None))
+                stack.enter_context(mock.patch("wxarchive.cli.hub_mod.maybe_refresh_default_hub", return_value=None))
+                stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+                self.assertEqual(cli._wx_export(args_lim), 0)
+            self.assertEqual(cli._read_archive_meta_value(adb, "viewer_limit"), "10")
+            new_inos_lim = [os.lstat(p).st_ino for p in exports]
+            self.assertNotEqual(new_inos_lim[2], old_index_ino)
+
+            # 再用相同的 viewer_limit=10 无变更跑一次 -> 再次跳过
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch("wxarchive.cli.paths.pick_account", return_value=acc))
+                stack.enter_context(mock.patch("wxarchive.cli.media_mod.derive_media_key", return_value=None))
+                stack.enter_context(mock.patch("wxarchive.cli.hub_mod.maybe_refresh_default_hub", return_value=None))
+                stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+                self.assertEqual(cli._wx_export(args_lim), 0)
+            self.assertEqual([os.lstat(p).st_ino for p in exports], new_inos_lim)
+
+            # 6) 替换 index.html 为软链时不得跳过
+            os.unlink(exports[2])
+            decoy = os.path.join(tmp, "decoy.html")
+            Path(decoy).write_text("decoy", encoding="utf-8")
+            os.symlink(decoy, exports[2])
+            self.assertFalse(cli._should_skip_full_export({"changed": False}, work, adb, 10))
+
+            # 7) 自定义测试桩返回不含 changed 键的 st 时保持向后兼容，照常导出
+            self.assertFalse(cli._should_skip_full_export({"new": 0, "dup": 1}, work, adb, 10))
+
+    def test_wecom_export_one_skip_noop_and_regenerate_on_triggers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vid = "1688800000009501"
+            adir = os.path.join(tmp, vid)
+            dec = os.path.join(adir, "decrypted")
+            os.makedirs(os.path.join(dec, "data"), exist_ok=True)
+            data_msg = os.path.join(dec, "data", "message.db")
+            con = sqlite3.connect(data_msg)
+            con.execute(
+                "CREATE TABLE message_table("
+                "message_id INTEGER, server_id TEXT, conversation_id TEXT,"
+                "sender_id TEXT, send_time INTEGER, content_type INTEGER, content BLOB, extra_content TEXT)"
+            )
+            con.execute(
+                "INSERT INTO message_table VALUES(1, '501', 'R:S95', '2001', 1767225600, 2, ?, '')",
+                (b"hi wecom",),
+            )
+            con.commit()
+            con.close()
+
+            acc = WeComAccount(
+                vid=vid,
+                container=tmp,
+                data_root=os.path.join(tmp, "data"),
+                profile_id="",
+                profile_dir="",
+            )
+            exports = [os.path.join(adir, f) for f in ("export.jsonl", "chats.md", "index.html")]
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cli._wecom_export_one(acc, adir, max_media_mb=50, viewer_limit=0), 0)
+            inos_1 = [os.lstat(p).st_ino for p in exports]
+            adb = os.path.join(adir, "archive.db")
+            self.assertEqual(cli._read_archive_meta_value(adb, "viewer_limit"), "0")
+
+            # 无变更次轮：st_ino 全部不变
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                self.assertEqual(cli._wecom_export_one(acc, adir, max_media_mb=50, viewer_limit=0), 0)
+            self.assertEqual([os.lstat(p).st_ino for p in exports], inos_1)
+            self.assertIn("1 条", buf.getvalue())
+            self.assertIn("1 个会话", buf.getvalue())
+
+            # viewer_limit 变化触发重写并更新 meta
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cli._wecom_export_one(acc, adir, max_media_mb=50, viewer_limit=20), 0)
+            self.assertEqual(cli._read_archive_meta_value(adb, "viewer_limit"), "20")
+            self.assertNotEqual(os.lstat(exports[2]).st_ino, inos_1[2])
+
+
 if __name__ == "__main__":
     unittest.main()

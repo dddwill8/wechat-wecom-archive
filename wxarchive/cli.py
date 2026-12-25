@@ -451,6 +451,83 @@ def _wx_decrypt(args) -> int:
     return 0 if ok else 1
 
 
+def _read_archive_meta_value(adb: str, key: str) -> Optional[str]:
+    """只读读取 archive.db 中 meta[key]；文件缺失、为软链或异常时返回 None。"""
+    if not hub_mod._is_nonlink_regfile(adb):
+        return None
+    con: Optional[sqlite3.Connection] = None
+    try:
+        con = archive_mod._open_ro_sqlite(adb)
+        row = con.execute("SELECT v FROM meta WHERE k=?", (key,)).fetchone()
+        return None if (row is None or row[0] is None) else str(row[0])
+    except (sqlite3.Error, OSError):
+        return None
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except sqlite3.Error:
+                pass
+
+
+def _sync_viewer_limit_meta(adb: str, viewer_limit: int) -> None:
+    """全量导出完成后，仅在 meta['viewer_limit'] 不同或缺失时写入最新值。"""
+    if not hub_mod._is_nonlink_regfile(adb):
+        return
+    target = str(viewer_limit)
+    if _read_archive_meta_value(adb, "viewer_limit") == target:
+        return
+    con: Optional[sqlite3.Connection] = None
+    try:
+        con = sqlite3.connect(adb)
+        con.execute("CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT)")
+        con.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('viewer_limit', ?)", (target,))
+        con.commit()
+    except (sqlite3.Error, OSError):
+        pass
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except sqlite3.Error:
+                pass
+
+
+def _count_archive_exports(adb: str) -> Tuple[int, int]:
+    """只读统计 archive.db 中 (messages, sessions) 条数，供跳过导出时输出汇总提示。"""
+    if not hub_mod._is_nonlink_regfile(adb):
+        return 0, 0
+    con: Optional[sqlite3.Connection] = None
+    try:
+        con = archive_mod._open_ro_sqlite(adb)
+        n = int(con.execute("SELECT COUNT(*) FROM messages").fetchone()[0] or 0)
+        m = int(con.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] or 0)
+        return n, m
+    except (sqlite3.Error, OSError):
+        return 0, 0
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except sqlite3.Error:
+                pass
+
+
+def _should_skip_full_export(st: dict, base_dir: str, adb: str, viewer_limit: int) -> bool:
+    """判定是否可跳过重写 export.jsonl、chats.md、index.html。
+
+    仅当 Builder.run 返回显式 changed=False（缺键视为需导出以兼容测试桩）、
+    三个导出产物均为已存在的非软链常规文件，且 viewer_limit 与 meta 一致时返回 True。
+    """
+    if not isinstance(st, dict) or st.get("changed") is not False:
+        return False
+    for fname in ("export.jsonl", "chats.md", "index.html"):
+        if not hub_mod._is_nonlink_regfile(os.path.join(base_dir, fname)):
+            return False
+    recorded = _read_archive_meta_value(adb, "viewer_limit")
+    return recorded is not None and recorded == str(viewer_limit)
+
+
 def _wx_export(args) -> int:
     base = workdir(args.workdir)
     acc = paths.pick_account(args.wxid)
@@ -465,16 +542,26 @@ def _wx_export(args) -> int:
         print("媒体密钥派生失败，图片只能保留 .dat 原文件")
 
     adb = os.path.join(base, "archive.db")
+    jsonl_path = os.path.join(base, "export.jsonl")
+    md_path = os.path.join(base, "chats.md")
+    html_path = os.path.join(base, "index.html")
     with archive_mod.Builder(acc, dec, base, adb, media_key=mk,
                              max_media_mb=args.max_media_mb) as b:
         st = b.run()
-        n = b.export_jsonl(os.path.join(base, "export.jsonl"))
-        m = b.export_markdown(os.path.join(base, "chats.md"))
-    html = viewer.build(adb, os.path.join(base, "index.html"), limit=args.viewer_limit)
+        skip_export = _should_skip_full_export(st, base, adb, args.viewer_limit)
+        if not skip_export:
+            n = b.export_jsonl(jsonl_path)
+            m = b.export_markdown(md_path)
+    if skip_export:
+        n, m = _count_archive_exports(adb)
+        html = html_path
+    else:
+        html = viewer.build(adb, html_path, limit=args.viewer_limit)
+        _sync_viewer_limit_meta(adb, args.viewer_limit)
     print("新增 %d 条，跳过重复 %d 条；媒体命中 %d，缺失 %d，超出体积上限未拷贝 %d"
           % (st["new"], st["dup"], st["media_ok"], st["media_miss"], st["media_skipped"]))
     print("导出：%s（%d 条）  %s（%d 个会话）  %s" % (
-        os.path.join(base, "export.jsonl"), n, os.path.join(base, "chats.md"), m, html))
+        jsonl_path, n, md_path, m, html))
     hub_mod.maybe_refresh_default_hub(explicit_workdir=bool(args.workdir))
     return 0
 
@@ -531,18 +618,28 @@ def _wx_run(args) -> int:
     mk = media_mod.derive_media_key(acc)
     print("  媒体密钥：%s" % (("code=%d" % mk.code) if mk else "派生失败"))
     adb = os.path.join(base, "archive.db")
+    jsonl_path = os.path.join(base, "export.jsonl")
+    md_path = os.path.join(base, "chats.md")
+    html_path = os.path.join(base, "index.html")
     with archive_mod.Builder(acc, os.path.join(base, "decrypted"), base, adb,
                              media_key=mk, max_media_mb=args.max_media_mb) as b:
         st = b.run()
-        n = b.export_jsonl(os.path.join(base, "export.jsonl"))
-        m = b.export_markdown(os.path.join(base, "chats.md"))
-    html = viewer.build(adb, os.path.join(base, "index.html"), limit=args.viewer_limit)
+        skip_export = _should_skip_full_export(st, base, adb, args.viewer_limit)
+        if not skip_export:
+            n = b.export_jsonl(jsonl_path)
+            m = b.export_markdown(md_path)
+    if skip_export:
+        n, m = _count_archive_exports(adb)
+        html = html_path
+    else:
+        html = viewer.build(adb, html_path, limit=args.viewer_limit)
+        _sync_viewer_limit_meta(adb, args.viewer_limit)
     print("  新增 %d 条，重复 %d 条；媒体命中 %d，缺失 %d，超限未拷贝 %d"
           % (st["new"], st["dup"], st["media_ok"], st["media_miss"], st["media_skipped"]))
     print("\n完成：")
     print("  浏览界面  %s" % html)
-    print("  JSONL     %s（%d 条）" % (os.path.join(base, "export.jsonl"), n))
-    print("  Markdown  %s（%d 个会话）" % (os.path.join(base, "chats.md"), m))
+    print("  JSONL     %s（%d 条）" % (jsonl_path, n))
+    print("  Markdown  %s（%d 个会话）" % (md_path, m))
     print("  数据库    %s" % adb)
     hub_mod.maybe_refresh_default_hub(explicit_workdir=bool(args.workdir))
     return 0
@@ -858,16 +955,26 @@ def _wecom_export_one(acc: wecom_paths.WeComAccount, adir: str, max_media_mb: in
         print("账号 %s 还没有解密后的消息库，先运行 decrypt" % acc.vid)
         return 1
     adb = os.path.join(adir, "archive.db")
+    jsonl_path = os.path.join(adir, "export.jsonl")
+    md_path = os.path.join(adir, "chats.md")
+    html_path = os.path.join(adir, "index.html")
     with wecom_builder.WeComBuilder(acc, dec, adir, adb, max_media_mb=max_media_mb) as b:
         st = b.run()
-        n = b.export_jsonl(os.path.join(adir, "export.jsonl"))
-        m = b.export_markdown(os.path.join(adir, "chats.md"))
-    html = viewer.build(adb, os.path.join(adir, "index.html"), limit=viewer_limit)
+        skip_export = _should_skip_full_export(st, adir, adb, viewer_limit)
+        if not skip_export:
+            n = b.export_jsonl(jsonl_path)
+            m = b.export_markdown(md_path)
+    if skip_export:
+        n, m = _count_archive_exports(adb)
+        html = html_path
+    else:
+        html = viewer.build(adb, html_path, limit=viewer_limit)
+        _sync_viewer_limit_meta(adb, viewer_limit)
     print("  新增 %d 条，重复 %d 条；附件命中 %d，未缓存 %d，超限未拷贝 %d"
           % (st["new"], st["dup"], st["media_ok"], st["media_miss"], st["media_skipped"]))
     print("  浏览界面  %s" % html)
-    print("  JSONL     %s（%d 条）" % (os.path.join(adir, "export.jsonl"), n))
-    print("  Markdown  %s（%d 个会话）" % (os.path.join(adir, "chats.md"), m))
+    print("  JSONL     %s（%d 条）" % (jsonl_path, n))
+    print("  Markdown  %s（%d 个会话）" % (md_path, m))
     print("  数据库    %s" % adb)
     return 0
 
@@ -1363,12 +1470,19 @@ def _sync_wechat(
         mk = media_mod.derive_media_key(acc)
         print("  媒体密钥：%s" % (("code=%d" % mk.code) if mk else "派生失败"))
         adb = os.path.join(base, "archive.db")
+        jsonl_path = os.path.join(base, "export.jsonl")
+        md_path = os.path.join(base, "chats.md")
+        html_path = os.path.join(base, "index.html")
         with archive_mod.Builder(acc, os.path.join(base, "decrypted"), base, adb,
                                  media_key=mk, max_media_mb=max_media_mb) as b:
             st = b.run()
-            b.export_jsonl(os.path.join(base, "export.jsonl"))
-            b.export_markdown(os.path.join(base, "chats.md"))
-        viewer.build(adb, os.path.join(base, "index.html"), limit=viewer_limit)
+            skip_export = _should_skip_full_export(st, base, adb, viewer_limit)
+            if not skip_export:
+                b.export_jsonl(jsonl_path)
+                b.export_markdown(md_path)
+        if not skip_export:
+            viewer.build(adb, html_path, limit=viewer_limit)
+            _sync_viewer_limit_meta(adb, viewer_limit)
         print("  新增 %d 条，重复 %d 条；媒体命中 %d，缺失 %d，超限未拷贝 %d"
               % (st["new"], st["dup"], st["media_ok"], st["media_miss"], st["media_skipped"]))
         return 1, False, "个人微信：成功 1 个（%s，新增 %d 条）" % (acc.wxid, st["new"])

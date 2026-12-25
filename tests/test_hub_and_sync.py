@@ -1011,5 +1011,177 @@ class HubCorpNameAndDisambiguationTest(unittest.TestCase):
             self.assertIn("wxarchive -p wecom key", out_hint)
 
 
+class HubAndSyncSkipNoopTest(unittest.TestCase):
+    """验证 build_hub 与 sync 在无数据变更时跳过重写，在缺失文件/参数/别名变化时立即重生成。"""
+
+    def test_build_hub_skips_when_only_generated_changes_and_rebuilds_on_diff(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wx_dir = os.path.join(tmp, "wxarchive_data")
+            wc_dir = os.path.join(tmp, "wecom_data")
+            hub_path = os.path.join(tmp, "archive_hub.html")
+            _make_archive_dir(
+                wx_dir,
+                platform="wechat",
+                wxid="wxid_hub_noop",
+                built_at="2026-12-25T10:00:00",
+                messages=[("t1", "hi", 1767225600)],
+                sessions=[("t1", "Peer", 1, 1767225600, 1767225600)],
+            )
+
+            out1 = hub.build_hub(hub_path=hub_path, wechat_dir=wx_dir, wecom_dir=wc_dir)
+            self.assertEqual(out1, hub_path)
+            ino1 = os.lstat(hub_path).st_ino
+
+            # 人为修改 HTML 里的 generated 时间戳（模拟跨分钟次轮运行），仍应跳过重写
+            raw = Path(hub_path).read_text(encoding="utf-8")
+            updated_raw = re.sub(r'"generated":\s*"[^"]*"', '"generated": "2020-01-01 00:00"', raw, count=1)
+            self.assertNotEqual(raw, updated_raw)
+            Path(hub_path).write_text(updated_raw, encoding="utf-8")
+            ino_modified = os.lstat(hub_path).st_ino
+            out2 = hub.build_hub(hub_path=hub_path, wechat_dir=wx_dir, wecom_dir=wc_dir)
+            self.assertEqual(out2, hub_path)
+            self.assertEqual(os.lstat(hub_path).st_ino, ino_modified)
+
+            # 修改别名（显示名变化）必须触发重写
+            adb = os.path.join(wx_dir, "archive.db")
+            con = sqlite3.connect(adb)
+            con.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('alias', '我的主号')")
+            con.commit()
+            con.close()
+            hub.build_hub(hub_path=hub_path, wechat_dir=wx_dir, wecom_dir=wc_dir)
+            self.assertNotEqual(os.lstat(hub_path).st_ino, ino_modified)
+            self.assertIn("我的主号", Path(hub_path).read_text(encoding="utf-8"))
+
+            # 损坏 hub 文件必须触发重写
+            ino_aliased = os.lstat(hub_path).st_ino
+            Path(hub_path).write_text("<html>broken</html>", encoding="utf-8")
+            hub.build_hub(hub_path=hub_path, wechat_dir=wx_dir, wecom_dir=wc_dir)
+            self.assertNotEqual(os.lstat(hub_path).st_ino, ino_aliased)
+            self.assertIn("我的主号", Path(hub_path).read_text(encoding="utf-8"))
+            self.assertNotEqual(os.lstat(hub_path).st_ino, ino1)
+
+    def test_cmd_sync_noop_preserves_all_output_inodes_and_alias_rebuilds_hub(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wx_dir = os.path.join(tmp, "wxarchive_data")
+            wc_dir = os.path.join(tmp, "wecom_data")
+            hub_path = os.path.join(tmp, "archive_hub.html")
+
+            # 合成个人微信账号与解密库
+            wx_acc = paths.Account(wxid="wxid_sync_noop", root=os.path.join(tmp, "wx_acc"), container=tmp)
+            dec = Path(wx_dir) / "decrypted"
+            (dec / "contact").mkdir(parents=True, exist_ok=True)
+            (dec / "session").mkdir(parents=True, exist_ok=True)
+            (dec / "message").mkdir(parents=True, exist_ok=True)
+            ccon = sqlite3.connect(str(dec / "contact" / "contact.db"))
+            ccon.execute("CREATE TABLE contact(username TEXT, remark TEXT, nick_name TEXT)")
+            ccon.execute("INSERT INTO contact VALUES(?,?,?)", (wx_acc.wxid, "", "Me"))
+            ccon.execute("INSERT INTO contact VALUES(?,?,?)", ("wxid_p", "Peer", "Peer"))
+            ccon.commit()
+            ccon.close()
+            scon = sqlite3.connect(str(dec / "session" / "session.db"))
+            scon.execute("CREATE TABLE SessionTable(username TEXT)")
+            scon.execute("INSERT INTO SessionTable VALUES('wxid_p')")
+            scon.commit()
+            scon.close()
+            tbl = "Msg_" + wx_acc.md5("wxid_p")
+            mcon = sqlite3.connect(str(dec / "message" / "message_0.db"))
+            mcon.execute("CREATE TABLE Name2Id(user_name TEXT)")
+            mcon.execute("INSERT INTO Name2Id(rowid, user_name) VALUES(1, ?)", (wx_acc.wxid,))
+            mcon.execute("INSERT INTO Name2Id(rowid, user_name) VALUES(2, 'wxid_p')")
+            mcon.execute(
+                f"CREATE TABLE [{tbl}]("
+                "local_id INTEGER, server_id INTEGER, local_type INTEGER,"
+                "create_time INTEGER, message_content BLOB, packed_info_data BLOB,"
+                "WCDB_CT_message_content INTEGER, real_sender_id INTEGER)"
+            )
+            mcon.execute(f"INSERT INTO [{tbl}] VALUES(1, 1, 1, 1767225600, 'hello', X'', 0, 2)")
+            mcon.commit()
+            mcon.close()
+            cli.save_keys(wx_dir, {wx_acc.wxid: {"db_key": "aa" * 32, "kdf_rounds": 4000}})
+
+            # 合成企业微信账号与解密库
+            vid = "1688800000009502"
+            wc_acc = WeComAccount(
+                vid=vid,
+                container=tmp,
+                data_root=os.path.join(tmp, "wc_data"),
+                profile_id="",
+                profile_dir="",
+            )
+            wc_dec = Path(wc_dir) / vid / "decrypted" / "data"
+            wc_dec.mkdir(parents=True, exist_ok=True)
+            wcon = sqlite3.connect(str(wc_dec / "message.db"))
+            wcon.execute(
+                "CREATE TABLE message_table("
+                "message_id INTEGER, server_id TEXT, conversation_id TEXT,"
+                "sender_id TEXT, send_time INTEGER, content_type INTEGER, content BLOB, extra_content TEXT)"
+            )
+            wcon.execute(
+                "INSERT INTO message_table VALUES(1, '701', 'R:WC', '2001', 1767225600, 2, ?, '')",
+                (b"wecom hi",),
+            )
+            wcon.commit()
+            wcon.close()
+            cli.save_keys(wc_dir, {vid: {"db_key": "bb" * 16}})
+
+            tracked = [
+                os.path.join(wx_dir, "export.jsonl"),
+                os.path.join(wx_dir, "chats.md"),
+                os.path.join(wx_dir, "index.html"),
+                os.path.join(wc_dir, vid, "export.jsonl"),
+                os.path.join(wc_dir, vid, "chats.md"),
+                os.path.join(wc_dir, vid, "index.html"),
+                hub_path,
+            ]
+
+            def _run_sync(viewer_limit: int = 0, alias: list[str] | None = None) -> int:
+                args = SimpleNamespace(
+                    workdir=None, wxid=None, sync_wxid=None,
+                    wechat_dir=wx_dir, wecom_dir=wc_dir, hub=hub_path,
+                    alias=alias or [], open_browser=False,
+                    max_media_mb=50, viewer_limit=viewer_limit,
+                )
+                with contextlib.ExitStack() as stack:
+                    stack.enter_context(mock.patch("wxarchive.cli.paths.find_accounts", return_value=[wx_acc]))
+                    stack.enter_context(mock.patch("wxarchive.cli.sqlcipher.test_key", return_value=True))
+                    stack.enter_context(mock.patch("wxarchive.cli.sqlcipher.decrypt_storage", return_value=(1, [])))
+                    stack.enter_context(mock.patch("wxarchive.cli.media_mod.derive_media_key", return_value=None))
+                    stack.enter_context(mock.patch("wxarchive.cli.wecom_paths.find_accounts", return_value=[wc_acc]))
+                    stack.enter_context(mock.patch("wxarchive.cli.wecom_crypto.account_has_valid_key", return_value=True))
+                    stack.enter_context(mock.patch("wxarchive.cli.wecom_crypto.decrypt_account", return_value=(1, [])))
+                    stack.enter_context(mock.patch("wxarchive.cli.wecom_crypto.missing_profile_db_labels", return_value=[]))
+                    stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+                    return cli.cmd_sync(args)
+
+            # 1) 首轮 sync：全部产物生成
+            self.assertEqual(_run_sync(viewer_limit=0), 0)
+            inos_1 = {p: os.lstat(p).st_ino for p in tracked}
+
+            # 2) 无变更次轮 sync：所有 7 个产物 st_ino 全部保持不变
+            self.assertEqual(_run_sync(viewer_limit=0), 0)
+            self.assertEqual({p: os.lstat(p).st_ino for p in tracked}, inos_1)
+
+            # 3) 修改 --alias：仅 archive_hub.html 重生成，双端导出文件保持不变
+            self.assertEqual(_run_sync(viewer_limit=0, alias=[f"{vid}=研发企业"]), 0)
+            inos_alias = {p: os.lstat(p).st_ino for p in tracked}
+            self.assertNotEqual(inos_alias[hub_path], inos_1[hub_path])
+            self.assertIn("研发企业", Path(hub_path).read_text(encoding="utf-8"))
+            for p in tracked[:-1]:
+                self.assertEqual(inos_alias[p], inos_1[p])
+
+            # 4) 调整 --viewer-limit：双端导出文件重新生成
+            self.assertEqual(_run_sync(viewer_limit=5), 0)
+            inos_lim = {p: os.lstat(p).st_ino for p in tracked}
+            self.assertNotEqual(inos_lim[os.path.join(wx_dir, "index.html")], inos_alias[os.path.join(wx_dir, "index.html")])
+            self.assertNotEqual(inos_lim[os.path.join(wc_dir, vid, "index.html")], inos_alias[os.path.join(wc_dir, vid, "index.html")])
+
+            # 5) 删除个人微信 chats.md：再次 sync 自动补生成，其他端保持不变
+            wx_md = os.path.join(wx_dir, "chats.md")
+            os.unlink(wx_md)
+            self.assertEqual(_run_sync(viewer_limit=5), 0)
+            self.assertTrue(os.path.isfile(wx_md))
+            self.assertEqual(os.lstat(os.path.join(wc_dir, vid, "index.html")).st_ino, inos_lim[os.path.join(wc_dir, vid, "index.html")])
+
+
 if __name__ == "__main__":
     unittest.main()

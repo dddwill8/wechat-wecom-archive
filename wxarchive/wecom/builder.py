@@ -623,6 +623,9 @@ class WeComBuilder:
             self._voice_transcripts: Dict[str, str] = {}
             self._run_media_miss_uids: Set[str] = set()
             self._claimed_legacy_uids: Set[str] = set()
+            self._changed: bool = False
+            self._existing_contacts: Optional[Dict[str, Tuple[str, str, str]]] = None
+            self._pending_contacts: Dict[str, Tuple[str, str, str]] = {}
 
             self.media_index = wecom_media.WeComMediaIndex(account, decrypted_dir=decrypted_dir)
             self._media_dedup = archive_mod._AccountMediaDedupIndex(self.out_dir)
@@ -682,8 +685,36 @@ class WeComBuilder:
         self.warnings.append(msg)
         warnings.warn(msg, RuntimeWarning, stacklevel=2)
 
+    def _load_existing_contacts(self) -> Dict[str, Tuple[str, str, str]]:
+        if self._existing_contacts is None:
+            self._existing_contacts = {
+                u: (n or "", r or "", nk or "")
+                for u, n, r, nk in self.cur.execute(
+                    "SELECT username, name, remark, nick FROM contacts"
+                )
+            }
+        return self._existing_contacts
+
+    def _flush_contacts(self) -> bool:
+        if not self._pending_contacts:
+            return False
+        existing = self._load_existing_contacts()
+        changed = False
+        for uid, row_val in self._pending_contacts.items():
+            if existing.get(uid) != row_val:
+                self.cur.execute(
+                    "INSERT OR REPLACE INTO contacts(username, name, remark, nick) VALUES(?,?,?,?)",
+                    (uid, row_val[0], row_val[1], row_val[2]),
+                )
+                existing[uid] = row_val
+                changed = True
+        self._pending_contacts.clear()
+        if changed:
+            self._changed = True
+        return changed
+
     def _put_user(self, uid: str, name: str, prio: int,
-                  remark: str = "", nick: str = "") -> None:
+                  remark: str = "", nick: str = "", *, _defer_db: bool = False) -> None:
         uid = str(uid or "").strip()
         name = str(name or "").strip()
         if not uid or not name or name.lower() == "null":
@@ -692,13 +723,22 @@ class WeComBuilder:
         if old is None or prio >= old[0]:
             self._user_prio[uid] = (prio, name)
             self.users[uid] = name
-            self.cur.execute(
-                "INSERT OR REPLACE INTO contacts(username, name, remark, nick) VALUES(?,?,?,?)",
-                (uid, name, remark or "", nick or name),
-            )
+            new_row = (name, remark or "", nick or name)
+            if _defer_db:
+                self._pending_contacts[uid] = new_row
+            else:
+                existing = self._load_existing_contacts()
+                if existing.get(uid) != new_row:
+                    self.cur.execute(
+                        "INSERT OR REPLACE INTO contacts(username, name, remark, nick) VALUES(?,?,?,?)",
+                        (uid, new_row[0], new_row[1], new_row[2]),
+                    )
+                    existing[uid] = new_row
+                    self._changed = True
 
     # ---------------------------------------------------------------- 联系人与会话名
-    def load_contacts(self) -> None:
+    def load_contacts(self) -> bool:
+        self._pending_contacts.clear()
         # 1) Profile Messages1/Session.db -> USER(RID, name, alias)
         p_sess = os.path.join(self.dec, "profile", "Messages1", "Session.db")
         if os.path.isfile(p_sess):
@@ -719,9 +759,9 @@ class WeComBuilder:
                             nm = str(row[1] or "").strip()
                             al = str(row[2] or "").strip() if alias_c and len(row) > 2 else ""
                             if al:
-                                self._put_user(uid, al, 2, remark=al, nick=nm)
+                                self._put_user(uid, al, 2, remark=al, nick=nm, _defer_db=True)
                             if nm:
-                                self._put_user(uid, nm, 1, nick=nm)
+                                self._put_user(uid, nm, 1, nick=nm, _defer_db=True)
             except (sqlite3.Error, ValueError) as exc:
                 self._warn("读取联系人库失败 (%s): %s" % (p_sess, exc))
             finally:
@@ -758,12 +798,13 @@ class WeComBuilder:
                         uid = str(row[0] or "")
                         for (_c, pr), val in zip(picked, list(row)[1:]):
                             if val:
-                                self._put_user(uid, str(val), pr)
+                                self._put_user(uid, str(val), pr, _defer_db=True)
             except (sqlite3.Error, ValueError) as exc:
                 self._warn("读取联系人库失败 (%s): %s" % (u_db, exc))
             finally:
                 if con is not None:
                     con.close()
+        return self._flush_contacts()
 
     def _register_talker_tokens(self, talker: str) -> None:
         for tok in re.findall(r"\d{8,22}", talker):
@@ -1623,8 +1664,10 @@ class WeComBuilder:
             self._seen_server_ids.add(svr_key)
             self._svrid_to_uid[svr_key] = uid
         if upgrade_uid:
+            self._changed = True
             self.stats["upgraded"] += 1
             return 0
+        self._changed = True
         self.stats["new"] += 1
         return 1
 
@@ -2001,6 +2044,7 @@ class WeComBuilder:
         # 0) 清洗存量顶层内部 CDN 长链
         if old_url and wecom_parser._is_cdn_url(old_url):
             self.cur.execute("UPDATE messages SET url='' WHERE uid=?", (target_uid,))
+            self._changed = True
 
         # 1) 存量 record（合并转发）自愈
         if kind == "record" and isinstance(info.get("record"), dict):
@@ -2023,6 +2067,7 @@ class WeComBuilder:
                     "UPDATE messages SET text=?, extra=? WHERE uid=?",
                     (new_text, new_extra, target_uid),
                 )
+                self._changed = True
             if new_text != old_text:
                 fts_text = new_text + ("\n" + old_quoted if old_quoted else "")
                 self._update_fts_row(msg_rowid, target_uid, target_uid, fts_text, talker_name)
@@ -2056,6 +2101,7 @@ class WeComBuilder:
                         (media_path, target_uid),
                     )
                     self._record_media_status(target_uid, info, media_path, media_src)
+                    self._changed = True
                     self._missing_media_uids.discard(target_uid)
                     if target_uid in self._run_media_miss_uids:
                         self._run_media_miss_uids.discard(target_uid)
@@ -2064,6 +2110,7 @@ class WeComBuilder:
                     old_m = self.cur.execute("SELECT status FROM media WHERE uid=?", (target_uid,)).fetchone()
                     if not old_m or old_m[0] != "skipped":
                         self._record_media_status(target_uid, info, "", media_src)
+                        self._changed = True
                     if target_uid in self._run_media_miss_uids:
                         self._run_media_miss_uids.discard(target_uid)
                         self.stats["media_miss"] = max(0, self.stats["media_miss"] - 1)
@@ -2085,6 +2132,7 @@ class WeComBuilder:
                                 (new_mp, target_uid),
                             )
                             self._record_media_status(target_uid, info, new_mp, new_src)
+                            self._changed = True
                             self._missing_media_uids.discard(target_uid)
                             break
             return
@@ -2114,6 +2162,7 @@ class WeComBuilder:
                     (media_path, target_uid),
                 )
                 self._record_media_status(target_uid, info, media_path, media_src)
+                self._changed = True
                 self._missing_media_uids.discard(target_uid)
                 if target_uid in self._run_media_miss_uids:
                     self._run_media_miss_uids.discard(target_uid)
@@ -2125,9 +2174,11 @@ class WeComBuilder:
                         "UPDATE messages SET media_path='', media_kind='video' WHERE uid=?",
                         (target_uid,),
                     )
+                    self._changed = True
                 old_m = self.cur.execute("SELECT status FROM media WHERE uid=?", (target_uid,)).fetchone()
                 if not old_m or old_m[0] != "skipped":
                     self._record_media_status(target_uid, info, "", media_src)
+                    self._changed = True
                 if target_uid in self._run_media_miss_uids:
                     self._run_media_miss_uids.discard(target_uid)
                     self.stats["media_miss"] = max(0, self.stats["media_miss"] - 1)
@@ -2143,6 +2194,7 @@ class WeComBuilder:
                     " VALUES(?,?,?,?,?,?,?,?)",
                     (target_uid, target_uid, "video", info.get("title") or "", "", "", 0, "missing"),
                 )
+                self._changed = True
                 self._missing_media_uids.add(target_uid)
             return
 
@@ -2173,6 +2225,7 @@ class WeComBuilder:
                         " VALUES(?,?,?,?,?,?,?,?)",
                         (target_uid, target_uid, "file", m_name, m_src, old_mp, m_size, "ok"),
                     )
+                    self._changed = True
                     self._missing_media_uids.discard(target_uid)
                     if old_kind != "file" or new_text != old_text:
                         self._migrate_data_fp(
@@ -2201,20 +2254,24 @@ class WeComBuilder:
                     (new_text, media_path, target_uid),
                 )
                 self._record_media_status(target_uid, info, media_path, media_src)
+                self._changed = True
                 self._missing_media_uids.discard(target_uid)
                 if target_uid in self._run_media_miss_uids:
                     self._run_media_miss_uids.discard(target_uid)
                     self.stats["media_miss"] = max(0, self.stats["media_miss"] - 1)
             elif media_src:
-                if old_mp:
-                    self._orphan_media_candidates.add(old_mp)
-                self.cur.execute(
-                    "UPDATE messages SET kind='file', text=?, media_path='', media_kind='file' WHERE uid=?",
-                    (new_text, target_uid),
-                )
+                if meta_changed or old_mp:
+                    if old_mp:
+                        self._orphan_media_candidates.add(old_mp)
+                    self.cur.execute(
+                        "UPDATE messages SET kind='file', text=?, media_path='', media_kind='file' WHERE uid=?",
+                        (new_text, target_uid),
+                    )
+                    self._changed = True
                 old_m = self.cur.execute("SELECT status FROM media WHERE uid=?", (target_uid,)).fetchone()
                 if not old_m or old_m[0] != "skipped" or meta_changed:
                     self._record_media_status(target_uid, info, "", media_src)
+                    self._changed = True
                 if target_uid in self._run_media_miss_uids:
                     self._run_media_miss_uids.discard(target_uid)
                     self.stats["media_miss"] = max(0, self.stats["media_miss"] - 1)
@@ -2230,10 +2287,12 @@ class WeComBuilder:
                     " VALUES(?,?,?,?,?,?,?,?)",
                     (target_uid, target_uid, "file", info.get("title") or "", "", "", 0, "missing"),
                 )
+                self._changed = True
                 self._missing_media_uids.add(target_uid)
             if new_text != old_text:
                 fts_text = new_text + ("\n" + old_quoted if old_quoted else "")
                 self._update_fts_row(msg_rowid, target_uid, target_uid, fts_text, talker_name)
+                self._changed = True
             if old_kind != "file" or new_text != old_text:
                 self._migrate_data_fp(
                     target_uid, old_talker, old_sender, old_ts,
@@ -2250,6 +2309,7 @@ class WeComBuilder:
                 self._orphan_media_candidates.add(old_mp)
                 self.cur.execute("UPDATE messages SET media_path='', media_kind='' WHERE uid=?", (target_uid,))
                 self.cur.execute("DELETE FROM media WHERE uid=? OR id=?", (target_uid, target_uid))
+                self._changed = True
                 old_mp = ""
                 old_mkind = ""
             if not old_mp:
@@ -2267,10 +2327,14 @@ class WeComBuilder:
                         (media_path, target_uid),
                     )
                     self._record_media_status(target_uid, info, media_path, media_src)
+                    self._changed = True
                 else:
                     if old_mkind:
                         self.cur.execute("UPDATE messages SET media_kind='' WHERE uid=?", (target_uid,))
-                    self.cur.execute("DELETE FROM media WHERE uid=? OR id=?", (target_uid, target_uid))
+                        self._changed = True
+                    del_cur = self.cur.execute("DELETE FROM media WHERE uid=? OR id=?", (target_uid, target_uid))
+                    if del_cur.rowcount > 0:
+                        self._changed = True
 
             # 语音时长与转文字增量补全
             new_text = str(info.get("text") or "").strip()
@@ -2280,6 +2344,7 @@ class WeComBuilder:
                     self.cur.execute("UPDATE messages SET text=? WHERE uid=?", (merged_text, target_uid))
                     fts_text = merged_text + ("\n" + old_quoted if old_quoted else "")
                     self._update_fts_row(msg_rowid, target_uid, target_uid, fts_text, talker_name)
+                    self._changed = True
                     self._migrate_data_fp(
                         target_uid, old_talker, old_sender, old_ts,
                         old_kind, old_text, old_quoted, old_url,
@@ -2294,6 +2359,7 @@ class WeComBuilder:
                 self._orphan_media_candidates.add(old_mp)
                 self.cur.execute("UPDATE messages SET media_path='', media_kind='' WHERE uid=?", (target_uid,))
                 self.cur.execute("DELETE FROM media WHERE uid=? OR id=?", (target_uid, target_uid))
+                self._changed = True
                 old_mp = ""
                 old_mkind = ""
             if not old_mp:
@@ -2311,10 +2377,14 @@ class WeComBuilder:
                         (media_path, target_uid),
                     )
                     self._record_media_status(target_uid, info, media_path, media_src)
+                    self._changed = True
                 else:
                     if old_mkind:
                         self.cur.execute("UPDATE messages SET media_kind='' WHERE uid=?", (target_uid,))
-                    self.cur.execute("DELETE FROM media WHERE uid=? OR id=?", (target_uid, target_uid))
+                        self._changed = True
+                    del_cur = self.cur.execute("DELETE FROM media WHERE uid=? OR id=?", (target_uid, target_uid))
+                    if del_cur.rowcount > 0:
+                        self._changed = True
             return
 
     def _sanitize_orphan_record_tree(
@@ -2377,6 +2447,7 @@ class WeComBuilder:
 
             if url_s and wecom_parser._is_cdn_url(url_s):
                 self.cur.execute("UPDATE messages SET url='' WHERE uid=?", (uid_s,))
+                self._changed = True
 
             if uid_s in self._healed_uids:
                 continue
@@ -2394,6 +2465,7 @@ class WeComBuilder:
                         " VALUES(?,?,?,?,?,?,?,?)",
                         (uid_s, uid_s, "video", "", "", "", 0, "missing"),
                     )
+                    self._changed = True
             elif kind_s == "voice":
                 if mp_s:
                     abs_mp = os.path.join(self.out_dir, mp_s)
@@ -2401,14 +2473,25 @@ class WeComBuilder:
                         self._orphan_media_candidates.add(mp_s)
                         self.cur.execute("UPDATE messages SET media_path='', media_kind='' WHERE uid=?", (uid_s,))
                         self.cur.execute("DELETE FROM media WHERE uid=? OR id=?", (uid_s, uid_s))
+                        self._changed = True
                 else:
                     if mk_s:
                         self.cur.execute("UPDATE messages SET media_kind='' WHERE uid=?", (uid_s,))
-                    self.cur.execute("DELETE FROM media WHERE (uid=? OR id=?) AND status!='ok'", (uid_s, uid_s))
+                        self._changed = True
+                    del_cur = self.cur.execute(
+                        "DELETE FROM media WHERE (uid=? OR id=?) AND status!='ok'", (uid_s, uid_s)
+                    )
+                    if del_cur.rowcount > 0:
+                        self._changed = True
             elif kind_s == "emoji" and not mp_s:
                 if mk_s:
                     self.cur.execute("UPDATE messages SET media_kind='' WHERE uid=?", (uid_s,))
-                self.cur.execute("DELETE FROM media WHERE (uid=? OR id=?) AND status!='ok'", (uid_s, uid_s))
+                    self._changed = True
+                del_cur = self.cur.execute(
+                    "DELETE FROM media WHERE (uid=? OR id=?) AND status!='ok'", (uid_s, uid_s)
+                )
+                if del_cur.rowcount > 0:
+                    self._changed = True
             elif kind_s == "record" and extra:
                 try:
                     rec = json.loads(extra)
@@ -2419,6 +2502,7 @@ class WeComBuilder:
                         "UPDATE messages SET extra=? WHERE uid=?",
                         (json.dumps(rec, ensure_ascii=False), uid_s),
                     )
+                    self._changed = True
 
     def _collect_record_media_paths(
         self,
@@ -2601,9 +2685,11 @@ class WeComBuilder:
                 self.cur.execute("DELETE FROM messages WHERE rowid=?", (int(p_rowid),))
                 self.cur.execute("DELETE FROM media WHERE uid=? OR id=?", (p_uid, p_uid))
                 self._delete_fts_row(int(p_rowid), str(p_uid))
+                self._changed = True
 
-    def _sync_talker_names(self) -> None:
+    def _sync_talker_names(self) -> bool:
         """会话名更新或回填时，同步刷新 messages 与 msg_fts 中的 talker_name。"""
+        changed = False
         for tk, nm in self.conv_names.items():
             if not nm or nm == tk:
                 continue
@@ -2622,8 +2708,12 @@ class WeComBuilder:
                 " WHERE talker=? AND (talker_name IS NULL OR talker_name != ?)",
                 (nm, tk, nm),
             )
+            changed = True
+        if changed:
+            self._changed = True
+        return changed
 
-    def _rebuild_sessions(self) -> None:
+    def _rebuild_sessions(self) -> bool:
         latest_names: Dict[str, str] = {}
         for tk, tname in self.cur.execute(
             "SELECT talker, talker_name FROM messages"
@@ -2639,15 +2729,38 @@ class WeComBuilder:
             " COALESCE(MAX(CASE WHEN ts > 0 THEN ts END), 0)"
             " FROM messages GROUP BY talker"
         ).fetchall()
-        self.cur.execute("DELETE FROM sessions")
+        existing_sessions = {
+            tk: (name or "", int(cnt or 0), int(first_ts or 0), int(last_ts or 0))
+            for tk, name, cnt, first_ts, last_ts in self.cur.execute(
+                "SELECT talker, name, msg_count, first_ts, last_ts FROM sessions"
+            )
+        }
+        new_sessions: Dict[str, Tuple[str, int, int, int]] = {}
         for tk, cnt, first_ts, last_ts in agg:
             conv_nm = self.conv_names.get(tk, "")
             sname = conv_nm if (conv_nm and conv_nm != tk) else (latest_names.get(tk) or tk)
-            self.cur.execute(
-                "INSERT OR REPLACE INTO sessions(talker, name, msg_count, first_ts, last_ts)"
-                " VALUES(?,?,?,?,?)",
-                (tk, sname, cnt, first_ts, last_ts),
-            )
+            new_sessions[tk] = (sname, int(cnt or 0), int(first_ts or 0), int(last_ts or 0))
+        if new_sessions == existing_sessions:
+            return False
+        for removed_tk in existing_sessions.keys() - new_sessions.keys():
+            self.cur.execute("DELETE FROM sessions WHERE talker=?", (removed_tk,))
+        for tk, row_val in new_sessions.items():
+            if existing_sessions.get(tk) != row_val:
+                self.cur.execute(
+                    "INSERT OR REPLACE INTO sessions(talker, name, msg_count, first_ts, last_ts)"
+                    " VALUES(?,?,?,?,?)",
+                    (tk, row_val[0], row_val[1], row_val[2], row_val[3]),
+                )
+        self._changed = True
+        return True
+
+    def _set_meta_if_changed(self, key: str, value: str) -> bool:
+        row = self.cur.execute("SELECT v FROM meta WHERE k=?", (key,)).fetchone()
+        if row is not None and row[0] == value:
+            return False
+        self.cur.execute("INSERT OR REPLACE INTO meta(k, v) VALUES(?, ?)", (key, value))
+        self._changed = True
+        return True
 
     @staticmethod
     def _decode_corp_info_cell(val: Any) -> Tuple[str, Dict[int, List[Any]]]:
@@ -2922,17 +3035,21 @@ class WeComBuilder:
         u_db = os.path.join(self.dec, "data", "user.db")
         return self._scan_user_db_corp_name(u_db)
 
-    def run(self) -> Dict[str, int]:
+    def run(self) -> Dict[str, Any]:
         data_msg = os.path.join(self.dec, "data", "message.db")
         prof_msg = os.path.join(self.dec, "profile", "Messages1", "Info.db")
         if not os.path.isfile(data_msg) and not os.path.isfile(prof_msg):
             raise SystemExit("找不到解密后的企业微信消息库（%s 或 %s）" % (data_msg, prof_msg))
 
+        self._changed = False
+        self._existing_contacts = None
+        self._pending_contacts.clear()
         try:
             self.load_contacts()
             self.load_sessions()
             self.load_voice_records()
-            archive_mod.ensure_fts_aligned(self.cur)
+            if archive_mod.ensure_fts_aligned(self.cur):
+                self._changed = True
             self._media_dedup.reset_and_preload(archive_mod._collect_db_referenced_media(self.cur))
             hints = self.account.conv_name_hints()
 
@@ -2942,24 +3059,36 @@ class WeComBuilder:
 
             self._heal_legacy_prof_duplicates()
             self._heal_orphan_db_states()
-            for dup_rel, _dup_key in archive_mod._dedup_archive_db_media(
+            before_dedup = self.con.total_changes
+            dedup_retired = archive_mod._dedup_archive_db_media(
                 self.cur, self.out_dir, self._media_dedup
-            ):
+            )
+            if dedup_retired or self.con.total_changes != before_dedup:
+                self._changed = True
+            for dup_rel, _dup_key in dedup_retired:
                 self._orphan_media_candidates.add(dup_rel)
             self._sync_talker_names()
             self._rebuild_sessions()
-            self.cur.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('platform', 'wecom')")
-            self.cur.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('wxid', ?)", (self.account.vid,))
-            self.cur.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('profile_id', ?)", (self.account.profile_id,))
+            self._set_meta_if_changed("platform", "wecom")
+            self._set_meta_if_changed("wxid", self.account.vid)
+            self._set_meta_if_changed("profile_id", self.account.profile_id)
             corp_name = self._resolve_corp_name()
             if corp_name:
-                self.cur.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('corp_name', ?)", (corp_name,))
-            self.cur.execute(
-                "INSERT OR REPLACE INTO meta(k, v) VALUES('built_at', ?)",
-                (datetime.datetime.now().isoformat(timespec="seconds"),),
-            )
-            self.con.commit()
+                self._set_meta_if_changed("corp_name", corp_name)
+            if not self._changed:
+                built_row = self.cur.execute("SELECT v FROM meta WHERE k='built_at'").fetchone()
+                if built_row is None or not built_row[0]:
+                    self._changed = True
+            if self._changed:
+                self.cur.execute(
+                    "INSERT OR REPLACE INTO meta(k, v) VALUES('built_at', ?)",
+                    (datetime.datetime.now().isoformat(timespec="seconds"),),
+                )
+                self.con.commit()
+            elif self.con.in_transaction:
+                self.con.rollback()
             self._cleanup_orphan_media()
+            self.stats["changed"] = self._changed
             return self.stats
         except BaseException:
             self.con.rollback()
