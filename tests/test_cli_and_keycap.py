@@ -2294,6 +2294,141 @@ class SkipNoopExportCliTest(unittest.TestCase):
             self.assertEqual(cli._read_archive_meta_value(adb, "viewer_limit"), "20")
             self.assertNotEqual(os.lstat(exports[2]).st_ino, inos_1[2])
 
+    def test_stale_viewer_template_refreshes_only_index_html_all_four_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # --- 个人微信：_wx_export、_wx_run、_sync_wechat ---
+            wx_work = os.path.join(tmp, "wx_work")
+            wx_acc = paths.Account(wxid="wxid_tpl", root=os.path.join(tmp, "wxid_tpl"), container=tmp)
+            self._init_wx_decrypted(wx_work, wx_acc, "wxid_peer", "hello")
+            cli.save_keys(wx_work, {"wxid_tpl": {"db_key": "aa" * 32, "kdf_rounds": 4000}})
+            wx_adb = os.path.join(wx_work, "archive.db")
+            wx_jsonl = os.path.join(wx_work, "export.jsonl")
+            wx_md = os.path.join(wx_work, "chats.md")
+            wx_html = os.path.join(wx_work, "index.html")
+            args = SimpleNamespace(workdir=wx_work, wxid=None, max_media_mb=50, viewer_limit=0)
+
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch("wxarchive.cli.paths.pick_account", return_value=wx_acc))
+                stack.enter_context(mock.patch("wxarchive.cli.media_mod.derive_media_key", return_value=None))
+                stack.enter_context(mock.patch("wxarchive.cli.hub_mod.maybe_refresh_default_hub", return_value=None))
+                stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+                self.assertEqual(cli._wx_export(args), 0)
+
+            def _tamper_template(html_p: str) -> None:
+                Path(html_p).write_text("<!DOCTYPE html><html><body>old-template</body></html>", encoding="utf-8")
+
+            def _assert_only_html_refreshed(fn, db_p: str, jsonl_p: str, md_p: str, html_p: str) -> None:
+                _tamper_template(html_p)
+                st_db_before = os.lstat(db_p)
+                built_before = cli._read_archive_meta_value(db_p, "built_at")
+                ino_jsonl = os.lstat(jsonl_p).st_ino
+                ino_md = os.lstat(md_p).st_ino
+                ino_html_old = os.lstat(html_p).st_ino
+                self.assertFalse(viewer.template_matches_existing(html_p))
+
+                fn()
+
+                st_db_after = os.lstat(db_p)
+                self.assertEqual(st_db_after.st_ino, st_db_before.st_ino)
+                self.assertEqual(st_db_after.st_mtime_ns, st_db_before.st_mtime_ns)
+                self.assertEqual(cli._read_archive_meta_value(db_p, "built_at"), built_before)
+                self.assertEqual(os.lstat(jsonl_p).st_ino, ino_jsonl)
+                self.assertEqual(os.lstat(md_p).st_ino, ino_md)
+                self.assertNotEqual(os.lstat(html_p).st_ino, ino_html_old)
+                self.assertTrue(viewer.template_matches_existing(html_p))
+
+                # 再次无变更执行：模板已一致，三份文件均跳过不重写
+                ino_html_new = os.lstat(html_p).st_ino
+                fn()
+                self.assertEqual(os.lstat(jsonl_p).st_ino, ino_jsonl)
+                self.assertEqual(os.lstat(md_p).st_ino, ino_md)
+                self.assertEqual(os.lstat(html_p).st_ino, ino_html_new)
+
+            # 1) _wx_export
+            def _run_wx_export() -> None:
+                with contextlib.ExitStack() as stack:
+                    stack.enter_context(mock.patch("wxarchive.cli.paths.pick_account", return_value=wx_acc))
+                    stack.enter_context(mock.patch("wxarchive.cli.media_mod.derive_media_key", return_value=None))
+                    stack.enter_context(mock.patch("wxarchive.cli.hub_mod.maybe_refresh_default_hub", return_value=None))
+                    stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+                    self.assertEqual(cli._wx_export(args), 0)
+
+            _assert_only_html_refreshed(_run_wx_export, wx_adb, wx_jsonl, wx_md, wx_html)
+
+            # 2) _wx_run
+            run_args = SimpleNamespace(
+                workdir=wx_work, wxid=None, max_media_mb=50, viewer_limit=0,
+                no_capture=True, no_restart=True, seconds=10, verbose=False,
+            )
+
+            def _run_wx_run() -> None:
+                with contextlib.ExitStack() as stack:
+                    stack.enter_context(mock.patch("wxarchive.cli.paths.pick_account", return_value=wx_acc))
+                    stack.enter_context(mock.patch("wxarchive.cli.sqlcipher.test_key", return_value=True))
+                    stack.enter_context(mock.patch("wxarchive.cli.sqlcipher.decrypt_storage", return_value=(1, [])))
+                    stack.enter_context(mock.patch("wxarchive.cli.media_mod.derive_media_key", return_value=None))
+                    stack.enter_context(mock.patch("wxarchive.cli.hub_mod.maybe_refresh_default_hub", return_value=None))
+                    stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+                    self.assertEqual(cli._wx_run(run_args), 0)
+
+            _assert_only_html_refreshed(_run_wx_run, wx_adb, wx_jsonl, wx_md, wx_html)
+
+            # 3) _sync_wechat
+            def _run_sync_wx() -> None:
+                with contextlib.ExitStack() as stack:
+                    stack.enter_context(mock.patch("wxarchive.cli.paths.find_accounts", return_value=[wx_acc]))
+                    stack.enter_context(mock.patch("wxarchive.cli.sqlcipher.test_key", return_value=True))
+                    stack.enter_context(mock.patch("wxarchive.cli.sqlcipher.decrypt_storage", return_value=(1, [])))
+                    stack.enter_context(mock.patch("wxarchive.cli.media_mod.derive_media_key", return_value=None))
+                    stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+                    ok_cnt, had_fail, _msg = cli._sync_wechat(wx_work, None, 50, 0)
+                    self.assertEqual(ok_cnt, 1)
+                    self.assertFalse(had_fail)
+
+            _assert_only_html_refreshed(_run_sync_wx, wx_adb, wx_jsonl, wx_md, wx_html)
+
+            # 4) _wecom_export_one
+            vid = "1688800000009509"
+            adir = os.path.join(tmp, vid)
+            dec = os.path.join(adir, "decrypted")
+            os.makedirs(os.path.join(dec, "data"), exist_ok=True)
+            con = sqlite3.connect(os.path.join(dec, "data", "message.db"))
+            con.execute(
+                "CREATE TABLE message_table("
+                "message_id INTEGER, server_id TEXT, conversation_id TEXT,"
+                "sender_id TEXT, send_time INTEGER, content_type INTEGER, content BLOB, extra_content TEXT)"
+            )
+            con.execute(
+                "INSERT INTO message_table VALUES(1, '509', 'R:S95', '2001', 1767225600, 2, ?, '')",
+                (b"hi wecom tpl",),
+            )
+            con.commit()
+            con.close()
+            wc_acc = WeComAccount(vid=vid, container=tmp, data_root=os.path.join(tmp, "data"), profile_id="", profile_dir="")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cli._wecom_export_one(wc_acc, adir, max_media_mb=50, viewer_limit=0), 0)
+
+            def _run_wc_exp() -> None:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(cli._wecom_export_one(wc_acc, adir, max_media_mb=50, viewer_limit=0), 0)
+
+            _assert_only_html_refreshed(
+                _run_wc_exp,
+                os.path.join(adir, "archive.db"),
+                os.path.join(adir, "export.jsonl"),
+                os.path.join(adir, "chats.md"),
+                os.path.join(adir, "index.html"),
+            )
+
+            # 5) index.html 为软链时不得跳过，必须走 export_all（由既有原子写盘防线拒绝覆盖）
+            decoy = os.path.join(tmp, "decoy_tpl.html")
+            Path(decoy).write_text("decoy", encoding="utf-8")
+            os.unlink(wx_html)
+            os.symlink(decoy, wx_html)
+            self.assertFalse(cli._should_skip_full_export({"changed": False}, wx_work, wx_adb, 0))
+            self.assertFalse(cli._should_skip_viewer_rebuild(wx_html))
+            self.assertEqual(cli._decide_export_action({"changed": False}, wx_work, wx_adb, 0), "export_all")
+
 
 if __name__ == "__main__":
     unittest.main()

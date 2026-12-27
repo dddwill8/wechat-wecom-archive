@@ -528,6 +528,23 @@ def _should_skip_full_export(st: dict, base_dir: str, adb: str, viewer_limit: in
     return recorded is not None and recorded == str(viewer_limit)
 
 
+def _should_skip_viewer_rebuild(html_path: str) -> bool:
+    """仅当既有 index.html 为非软链常规文件且头尾与当前模板一致时返回 True。"""
+    if not hub_mod._is_nonlink_regfile(html_path):
+        return False
+    return viewer.template_matches_existing(html_path)
+
+
+def _decide_export_action(st: dict, base_dir: str, adb: str, viewer_limit: int) -> str:
+    """判定导出动作：'skip_all'、'refresh_viewer' 或 'export_all'。"""
+    if not _should_skip_full_export(st, base_dir, adb, viewer_limit):
+        return "export_all"
+    html_path = os.path.join(base_dir, "index.html")
+    if _should_skip_viewer_rebuild(html_path):
+        return "skip_all"
+    return "refresh_viewer"
+
+
 def _wx_export(args) -> int:
     base = workdir(args.workdir)
     acc = paths.pick_account(args.wxid)
@@ -548,13 +565,16 @@ def _wx_export(args) -> int:
     with archive_mod.Builder(acc, dec, base, adb, media_key=mk,
                              max_media_mb=args.max_media_mb) as b:
         st = b.run()
-        skip_export = _should_skip_full_export(st, base, adb, args.viewer_limit)
-        if not skip_export:
+        export_action = _decide_export_action(st, base, adb, args.viewer_limit)
+        if export_action == "export_all":
             n = b.export_jsonl(jsonl_path)
             m = b.export_markdown(md_path)
-    if skip_export:
+    if export_action == "skip_all":
         n, m = _count_archive_exports(adb)
         html = html_path
+    elif export_action == "refresh_viewer":
+        n, m = _count_archive_exports(adb)
+        html = viewer.build(adb, html_path, limit=args.viewer_limit)
     else:
         html = viewer.build(adb, html_path, limit=args.viewer_limit)
         _sync_viewer_limit_meta(adb, args.viewer_limit)
@@ -624,13 +644,16 @@ def _wx_run(args) -> int:
     with archive_mod.Builder(acc, os.path.join(base, "decrypted"), base, adb,
                              media_key=mk, max_media_mb=args.max_media_mb) as b:
         st = b.run()
-        skip_export = _should_skip_full_export(st, base, adb, args.viewer_limit)
-        if not skip_export:
+        export_action = _decide_export_action(st, base, adb, args.viewer_limit)
+        if export_action == "export_all":
             n = b.export_jsonl(jsonl_path)
             m = b.export_markdown(md_path)
-    if skip_export:
+    if export_action == "skip_all":
         n, m = _count_archive_exports(adb)
         html = html_path
+    elif export_action == "refresh_viewer":
+        n, m = _count_archive_exports(adb)
+        html = viewer.build(adb, html_path, limit=args.viewer_limit)
     else:
         html = viewer.build(adb, html_path, limit=args.viewer_limit)
         _sync_viewer_limit_meta(adb, args.viewer_limit)
@@ -960,13 +983,16 @@ def _wecom_export_one(acc: wecom_paths.WeComAccount, adir: str, max_media_mb: in
     html_path = os.path.join(adir, "index.html")
     with wecom_builder.WeComBuilder(acc, dec, adir, adb, max_media_mb=max_media_mb) as b:
         st = b.run()
-        skip_export = _should_skip_full_export(st, adir, adb, viewer_limit)
-        if not skip_export:
+        export_action = _decide_export_action(st, adir, adb, viewer_limit)
+        if export_action == "export_all":
             n = b.export_jsonl(jsonl_path)
             m = b.export_markdown(md_path)
-    if skip_export:
+    if export_action == "skip_all":
         n, m = _count_archive_exports(adb)
         html = html_path
+    elif export_action == "refresh_viewer":
+        n, m = _count_archive_exports(adb)
+        html = viewer.build(adb, html_path, limit=viewer_limit)
     else:
         html = viewer.build(adb, html_path, limit=viewer_limit)
         _sync_viewer_limit_meta(adb, viewer_limit)
@@ -1476,11 +1502,13 @@ def _sync_wechat(
         with archive_mod.Builder(acc, os.path.join(base, "decrypted"), base, adb,
                                  media_key=mk, max_media_mb=max_media_mb) as b:
             st = b.run()
-            skip_export = _should_skip_full_export(st, base, adb, viewer_limit)
-            if not skip_export:
+            export_action = _decide_export_action(st, base, adb, viewer_limit)
+            if export_action == "export_all":
                 b.export_jsonl(jsonl_path)
                 b.export_markdown(md_path)
-        if not skip_export:
+        if export_action == "refresh_viewer":
+            viewer.build(adb, html_path, limit=viewer_limit)
+        elif export_action == "export_all":
             viewer.build(adb, html_path, limit=viewer_limit)
             _sync_viewer_limit_meta(adb, viewer_limit)
         print("  新增 %d 条，重复 %d 条；媒体命中 %d，缺失 %d，超限未拷贝 %d"

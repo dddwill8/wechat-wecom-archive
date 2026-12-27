@@ -6,6 +6,7 @@ import io
 import json
 import os
 import re
+import shutil
 import sqlite3
 import stat
 import subprocess
@@ -1181,6 +1182,152 @@ class HubAndSyncSkipNoopTest(unittest.TestCase):
             self.assertEqual(_run_sync(viewer_limit=5), 0)
             self.assertTrue(os.path.isfile(wx_md))
             self.assertEqual(os.lstat(os.path.join(wc_dir, vid, "index.html")).st_ino, inos_lim[os.path.join(wc_dir, vid, "index.html")])
+
+    def test_hub_iframe_lazy_create_reuse_and_lru_prune(self) -> None:
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node runtime not available")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            wx_dir = os.path.join(tmp, "wx")
+            wc_dir = os.path.join(tmp, "wc")
+            hub_path = os.path.join(tmp, "archive_hub.html")
+            _make_archive_dir(wx_dir, platform="wechat", wxid="wxid_0")
+            for i in range(1, 9):
+                _make_archive_dir(
+                    os.path.join(wc_dir, f"168880000000000{i}"),
+                    platform="wecom",
+                    wxid=f"168880000000000{i}",
+                    messages=[("g1", "hi", 1700000000 + i)],
+                )
+
+            hub.build_hub(hub_path=hub_path, wechat_dir=wx_dir, wecom_dir=wc_dir)
+            html_text = Path(hub_path).read_text(encoding="utf-8")
+            self.assertIn('id="hubStage"', html_text)
+            self.assertIn("data-hub-shell=\"1\"", html_text)
+            self.assertIn("MAX_ALIVE_FRAMES", html_text)
+            self.assertNotIn('<iframe id="hubFrame"', html_text)
+            self.assertIn("position:absolute", html_text)
+            self.assertIn("visibility:hidden", html_text)
+            self.assertIn("pointer-events:none", html_text)
+            self.assertIn("z-index:0", html_text)
+            self.assertIn(".hub-frame.active{visibility:visible;pointer-events:auto;z-index:1}", html_text)
+            self.assertNotIn("display:none", html_text)
+            self.assertNotIn("display:block", html_text)
+
+            m = re.search(r"<script>(.*)</script>", html_text, re.S)
+            self.assertIsNotNone(m)
+            assert m is not None
+
+            runner = r"""
+const assert = require('assert');
+let createCount = 0;
+function makeClassList(){
+  const s = new Set();
+  return {
+    add(c){ s.add(c); },
+    remove(c){ s.delete(c); },
+    contains(c){ return s.has(c); },
+    toggle(c, v){ if (v) s.add(c); else s.delete(c); },
+  };
+}
+function makeEl(tag, id){
+  const attrs = {};
+  const el = {
+    tag, id: id || '', className: '', textContent: '', innerHTML: '', title: '', src: '',
+    style: {}, children: [], parentNode: null,
+    classList: makeClassList(),
+    setAttribute(k, v){ attrs[k] = v; },
+    getAttribute(k){ return attrs[k]; },
+    removeAttribute(k){ delete attrs[k]; if (k === 'src') this.src = ''; },
+    appendChild(ch){ ch.parentNode = this; this.children.push(ch); },
+    remove(){ if (this.parentNode){ this.parentNode.children = this.parentNode.children.filter(x => x !== this); this.parentNode = null; } },
+    addEventListener(){},
+    querySelectorAll(){ return []; },
+  };
+  return el;
+}
+const stage = makeEl('main', 'hubStage');
+const els = {
+  hubStage: stage,
+  tabs: makeEl('nav', 'tabs'),
+  curMeta: makeEl('span', 'curMeta'),
+  openTab: makeEl('a', 'openTab'),
+};
+const document = {
+  title: '',
+  getElementById(id){ return els[id] || null; },
+  querySelector(sel){ return sel === '.stage' ? stage : null; },
+  createElement(tag){ createCount++; return makeEl(tag); },
+};
+const location = { hash: '' };
+const window = { addEventListener(){} };
+""" + m.group(1) + r"""
+// 1) 初始化仅懒创建 1 个 iframe（第 1 个账号）
+assert.strictEqual(ACCOUNTS.length, 9);
+assert.strictEqual(stage.children.length, 1);
+assert.strictEqual(createCount, 1);
+const f0 = frameMap.get(ACCOUNTS[0].key);
+assert.strictEqual(f0.name, 'wxarchive-hub-frame');
+assert.strictEqual(f0.getAttribute('name'), 'wxarchive-hub-frame');
+assert.strictEqual(f0.src, ACCOUNTS[0].src + '#hub=1');
+assert.strictEqual(f0.getAttribute('data-loaded-src'), ACCOUNTS[0].src);
+assert.strictEqual(els.openTab.href, ACCOUNTS[0].src);
+assert.strictEqual(f0.style.visibility, 'visible');
+assert.strictEqual(f0.style.pointerEvents, 'auto');
+assert.strictEqual(f0.style.zIndex, '1');
+assert.strictEqual(f0.getAttribute('aria-hidden'), 'false');
+assert(f0.classList.contains('active'));
+assert.strictEqual(f0.getAttribute('data-hub-frame'), '1');
+
+// 2) 切换账号 1、2 再切回 0 -> 复用既有 iframe，不重新创建，且用 visibility/pointer-events/z-index/aria-hidden 切换
+selectAccount(ACCOUNTS[1], true);
+selectAccount(ACCOUNTS[2], true);
+assert.strictEqual(stage.children.length, 3);
+assert.strictEqual(createCount, 3);
+selectAccount(ACCOUNTS[0], true);
+assert.strictEqual(stage.children.length, 3);
+assert.strictEqual(createCount, 3);
+assert.strictEqual(frameMap.get(ACCOUNTS[0].key), f0);
+assert.strictEqual(els.openTab.href, ACCOUNTS[0].src);
+assert.strictEqual(f0.style.visibility, 'visible');
+assert.strictEqual(f0.style.pointerEvents, 'auto');
+assert.strictEqual(f0.style.zIndex, '1');
+assert.strictEqual(f0.getAttribute('aria-hidden'), 'false');
+assert(f0.classList.contains('active'));
+const f1 = frameMap.get(ACCOUNTS[1].key);
+assert.strictEqual(f1.style.visibility, 'hidden');
+assert.strictEqual(f1.style.pointerEvents, 'none');
+assert.strictEqual(f1.style.zIndex, '0');
+assert.strictEqual(f1.getAttribute('aria-hidden'), 'true');
+assert(!f1.classList.contains('active'));
+
+// 3) 继续切换到总共 7 个不同账号 -> 触发 LRU 回收最久未访问的 ACCOUNTS[1]（因 ACCOUNTS[0] 刚被访问过）
+selectAccount(ACCOUNTS[3], true);
+selectAccount(ACCOUNTS[4], true);
+selectAccount(ACCOUNTS[5], true);
+selectAccount(ACCOUNTS[6], true);
+assert.strictEqual(stage.children.length, MAX_ALIVE_FRAMES);
+assert.strictEqual(frameMap.size, MAX_ALIVE_FRAMES);
+assert(!frameMap.has(ACCOUNTS[1].key), 'LRU victim should be ACCOUNTS[1]');
+assert(frameMap.has(ACCOUNTS[0].key), 'recently visited ACCOUNTS[0] should survive');
+assert.strictEqual(frameMap.get(ACCOUNTS[6].key).style.visibility, 'visible');
+assert.strictEqual(frameMap.get(ACCOUNTS[6].key).getAttribute('aria-hidden'), 'false');
+assert.strictEqual(frameMap.get(ACCOUNTS[0].key).style.visibility, 'hidden');
+assert.strictEqual(frameMap.get(ACCOUNTS[0].key).getAttribute('aria-hidden'), 'true');
+
+// 4) 再次访问已回收的 ACCOUNTS[1] -> 重新懒创建并回收 ACCOUNTS[2]
+const beforeRe = createCount;
+selectAccount(ACCOUNTS[1], true);
+assert.strictEqual(createCount, beforeRe + 1);
+assert.strictEqual(frameMap.size, MAX_ALIVE_FRAMES);
+assert(!frameMap.has(ACCOUNTS[2].key), 'next LRU victim should be ACCOUNTS[2]');
+assert(frameMap.has(ACCOUNTS[1].key));
+console.log('HUB_LRU_OK');
+"""
+            proc = subprocess.run([node_bin, "-e", runner], capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr + "\n" + proc.stdout)
+            self.assertIn("HUB_LRU_OK", proc.stdout)
 
 
 if __name__ == "__main__":

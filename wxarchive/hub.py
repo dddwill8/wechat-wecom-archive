@@ -508,8 +508,12 @@ HUB_HTML = r"""<!DOCTYPE html>
   }
   .open-link:hover{background:var(--hover);border-color:#cfd1d7}
   .open-link.disabled{pointer-events:none;opacity:.45}
-  .stage{flex:1 1 auto;position:relative;background:#fff;min-height:0}
-  #hubFrame{width:100%;height:100%;border:0;display:block;background:#fff}
+  .stage{flex:1 1 auto;position:relative;background:#fff;min-height:0;overflow:hidden}
+  .hub-frame{
+    position:absolute;inset:0;width:100%;height:100%;border:0;background:#fff;
+    visibility:hidden;pointer-events:none;z-index:0;
+  }
+  .hub-frame.active{visibility:visible;pointer-events:auto;z-index:1}
   .empty{
     display:flex;align-items:center;justify-content:center;height:100%;
     color:var(--sub);font-size:14px;padding:24px;text-align:center;
@@ -526,13 +530,14 @@ HUB_HTML = r"""<!DOCTYPE html>
       <a id="openTab" class="open-link disabled" target="_blank" rel="noopener">↗ 单独打开</a>
     </div>
   </header>
-  <main class="stage">
-    <iframe id="hubFrame" title="离线聊天归档"></iframe>
-  </main>
+  <main class="stage" id="hubStage" data-hub-shell="1"></main>
 </div>
 <script>
 const HUB_DATA = __HUB_DATA__;
 const ACCOUNTS = Array.isArray(HUB_DATA.accounts) ? HUB_DATA.accounts : [];
+const MAX_ALIVE_FRAMES = 6;
+const frameMap = new Map();
+let frameLru = [];
 let activeKey = "";
 
 function esc(s){
@@ -612,6 +617,48 @@ function renderTabs(){
   });
 }
 
+function touchFrameLru(key){
+  frameLru = frameLru.filter(k => k !== key);
+  frameLru.push(key);
+}
+
+function removeFrame(key){
+  const el = frameMap.get(key);
+  if (el){
+    if (typeof el.removeAttribute === "function") el.removeAttribute("src");
+    else el.src = "";
+    if (typeof el.remove === "function") el.remove();
+    else if (el.parentNode && typeof el.parentNode.removeChild === "function") el.parentNode.removeChild(el);
+    frameMap.delete(key);
+  }
+  frameLru = frameLru.filter(k => k !== key);
+}
+
+function pruneFrames(keepKey){
+  while (frameMap.size > MAX_ALIVE_FRAMES){
+    const victim = frameLru.find(k => k !== keepKey);
+    if (!victim) break;
+    removeFrame(victim);
+  }
+}
+
+function showOnlyFrame(targetKey){
+  frameMap.forEach((el, k) => {
+    const isAct = k === targetKey;
+    if (el.classList && typeof el.classList.toggle === "function"){
+      el.classList.toggle("active", isAct);
+    }
+    if (el.style){
+      el.style.visibility = isAct ? "visible" : "hidden";
+      el.style.pointerEvents = isAct ? "auto" : "none";
+      el.style.zIndex = isAct ? "1" : "0";
+    }
+    if (typeof el.setAttribute === "function"){
+      el.setAttribute("aria-hidden", isAct ? "false" : "true");
+    }
+  });
+}
+
 function selectAccount(acc, updateHash){
   if (!acc) return;
   activeKey = acc.key;
@@ -636,18 +683,35 @@ function selectAccount(acc, updateHash){
   metaEl.textContent = metaParts.join(" · ");
   metaEl.title = metaParts.join(" · ");
 
-  const frame = document.getElementById("hubFrame");
+  const stage = document.getElementById("hubStage") || document.querySelector(".stage");
   const openTab = document.getElementById("openTab");
   if (isSafeRelHtml(acc.src)){
-    if (frame.getAttribute("data-loaded-src") !== acc.src){
-      frame.setAttribute("data-loaded-src", acc.src);
-      frame.src = acc.src;
+    let frame = frameMap.get(acc.key);
+    if (!frame || (typeof frame.getAttribute === "function" && frame.getAttribute("data-loaded-src") !== acc.src)){
+      if (frame) removeFrame(acc.key);
+      frame = document.createElement("iframe");
+      frame.className = "hub-frame";
+      frame.name = "wxarchive-hub-frame";
+      frame.title = "离线聊天归档 · " + (acc.display_name || acc.id || "");
+      if (typeof frame.setAttribute === "function"){
+        frame.setAttribute("name", "wxarchive-hub-frame");
+        frame.setAttribute("data-key", acc.key);
+        frame.setAttribute("data-hub-frame", "1");
+        frame.setAttribute("data-loaded-src", acc.src);
+      }
+      frame.src = acc.src + "#hub=1";
+      if (stage && typeof stage.appendChild === "function"){
+        stage.appendChild(frame);
+      }
+      frameMap.set(acc.key, frame);
     }
+    touchFrameLru(acc.key);
+    pruneFrames(acc.key);
+    showOnlyFrame(acc.key);
     openTab.href = acc.src;
     openTab.classList.remove("disabled");
   } else {
-    frame.removeAttribute("src");
-    frame.removeAttribute("data-loaded-src");
+    showOnlyFrame("");
     openTab.removeAttribute("href");
     openTab.classList.add("disabled");
   }
