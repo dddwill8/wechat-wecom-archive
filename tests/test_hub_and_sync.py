@@ -1329,6 +1329,121 @@ console.log('HUB_LRU_OK');
             self.assertEqual(proc.returncode, 0, msg=proc.stderr + "\n" + proc.stdout)
             self.assertIn("HUB_LRU_OK", proc.stdout)
 
+    def test_hub_theme_toggle_storage_fallback_and_iframe_sync(self) -> None:
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node runtime not available")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            wx_dir = os.path.join(tmp, "wx")
+            wc_dir = os.path.join(tmp, "wc")
+            hub_path = os.path.join(tmp, "archive_hub.html")
+            _make_archive_dir(wx_dir, platform="wechat", wxid="wxid_t0")
+            _make_archive_dir(
+                os.path.join(wc_dir, "1688800000009001"),
+                platform="wecom",
+                wxid="1688800000009001",
+                messages=[("g1", "hi", 1700000010)],
+            )
+            hub.build_hub(hub_path=hub_path, wechat_dir=wx_dir, wecom_dir=wc_dir)
+            html_text = Path(hub_path).read_text(encoding="utf-8")
+
+            self.assertIn('id="themeToggleBtn"', html_text)
+            self.assertIn(':root[data-theme="dark"]', html_text)
+            self.assertIn("prefers-color-scheme: dark", html_text)
+            self.assertNotIn("display:none", html_text)
+            self.assertNotIn("display:block", html_text)
+
+            m = re.search(r"<script>(.*)</script>", html_text, re.S)
+            self.assertIsNotNone(m)
+            assert m is not None
+
+            runner = r"""
+const assert = require('assert');
+const posted = [];
+function makeClassList(){
+  const s = new Set();
+  return {
+    add(c){ s.add(c); }, remove(c){ s.delete(c); },
+    contains(c){ return s.has(c); },
+    toggle(c, v){ if (v) s.add(c); else s.delete(c); },
+  };
+}
+function makeEl(tag, id){
+  const attrs = {};
+  const listeners = {};
+  const el = {
+    tag, id: id || '', className: '', textContent: '', innerHTML: '', title: '', src: '',
+    style: {}, children: [], parentNode: null,
+    classList: makeClassList(),
+    contentWindow: tag === 'iframe' ? {
+      postMessage(msg, target){ posted.push({ key: attrs['data-key'], msg, target }); },
+    } : null,
+    setAttribute(k, v){ attrs[k] = v; },
+    getAttribute(k){ return attrs[k]; },
+    removeAttribute(k){ delete attrs[k]; if (k === 'src') this.src = ''; },
+    appendChild(ch){ ch.parentNode = this; this.children.push(ch); },
+    remove(){ if (this.parentNode){ this.parentNode.children = this.parentNode.children.filter(x => x !== this); this.parentNode = null; } },
+    addEventListener(ev, fn){ (listeners[ev] ||= []).push(fn); },
+    dispatch(ev){ (listeners[ev] || []).forEach(fn => fn()); },
+    querySelectorAll(){ return []; },
+  };
+  return el;
+}
+const rootAttrs = {};
+const stage = makeEl('main', 'hubStage');
+const themeBtn = makeEl('button', 'themeToggleBtn');
+const els = {
+  hubStage: stage,
+  tabs: makeEl('nav', 'tabs'),
+  curMeta: makeEl('span', 'curMeta'),
+  openTab: makeEl('a', 'openTab'),
+  themeToggleBtn: themeBtn,
+};
+const document = {
+  title: '',
+  documentElement: {
+    setAttribute(k, v){ rootAttrs[k] = v; },
+    getAttribute(k){ return rootAttrs[k]; },
+    removeAttribute(k){ delete rootAttrs[k]; },
+  },
+  getElementById(id){ return els[id] || null; },
+  querySelector(sel){ return sel === '.stage' ? stage : null; },
+  createElement(tag){ return makeEl(tag); },
+};
+const localStorage = {
+  getItem(){ throw new Error('SecurityError'); },
+  setItem(){ throw new Error('SecurityError'); },
+};
+const location = { hash: '' };
+const window = {
+  matchMedia(){ return { matches: false, addEventListener(){} }; },
+  addEventListener(){},
+};
+""" + m.group(1) + r"""
+assert.strictEqual(themePreference, 'system');
+assert.strictEqual(themeBtn.textContent, '☾ 深色');
+
+// 懒加载第 2 个账号，切换主题应广播给全部已挂载 iframe
+selectAccount(ACCOUNTS[1], true);
+posted.length = 0;
+themeBtn.dispatch('click');
+assert.strictEqual(rootAttrs['data-theme'], 'dark');
+assert.strictEqual(themeBtn.textContent, '☀ 浅色');
+assert.strictEqual(posted.length, 2);
+assert(posted.every(p => p.msg.type === 'wxarchive-theme' && p.msg.theme === 'dark'));
+
+// 触发子 iframe load 事件应同步当前壳页主题
+posted.length = 0;
+frameMap.get(ACCOUNTS[1].key).dispatch('load');
+assert.strictEqual(posted.length, 1);
+assert.deepStrictEqual(posted[0].msg, { type: 'wxarchive-theme', theme: 'dark' });
+console.log('HUB_THEME_OK');
+"""
+            proc = subprocess.run([node_bin, "-e", runner], capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr + "\n" + proc.stdout)
+            self.assertIn("HUB_THEME_OK", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
