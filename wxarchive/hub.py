@@ -456,10 +456,28 @@ HUB_HTML = r"""<!DOCTYPE html>
 <title>微信 / 企业微信统一离线归档</title>
 <style>
   :root{
+    color-scheme:light;
     --bg:#f5f6f8; --panel:#fff; --line:#e4e5e9; --text:#1c1c1e; --sub:#6b6b70;
-    --accent:#1a7f5a; --accent-bg:#e9f6ef; --wecom:#2563eb; --wecom-bg:#edf3ff;
-    --hover:#f2f3f5;
+    --accent:#1a7f5a; --accent-bg:#e9f6ef; --badge-wechat-bg:#e7f6ee;
+    --wecom:#2563eb; --wecom-bg:#edf3ff; --badge-wecom-bg:#e6efff;
+    --hover:#f2f3f5; --btn-bg:#fff; --btn-hover-border:#cfd1d7; --stage-bg:#fff;
     font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Helvetica Neue",Arial,sans-serif;
+  }
+  @media (prefers-color-scheme: dark){
+    :root:not([data-theme="light"]){
+      color-scheme:dark;
+      --bg:#121316; --panel:#1a1c21; --line:#2e323a; --text:#e6e8ec; --sub:#9aa0aa;
+      --accent:#2ea877; --accent-bg:#193026; --badge-wechat-bg:#1b382c;
+      --wecom:#669dff; --wecom-bg:#1c2b48; --badge-wecom-bg:#1d3054;
+      --hover:#282c34; --btn-bg:#22252b; --btn-hover-border:#454b57; --stage-bg:#121316;
+    }
+  }
+  :root[data-theme="dark"]{
+    color-scheme:dark;
+    --bg:#121316; --panel:#1a1c21; --line:#2e323a; --text:#e6e8ec; --sub:#9aa0aa;
+    --accent:#2ea877; --accent-bg:#193026; --badge-wechat-bg:#1b382c;
+    --wecom:#669dff; --wecom-bg:#1c2b48; --badge-wecom-bg:#1d3054;
+    --hover:#282c34; --btn-bg:#22252b; --btn-hover-border:#454b57; --stage-bg:#121316;
   }
   *{box-sizing:border-box}
   html,body{margin:0;padding:0;height:100%;overflow:hidden;background:var(--bg);color:var(--text);font-size:13px}
@@ -480,7 +498,7 @@ HUB_HTML = r"""<!DOCTYPE html>
   .tab{
     flex:0 0 auto;display:inline-flex;align-items:center;gap:7px;
     padding:6px 11px;border-radius:8px;border:1px solid var(--line);
-    background:#fff;color:var(--text);cursor:pointer;transition:background .12s,border-color .12s;
+    background:var(--btn-bg);color:var(--text);cursor:pointer;transition:background .12s,border-color .12s;
     max-width:280px;
   }
   .tab:hover{background:var(--hover)}
@@ -489,8 +507,8 @@ HUB_HTML = r"""<!DOCTYPE html>
   .badge{
     font-size:11px;font-weight:600;padding:1px 6px;border-radius:99px;white-space:nowrap;
   }
-  .badge-wechat{background:#e7f6ee;color:var(--accent)}
-  .badge-wecom{background:#e6efff;color:var(--wecom)}
+  .badge-wechat{background:var(--badge-wechat-bg);color:var(--accent)}
+  .badge-wecom{background:var(--badge-wecom-bg);color:var(--wecom)}
   .tab-name{
     font-weight:600;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
     max-width:150px;
@@ -501,16 +519,22 @@ HUB_HTML = r"""<!DOCTYPE html>
     padding-left:10px;border-left:1px solid var(--line);white-space:nowrap;
   }
   .cur-meta{font-size:12px;color:var(--sub);max-width:240px;overflow:hidden;text-overflow:ellipsis}
+  .theme-btn{
+    display:inline-flex;align-items:center;gap:4px;padding:5px 10px;border-radius:6px;
+    border:1px solid var(--line);background:var(--btn-bg);color:var(--text);cursor:pointer;
+    font-size:12px;transition:background .12s,border-color .12s;white-space:nowrap;
+  }
+  .theme-btn:hover{background:var(--hover);border-color:var(--btn-hover-border)}
   .open-link{
     display:inline-flex;align-items:center;gap:4px;padding:5px 10px;border-radius:6px;
-    border:1px solid var(--line);background:#fff;color:var(--text);text-decoration:none;
+    border:1px solid var(--line);background:var(--btn-bg);color:var(--text);text-decoration:none;
     font-size:12px;transition:background .12s,border-color .12s;
   }
-  .open-link:hover{background:var(--hover);border-color:#cfd1d7}
+  .open-link:hover{background:var(--hover);border-color:var(--btn-hover-border)}
   .open-link.disabled{pointer-events:none;opacity:.45}
-  .stage{flex:1 1 auto;position:relative;background:#fff;min-height:0;overflow:hidden}
+  .stage{flex:1 1 auto;position:relative;background:var(--stage-bg);min-height:0;overflow:hidden}
   .hub-frame{
-    position:absolute;inset:0;width:100%;height:100%;border:0;background:#fff;
+    position:absolute;inset:0;width:100%;height:100%;border:0;background:var(--stage-bg);
     visibility:hidden;pointer-events:none;z-index:0;
   }
   .hub-frame.active{visibility:visible;pointer-events:auto;z-index:1}
@@ -527,6 +551,7 @@ HUB_HTML = r"""<!DOCTYPE html>
     <nav id="tabs" class="tabs" aria-label="已归档账号切换"></nav>
     <div class="actions">
       <span id="curMeta" class="cur-meta"></span>
+      <button type="button" id="themeToggleBtn" class="theme-btn" title="切换浅色 / 深色主题">☾ 深色</button>
       <a id="openTab" class="open-link disabled" target="_blank" rel="noopener">↗ 单独打开</a>
     </div>
   </header>
@@ -536,9 +561,94 @@ HUB_HTML = r"""<!DOCTYPE html>
 const HUB_DATA = __HUB_DATA__;
 const ACCOUNTS = Array.isArray(HUB_DATA.accounts) ? HUB_DATA.accounts : [];
 const MAX_ALIVE_FRAMES = 6;
+const THEME_STORAGE_KEY = "wxarchive-theme";
 const frameMap = new Map();
 let frameLru = [];
 let activeKey = "";
+let themePreference = "system";
+
+function readStoredTheme(){
+  try {
+    if (typeof localStorage === "undefined" || !localStorage || typeof localStorage.getItem !== "function"){
+      return "system";
+    }
+    const v = localStorage.getItem(THEME_STORAGE_KEY);
+    return (v === "light" || v === "dark" || v === "system") ? v : "system";
+  } catch (_e) {
+    return "system";
+  }
+}
+
+function writeStoredTheme(mode){
+  try {
+    if (typeof localStorage === "undefined" || !localStorage || typeof localStorage.setItem !== "function"){
+      return false;
+    }
+    localStorage.setItem(THEME_STORAGE_KEY, mode);
+    return true;
+  } catch (_e) {
+    return false;
+  }
+}
+
+function systemPrefersDark(){
+  try {
+    if (typeof window !== "undefined" && window && typeof window.matchMedia === "function"){
+      const mql = window.matchMedia("(prefers-color-scheme: dark)");
+      return Boolean(mql && mql.matches);
+    }
+  } catch (_e) {}
+  return false;
+}
+
+function resolveTheme(pref){
+  if (pref === "dark" || pref === "light") return pref;
+  return systemPrefersDark() ? "dark" : "light";
+}
+
+function postThemeToFrame(frame, resolved){
+  if (!frame || !frame.contentWindow || typeof frame.contentWindow.postMessage !== "function") return;
+  try {
+    frame.contentWindow.postMessage({ type: "wxarchive-theme", theme: resolved }, "*");
+  } catch (_e) {}
+}
+
+function broadcastThemeToFrames(resolved){
+  frameMap.forEach(frame => postThemeToFrame(frame, resolved));
+}
+
+function updateThemeButton(resolved){
+  const btn = document.getElementById("themeToggleBtn");
+  if (!btn) return;
+  const isDark = resolved === "dark";
+  btn.textContent = isDark ? "☀ 浅色" : "☾ 深色";
+  btn.title = isDark ? "当前深色主题，点击切换为浅色" : "当前浅色主题，点击切换为深色";
+}
+
+function applyTheme(pref, persist){
+  const nextPref = (pref === "light" || pref === "dark" || pref === "system") ? pref : "system";
+  themePreference = nextPref;
+  const resolved = resolveTheme(nextPref);
+  const root = document.documentElement;
+  if (root){
+    if (nextPref === "system"){
+      if (typeof root.removeAttribute === "function") root.removeAttribute("data-theme");
+      else if (root.dataset) delete root.dataset.theme;
+    } else {
+      if (typeof root.setAttribute === "function") root.setAttribute("data-theme", nextPref);
+      else if (root.dataset) root.dataset.theme = nextPref;
+    }
+  }
+  updateThemeButton(resolved);
+  if (persist) writeStoredTheme(nextPref);
+  broadcastThemeToFrames(resolved);
+  return resolved;
+}
+
+function toggleTheme(){
+  const curResolved = resolveTheme(themePreference);
+  return applyTheme(curResolved === "dark" ? "light" : "dark", true);
+}
 
 function esc(s){
   return String(s == null ? "" : s)
@@ -700,6 +810,11 @@ function selectAccount(acc, updateHash){
         frame.setAttribute("data-loaded-src", acc.src);
       }
       frame.src = acc.src + "#hub=1";
+      if (typeof frame.addEventListener === "function"){
+        frame.addEventListener("load", () => {
+          postThemeToFrame(frame, resolveTheme(themePreference));
+        });
+      }
       if (stage && typeof stage.appendChild === "function"){
         stage.appendChild(frame);
       }
@@ -732,7 +847,24 @@ window.addEventListener("hashchange", () => {
   }
 });
 
+try {
+  if (typeof window.matchMedia === "function"){
+    const mql = window.matchMedia("(prefers-color-scheme: dark)");
+    if (mql && typeof mql.addEventListener === "function"){
+      mql.addEventListener("change", () => {
+        if (themePreference === "system") applyTheme("system", false);
+      });
+    }
+  }
+} catch (_e) {}
+
+const themeToggleBtn = document.getElementById("themeToggleBtn");
+if (themeToggleBtn && typeof themeToggleBtn.addEventListener === "function"){
+  themeToggleBtn.addEventListener("click", toggleTheme);
+}
+
 (function init(){
+  applyTheme(readStoredTheme(), false);
   if (!ACCOUNTS.length){
     document.querySelector(".stage").innerHTML = '<div class="empty">暂无已归档账号。请先运行 wxarchive sync 生成归档。</div>';
     return;

@@ -687,10 +687,13 @@ assert.strictEqual(
   encodedMedia,
   'media/' + encodeURIComponent('子目录') + '/' + encodeURIComponent('中文 报告 #1?v=2%20(final).pdf')
 );
-const renderedAttach = renderMedia(complexMedia);
+const renderedAttach = renderMedia(complexMedia, { name: '', size: 1887437 });
+assert(renderedAttach.includes('class="file-card"'), renderedAttach);
 assert(renderedAttach.includes('href="' + encodedMedia + '"'), renderedAttach);
-assert(renderedAttach.includes('📎 中文 报告 #1?v=2%20(final).pdf'), renderedAttach);
-assert(!renderedAttach.includes('📎 %E4%B8%AD'), renderedAttach);
+assert(renderedAttach.includes('>PDF<'), renderedAttach);
+assert(renderedAttach.includes('中文 报告 #1?v=2%20(final).pdf'), renderedAttach);
+assert(renderedAttach.includes('1.8 MB'), renderedAttach);
+assert(!renderedAttach.includes('>%E4%B8%AD'), renderedAttach);
 
 const complexImg = 'media/图 #1?x=1%20(a).png';
 const renderedImg = renderMedia(complexImg);
@@ -1613,6 +1616,277 @@ console.log('FULL_I100_OK');
             )
             self.assertEqual(full_proc.returncode, 0, msg=full_proc.stderr + "\n" + full_proc.stdout)
             self.assertIn("FULL_I100_OK", full_proc.stdout)
+
+    def test_viewer_issue_101_bubble_header_system_cards_lightbox_and_theme(self) -> None:
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node runtime not available")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "i101.db"
+            out_html = Path(tmp) / "index.html"
+            _create_archive_db(db_path, with_media_status=True)
+            viewer.build(str(db_path), str(out_html))
+            html_text = out_html.read_text(encoding="utf-8")
+
+            # HTML / CSS 结构锚点检查
+            self.assertNotIn("width:76px;flex:0 0 76px", html_text)
+            self.assertIn("body.in-hub #themeToggleBtn{display:none}", html_text)
+            self.assertIn(':root[data-theme="dark"]', html_text)
+            self.assertIn("prefers-color-scheme: dark", html_text)
+            for eid in (
+                "themeToggleBtn", "lbCounter", "lbZoomOutBtn", "lbZoomLabel",
+                "lbZoomInBtn", "lbZoomOneBtn", "lbZoomResetBtn", "lbCloseBtn",
+                "lbPrevBtn", "lbNextBtn", "lbStage",
+            ):
+                self.assertIn(f'id="{eid}"', html_text)
+
+            scripts = re.findall(r"<script>(.*?)</script>", html_text, re.S)
+            self.assertTrue(scripts)
+            main_js = scripts[-1]
+
+            payload_obj = {
+                "platform": "wecom",
+                "wxid": "1688850012345678",
+                "base_dir": "/tmp/wecom_data/1688850012345678",
+                "sessions": [{"talker": "g1", "name": "研发大群", "msg_count": 4, "first_ts": 1767225600, "last_ts": 1767226000}],
+                "messages": [
+                    {
+                        "uid": "m_long_nick", "talker": "g1", "talker_name": "研发大群",
+                        "sender_name": "基础架构部-平台工程组-欧阳娜娜娜娜娜（上海研发中心）",
+                        "is_self": 0, "ts": 1767225600, "kind": "text", "text": "大家好",
+                        "time": "2026-01-01 10:00", "url": "", "media_path": "", "quoted": "",
+                        "media_kind": "", "media_status": "", "media_name": "", "media_size": 0,
+                    },
+                    {
+                        "uid": "m_sys", "talker": "g1", "talker_name": "研发大群",
+                        "sender_name": "", "is_self": 0, "ts": 1767225700, "kind": "system",
+                        "text": "欧阳邀请了张三加入群聊", "time": "2026-01-01 10:01",
+                        "url": "", "media_path": "", "quoted": "",
+                        "media_kind": "", "media_status": "", "media_name": "", "media_size": 0,
+                    },
+                    {
+                        "uid": "m_file", "talker": "g1", "talker_name": "研发大群",
+                        "sender_name": "李四", "is_self": 0, "ts": 1767225800, "kind": "file",
+                        "text": "[文件] hash_abc.pdf", "time": "2026-01-01 10:02",
+                        "url": "", "media_path": "media/hash_abc.pdf", "quoted": "",
+                        "media_kind": "file", "media_status": "ok",
+                        "media_name": "2026年度架构白皮书.pdf", "media_size": 1887437,
+                    },
+                    {
+                        "uid": "m_link", "talker": "g1", "talker_name": "研发大群",
+                        "sender_name": "李四", "is_self": 1, "ts": 1767225900, "kind": "link",
+                        "text": "[链接] 发布说明\n包含性能与深色模式升级", "time": "2026-01-01 10:03",
+                        "url": "https://example.com/release?v=2", "media_path": "", "quoted": "",
+                        "media_kind": "", "media_status": "", "media_name": "", "media_size": 0,
+                    },
+                ],
+            }
+
+            runner = (
+                "const RAW_PAYLOAD = " + json.dumps(json.dumps(payload_obj, ensure_ascii=False)) + ";\n"
+                + r"""
+const assert = require('assert');
+function makeClassList(){
+  const s = new Set();
+  return {
+    add(c){ s.add(c); }, remove(c){ s.delete(c); },
+    contains(c){ return s.has(c); },
+    toggle(c, v){ if (v === undefined){ if (s.has(c)) s.delete(c); else s.add(c); } else if (v) s.add(c); else s.delete(c); },
+  };
+}
+const els = {};
+function makeEl(id){
+  if (!els[id]){
+    const attrs = {};
+    els[id] = {
+      id, textContent: id === 'payload' ? RAW_PAYLOAD : '', innerHTML: '', value: '', title: '', src: '',
+      disabled: false, style: {}, dataset: {}, children: [], listeners: {},
+      classList: makeClassList(),
+      setAttribute(k, v){ attrs[k] = v; if (k === 'src') this.src = v; },
+      getAttribute(k){ return attrs[k]; },
+      removeAttribute(k){ delete attrs[k]; if (k === 'src') this.src = ''; },
+      addEventListener(ev, fn){ (this.listeners[ev] ||= []).push(fn); },
+      dispatch(ev, evtObj){ (this.listeners[ev] || []).forEach(fn => fn(evtObj)); },
+      appendChild(ch){ this.children.push(ch); },
+      querySelector(){ return null; },
+      querySelectorAll(){ return []; },
+      closest(){ return null; },
+    };
+  }
+  return els[id];
+}
+const rootAttrs = {};
+const docListeners = {};
+const winListeners = {};
+let mqlMatches = true;
+const parentWin = { name: 'hub' };
+const document = {
+  title: '',
+  documentElement: {
+    setAttribute(k, v){ rootAttrs[k] = v; },
+    getAttribute(k){ return rootAttrs[k]; },
+    removeAttribute(k){ delete rootAttrs[k]; },
+  },
+  body: { classList: makeClassList() },
+  getElementById: makeEl,
+  createElement(){ return { className: '', innerHTML: '', textContent: '', dataset: {}, classList: makeClassList() }; },
+  querySelector(){ return null; },
+  querySelectorAll(){ return []; },
+  addEventListener(ev, fn){ (docListeners[ev] ||= []).push(fn); },
+};
+// 模拟受限沙箱下抛错的 localStorage
+const localStorage = {
+  getItem(){ throw new Error('SecurityError'); },
+  setItem(){ throw new Error('SecurityError'); },
+};
+const window = {
+  parent: parentWin,
+  self: {},
+  top: {},
+  matchMedia(){ return { get matches(){ return mqlMatches; }, addEventListener(){} }; },
+  addEventListener(ev, fn){ (winListeners[ev] ||= []).push(fn); },
+};
+"""
+                + main_js
+                + r"""
+// 1) 长昵称在 .msg-meta 题头完整输出，system 消息按居中灰字条渲染且保留复选框
+const sHtml = makeEl('stream').innerHTML;
+assert(sHtml.includes('class="msg-meta"'), sHtml);
+assert(sHtml.includes('基础架构部-平台工程组-欧阳娜娜娜娜娜（上海研发中心）'), sHtml);
+assert(sHtml.includes('class="msg msg-system"'), sHtml);
+assert(sHtml.includes('class="sys-pill"'), sHtml);
+assert(sHtml.includes('class="chk" data-uid="m_sys"'), sHtml);
+assert(sHtml.includes('欧阳邀请了张三加入群聊'), sHtml);
+
+// 2) formatBytes & getFileExtBadge & 结构化文件附件卡 + 合并转发子项 title 回退 + 安全拦截
+assert.strictEqual(formatBytes(0), '');
+assert.strictEqual(formatBytes(-10), '');
+assert.strictEqual(formatBytes(null), '');
+assert.strictEqual(formatBytes(undefined), '');
+assert.strictEqual(formatBytes(512), '512 B');
+assert.strictEqual(formatBytes(1024), '1 KB');
+assert.strictEqual(formatBytes(1536), '1.5 KB');
+assert.strictEqual(formatBytes(1887437), '1.8 MB');
+assert.strictEqual(formatBytes(2 * 1024 * 1024 * 1024), '2 GB');
+
+assert.deepStrictEqual(getFileExtBadge('report.pdf'), { label: 'PDF', cls: 'ext-pdf' });
+assert.deepStrictEqual(getFileExtBadge('sheet.xlsx'), { label: 'XLSX', cls: 'ext-xls' });
+assert.deepStrictEqual(getFileExtBadge('plan.docx'), { label: 'DOCX', cls: 'ext-doc' });
+assert.deepStrictEqual(getFileExtBadge('archive.zip'), { label: 'ZIP', cls: 'ext-zip' });
+assert.deepStrictEqual(getFileExtBadge('noext'), { label: 'FILE', cls: 'ext-file' });
+assert.deepStrictEqual(getFileExtBadge('weird.toolongext'), { label: 'FILE', cls: 'ext-file' });
+
+assert(sHtml.includes('class="file-card"'), sHtml);
+assert(sHtml.includes('>PDF<'), sHtml);
+assert(sHtml.includes('2026年度架构白皮书.pdf'), sHtml);
+assert(sHtml.includes('1.8 MB · PDF 文件'), sHtml);
+
+// 零/未知体积不显示 B/KB/MB
+const zeroSzCard = renderMedia('media/budget.xlsx', { name: '预算表.xlsx', size: 0 });
+assert(zeroSzCard.includes('>XLSX<') && zeroSzCard.includes('预算表.xlsx') && zeroSzCard.includes('XLSX 文件'), zeroSzCard);
+assert(!zeroSzCard.includes('0 B') && !zeroSzCard.includes('KB') && !zeroSzCard.includes('MB'), zeroSzCard);
+// 非法路径穿越拦截
+assert.strictEqual(renderMedia('media/../keys.json', { name: 'keys.json', size: 100 }), '');
+assert.strictEqual(renderMedia('/etc/passwd', { name: 'passwd', size: 100 }), '');
+
+// 外链卡片与非法 URL 拦截
+assert(sHtml.includes('class="link-card"'), sHtml);
+assert(sHtml.includes('发布说明') && sHtml.includes('example.com'), sHtml);
+const badLinkBody = renderBody({ kind: 'link', text: '[链接] 恶意', url: 'javascript:alert(1)' });
+assert(!badLinkBody.includes('href="javascript:'), badLinkBody);
+
+// 合并转发子项使用 title 回退尾名
+recordStack = [{
+  title: '资料包',
+  items: [
+    { sender: 'A', time: '10:00', kind: 'file', text: '[文件]', title: '合同终稿.docx', media_path: 'media/r1.docx', media_size: 2048 },
+    { sender: 'B', time: '10:01', kind: 'file', text: '[文件]', title: '', media_path: 'media/tail.zip', media_size: 0 },
+  ],
+}];
+renderModal();
+const mHtml = makeEl('recBody').innerHTML;
+assert(mHtml.includes('>DOCX<') && mHtml.includes('合同终稿.docx') && mHtml.includes('2 KB · DOCX 文件'), mHtml);
+assert(mHtml.includes('>ZIP<') && mHtml.includes('tail.zip') && !mHtml.includes('0 B'), mHtml);
+recordStack = [];
+
+// 3) 灯箱：主消息流 vs 合并转发弹窗各自建队、翻页边界、缩放限制与关闭清零
+function makeImgNode(zoom, container){
+  return {
+    dataset: { zoom },
+    closest(sel){ return (sel === '#recBody' && container === recContainer) || (sel === '#stream' && container === streamContainer) ? container : null; },
+  };
+}
+const streamImgs = [];
+const streamContainer = { querySelectorAll(sel){ return sel === 'img[data-zoom]' ? streamImgs : []; } };
+streamImgs.push(
+  makeImgNode('media/s1.png', streamContainer),
+  makeImgNode('media/../escape.png', streamContainer),
+  makeImgNode('media/s2.jpg', streamContainer),
+);
+const recImgs = [];
+const recContainer = { querySelectorAll(sel){ return sel === 'img[data-zoom]' ? recImgs : []; } };
+recImgs.push(
+  makeImgNode('media/r1.png', recContainer),
+  makeImgNode('media/r2.png', recContainer),
+);
+
+assert.strictEqual(openLightbox(streamImgs[0]), true);
+assert.deepStrictEqual(lbQueue, ['media/s1.png', 'media/s2.jpg']);
+assert.strictEqual(lbIndex, 0);
+assert.strictEqual(makeEl('lbCounter').textContent, '1 / 2');
+assert.strictEqual(makeEl('lbPrevBtn').disabled, true);
+assert.strictEqual(makeEl('lbNextBtn').disabled, false);
+assert.strictEqual(stepLightbox(-1), false); // 首张前边界保护
+assert.strictEqual(lbIndex, 0);
+// 键盘 ArrowRight 翻页
+(docListeners['keydown'] || []).forEach(fn => fn({ key: 'ArrowRight', preventDefault(){} }));
+assert.strictEqual(lbIndex, 1);
+assert.strictEqual(makeEl('lightboxImg').src, 'media/s2.jpg');
+assert.strictEqual(makeEl('lbCounter').textContent, '2 / 2');
+assert.strictEqual(makeEl('lbNextBtn').disabled, true);
+assert.strictEqual(stepLightbox(1), false); // 末张后边界保护
+// 缩放倍率上下限限制
+assert.strictEqual(setLightboxZoom(99), LB_MAX_SCALE);
+assert.strictEqual(setLightboxZoom(0.01), LB_MIN_SCALE);
+assert.strictEqual(setLightboxZoom(2), 2);
+assert.strictEqual(makeEl('lbZoomLabel').textContent, '200%');
+// 切换到合并转发弹窗图片，队列仅包含弹窗层图片
+assert.strictEqual(openLightbox(recImgs[1]), true);
+assert.deepStrictEqual(lbQueue, ['media/r1.png', 'media/r2.png']);
+assert.strictEqual(lbIndex, 1);
+assert.strictEqual(lbScale, 1);
+// Esc 关闭后彻底清空 src 与缩放/队列状态
+(docListeners['keydown'] || []).forEach(fn => fn({ key: 'Escape', preventDefault(){} }));
+assert.strictEqual(makeEl('lightboxImg').src, '');
+assert.strictEqual(lbQueue.length, 0);
+assert.strictEqual(lbIndex, -1);
+assert.strictEqual(lbScale, 1);
+assert.strictEqual(lbTx, 0);
+assert.strictEqual(lbTy, 0);
+assert(!makeEl('lightbox').classList.contains('open'));
+
+// 4) 深色模式：localStorage 抛错不中断，跟随系统，手动切换，且校验 postMessage 来源
+assert.strictEqual(themePreference, 'system');
+assert.strictEqual(makeEl('themeToggleBtn').textContent, '☀ 浅色'); // systemPrefersDark = true
+assert.strictEqual(toggleTheme(), 'light');
+assert.strictEqual(rootAttrs['data-theme'], 'light');
+assert.strictEqual(makeEl('themeToggleBtn').textContent, '☾ 深色');
+// 非 parent 来源或非法 payload 必须忽略
+(winListeners['message'] || []).forEach(fn => fn({ source: {}, data: { type: 'wxarchive-theme', theme: 'dark' } }));
+assert.strictEqual(rootAttrs['data-theme'], 'light');
+(winListeners['message'] || []).forEach(fn => fn({ source: parentWin, data: { type: 'wxarchive-theme', theme: 'purple' } }));
+assert.strictEqual(rootAttrs['data-theme'], 'light');
+// 来自 parentWin 的合法消息立即生效
+(winListeners['message'] || []).forEach(fn => fn({ source: parentWin, data: { type: 'wxarchive-theme', theme: 'dark' } }));
+assert.strictEqual(rootAttrs['data-theme'], 'dark');
+assert.strictEqual(makeEl('themeToggleBtn').textContent, '☀ 浅色');
+console.log('ISSUE_101_VIEWER_OK');
+"""
+            )
+            proc = subprocess.run([node_bin, "-e", runner], capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr + "\n" + proc.stdout)
+            self.assertIn("ISSUE_101_VIEWER_OK", proc.stdout)
 
 
 if __name__ == "__main__":
