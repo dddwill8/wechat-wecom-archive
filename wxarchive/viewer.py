@@ -299,7 +299,16 @@ HTML = r"""<!DOCTYPE html>
     padding:5px 9px;border:1px solid var(--line);border-radius:6px;font-size:12px;
     outline:none;background:#fafafa;color:var(--text)}
   header input:focus{border-color:var(--accent);background:#fff}
-  #q{margin-left:auto;width:240px;font-size:13px;padding:6px 10px}
+  #q{width:240px;font-size:13px;padding:6px 10px}
+  .search-wrap{margin-left:auto;display:flex;align-items:center;gap:6px;flex-wrap:nowrap}
+  .scope-switch{display:inline-flex;border:1px solid var(--line);border-radius:6px;overflow:hidden;
+                background:#f5f5f7;flex:0 0 auto}
+  .scope-btn{border:none;background:transparent;color:var(--sub);font-size:12px;padding:5px 9px;
+             cursor:pointer;white-space:nowrap;transition:background .12s,color .12s}
+  .scope-btn:hover{color:var(--text);background:#ebebef}
+  .scope-btn.active{background:var(--accent);color:#fff;font-weight:500}
+  .scope-btn:disabled{opacity:.45;cursor:not-allowed}
+  .bar-sep{width:1px;height:14px;background:var(--line);margin:0 2px;flex:0 0 auto}
   .btn{padding:6px 12px;border-radius:6px;border:1px solid var(--line);background:#fff;
        color:var(--text);font-size:12px;cursor:pointer;white-space:nowrap;display:inline-flex;
        align-items:center;gap:4px;transition:background .12s,border-color .12s}
@@ -315,14 +324,33 @@ HTML = r"""<!DOCTYPE html>
   .filter-stat{margin-left:auto;color:var(--sub);font-size:12px}
   .wrap{flex:1 1 auto;min-height:0;display:flex;overflow:hidden}
   aside{width:260px;flex:0 0 260px;min-height:0;background:var(--panel);border-right:1px solid var(--line);
-        overflow:auto;padding:8px 0}
+        display:flex;flex-direction:column;overflow:hidden;padding:0}
+  .aside-search{flex:0 0 auto;padding:8px 10px;border-bottom:1px solid var(--line);background:var(--panel)}
+  #sessionQ{width:100%;padding:6px 9px;border:1px solid var(--line);border-radius:6px;font-size:12px;
+            outline:none;background:#fafafa;color:var(--text)}
+  #sessionQ:focus{border-color:var(--accent);background:#fff}
+  .aside-list{flex:1 1 auto;min-height:0;overflow:auto;padding:6px 0}
   aside .item{padding:9px 16px;cursor:pointer;border-left:3px solid transparent}
   aside .item:hover{background:var(--hover)}
   aside .item.active{background:#eef7f2;border-left-color:var(--accent)}
+  aside .item.no-hit{opacity:.55}
   aside .item .n{font-weight:500;font-size:13px;display:block;overflow:hidden;
                  text-overflow:ellipsis;white-space:nowrap}
-  aside .item .c{color:var(--sub);font-size:11px}
+  aside .item-sub{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:2px}
+  aside .item .c{color:var(--sub);font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  aside .item .hit-badge{font-size:10px;color:var(--accent);background:#e7f5ee;border-radius:99px;
+                         padding:0 6px;white-space:nowrap;flex:0 0 auto}
+  aside .aside-empty{color:var(--sub);font-size:12px;text-align:center;padding:18px 12px}
+  .main-pane{flex:1;min-width:0;min-height:0;position:relative;display:flex;flex-direction:column}
   main{flex:1;min-height:0;overflow:auto;padding:18px 22px 72px;position:relative}
+  .scroll-bottom-btn{position:absolute;right:22px;bottom:20px;z-index:15;padding:7px 14px;
+                     border-radius:99px;border:1px solid var(--line);background:rgba(255,255,255,.95);
+                     color:var(--text);font-size:12px;font-weight:500;cursor:pointer;
+                     box-shadow:0 4px 14px rgba(0,0,0,.12);opacity:0;pointer-events:none;
+                     transform:translateY(6px);transition:opacity .15s,transform .15s,background .12s,border-color .12s}
+  .scroll-bottom-btn.show{opacity:1;pointer-events:auto;transform:translateY(0)}
+  .scroll-bottom-btn:hover{background:#eef7f2;border-color:var(--accent);color:var(--accent)}
+  body.select-mode .scroll-bottom-btn{bottom:84px}
   .msg{display:flex;gap:10px;margin-bottom:14px;align-items:flex-start}
   .msg .chk-wrap{display:none;padding-top:8px;flex:0 0 22px}
   body.select-mode .msg .chk-wrap{display:block}
@@ -342,6 +370,23 @@ HTML = r"""<!DOCTYPE html>
   .body{max-width:min(680px,74%);background:var(--bubble);border:1px solid var(--line);
         border-radius:10px;padding:8px 12px;white-space:pre-wrap;word-break:break-word}
   .msg.self .body{background:var(--self);border-color:#bfe6d3}
+  .msg-ctx-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;
+               margin-bottom:5px;padding-bottom:4px;border-bottom:1px dashed #e4e4e8;
+               font-size:11px;white-space:normal}
+  .msg.self .msg-ctx-bar{border-bottom-color:#b2dfca}
+  .ctx-talker{color:var(--sub);background:#f2f2f5;border-radius:4px;padding:1px 6px;
+              overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:260px}
+  .msg.self .ctx-talker{background:rgba(255,255,255,.72);color:#2d5a46}
+  .ctx-locate-btn{flex:0 0 auto;border:1px solid var(--line);background:#fff;color:var(--accent);
+                  border-radius:4px;padding:1px 7px;font-size:11px;cursor:pointer;white-space:nowrap}
+  .ctx-locate-btn:hover{background:#e7f5ee;border-color:var(--accent)}
+  mark.hl{background:#ffe58f;color:#1c1c1e;border-radius:2px;padding:0 1px}
+  @keyframes locatePulse{
+    0%{box-shadow:0 0 0 3px rgba(26,127,90,.65);background:#fff8d6}
+    55%{box-shadow:0 0 0 4px rgba(26,127,90,.35);background:#fff8d6}
+    100%{box-shadow:0 0 0 0 rgba(26,127,90,0)}
+  }
+  .msg.locate-highlight .body{animation:locatePulse 2.4s ease-out;border-color:var(--accent)}
   .body img,.body video{max-width:100%;max-height:420px;border-radius:8px;display:block;margin-top:6px}
   .body audio,.rec-item-body audio{max-width:100%;display:block;margin-top:6px}
   .body img{cursor:zoom-in}
@@ -419,7 +464,7 @@ HTML = r"""<!DOCTYPE html>
   .toast.show{display:block}
   footer{flex:0 0 auto;padding:6px 20px;border-top:1px solid var(--line);background:var(--panel);
          color:var(--sub);font-size:11px}
-  @media (max-width:820px){aside{display:none}.body{max-width:88%}#q{width:100%;margin-left:0}}
+  @media (max-width:820px){aside{display:none}.body{max-width:88%}.search-wrap{width:100%;margin-left:0}#q{flex:1;width:auto}}
 </style>
 </head>
 <body>
@@ -427,12 +472,18 @@ HTML = r"""<!DOCTYPE html>
   <div class="bar">
     <h1>微信聊天归档</h1>
     <span class="meta" id="stat"></span>
-    <input id="q" type="search" placeholder="搜索文字 / 链接 / 合并转发内容">
+    <div class="search-wrap">
+      <div class="scope-switch" id="scopeSwitch" role="group" aria-label="检索范围">
+        <button type="button" class="scope-btn active" id="scopeCurrentBtn" data-scope="current">当前会话</button>
+        <button type="button" class="scope-btn" id="scopeAllBtn" data-scope="all">全部会话</button>
+      </div>
+      <input id="q" type="search" placeholder="搜索文字 / 链接 / 合并转发内容">
+    </div>
     <button class="btn btn-toggle" id="toggleSelectBtn" title="勾选任意多条消息（支持 Shift 连选）">☑ 勾选模式</button>
     <button class="btn btn-primary" id="openExportBtn">⬇ 导出 Markdown</button>
   </div>
   <div class="bar-sub">
-    <span style="color:var(--sub)">时间筛选：</span>
+    <span style="color:var(--sub)">时间：</span>
     <input type="date" id="dateFrom" title="起始日期">
     <span class="date-sep">至</span>
     <input type="date" id="dateTo" title="结束日期">
@@ -441,12 +492,28 @@ HTML = r"""<!DOCTYPE html>
     <button class="btn-chip" data-range="30">近30天</button>
     <button class="btn-chip" data-range="90">近90天</button>
     <button class="btn-chip" data-range="year">今年</button>
+    <span class="bar-sep"></span>
+    <span style="color:var(--sub)">类型：</span>
+    <button class="btn-chip active" data-type="all">全部</button>
+    <button class="btn-chip" data-type="media">图片视频</button>
+    <button class="btn-chip" data-type="file">文件</button>
+    <button class="btn-chip" data-type="link">链接卡片</button>
+    <button class="btn-chip" data-type="record">合并转发</button>
+    <button class="btn-chip" data-type="voice">语音</button>
     <span class="filter-stat" id="filterStat"></span>
   </div>
 </header>
 <div class="wrap">
-  <aside id="sessions"></aside>
-  <main id="stream"></main>
+  <aside id="sidebar">
+    <div class="aside-search">
+      <input id="sessionQ" type="search" placeholder="搜索会话 / 备注 / ID">
+    </div>
+    <div class="aside-list" id="sessions"></div>
+  </aside>
+  <div class="main-pane">
+    <main id="stream"></main>
+    <button type="button" class="scroll-bottom-btn" id="scrollBottomBtn" title="回到底部最新消息">↓ 回到底部</button>
+  </div>
 </div>
 <footer id="foot"></footer>
 
@@ -583,7 +650,12 @@ function unpackPayload(raw){
 const DATA = unpackPayload(JSON.parse(document.getElementById('payload').textContent));
 const PAGE_SIZE = 400;
 const MAX_RECORD_DEPTH = 16;
-let cur = null, kw = '', dateFrom = '', dateTo = '', activeRange = 'all';
+let cur = null, kw = '', sessionKw = '', dateFrom = '', dateTo = '', activeRange = 'all';
+let searchScope = 'current';
+let typeFilter = 'all';
+let highlightUid = '';
+let highlightTimer = null;
+let searchTimer = null;
 let visibleCount = PAGE_SIZE;
 let selectMode = false;
 let selectedUids = new Set();
@@ -596,29 +668,52 @@ let exportTargetRows = [];
 const recordSearchCache = new WeakMap();
 let indexedMessagesRef = null;
 let messagesByTalker = new Map();
+let indexedSessionsRef = null;
+let sessionByTalker = new Map();
 
 function ensureTalkerIndex(){
   const msgs = Array.isArray(DATA.messages) ? DATA.messages : [];
-  if (indexedMessagesRef === msgs) return;
-  const next = new Map();
-  for (let i = 0; i < msgs.length; i++){
-    const m = msgs[i];
-    if (!m || typeof m !== 'object') continue;
-    const tk = m.talker;
-    let bucket = next.get(tk);
-    if (!bucket){
-      bucket = [];
-      next.set(tk, bucket);
+  if (indexedMessagesRef !== msgs){
+    const next = new Map();
+    for (let i = 0; i < msgs.length; i++){
+      const m = msgs[i];
+      if (!m || typeof m !== 'object') continue;
+      const tk = m.talker;
+      let bucket = next.get(tk);
+      if (!bucket){
+        bucket = [];
+        next.set(tk, bucket);
+      }
+      bucket.push(m);
     }
-    bucket.push(m);
+    messagesByTalker = next;
+    indexedMessagesRef = msgs;
   }
-  messagesByTalker = next;
-  indexedMessagesRef = msgs;
+  const sessions = Array.isArray(DATA.sessions) ? DATA.sessions : [];
+  if (indexedSessionsRef !== sessions){
+    const sMap = new Map();
+    for (let i = 0; i < sessions.length; i++){
+      const s = sessions[i];
+      if (!s || typeof s !== 'object') continue;
+      const tk = s.talker;
+      if (tk != null && !sMap.has(tk)) sMap.set(tk, s);
+    }
+    sessionByTalker = sMap;
+    indexedSessionsRef = sessions;
+  }
 }
 
 function getTalkerRows(talker){
   ensureTalkerIndex();
   return messagesByTalker.get(talker) || [];
+}
+
+function getTalkerDisplayName(m){
+  ensureTalkerIndex();
+  if (!m || typeof m !== 'object') return '';
+  const s = sessionByTalker.get(m.talker);
+  const sName = s ? asText(s.name) : '';
+  return sName || asText(m.talker_name) || asText(m.talker);
 }
 
 function detectEmbeddedInHub(){
@@ -657,6 +752,41 @@ function asText(v){ return v == null ? '' : String(v); }
 function stripCtrl(s){ return asText(s).replace(/[\x00-\x1f\x7f]/g, ''); }
 function esc(s){
   return (s == null ? '' : String(s)).replace(/[&<>"]/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+}
+function escapeRegExp(s){
+  return asText(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+function highlightEscaped(raw, term){
+  const text = asText(raw);
+  const needle = asText(term).trim();
+  if (!needle) return esc(text);
+  const re = new RegExp(escapeRegExp(needle), 'gi');
+  let out = '', last = 0, m;
+  while ((m = re.exec(text)) !== null){
+    if (m.index > last) out += esc(text.slice(last, m.index));
+    out += '<mark class="hl">' + esc(m[0]) + '</mark>';
+    last = m.index + m[0].length;
+    if (m[0].length === 0) re.lastIndex++;
+  }
+  if (last < text.length) out += esc(text.slice(last));
+  return out;
+}
+function normalizeTsSec(ts){
+  if (ts == null || typeof ts === 'boolean' || ts === '') return 0;
+  let n = Number(ts);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  n = Math.floor(n);
+  if (n > 1e14) n = Math.floor(n / 1e6);
+  else if (n > 1e11) n = Math.floor(n / 1e3);
+  if (n <= 0 || n > 4102444800) return 0;
+  return n;
+}
+function formatSessionDate(ts){
+  const sec = normalizeTsSec(ts);
+  if (!sec) return '';
+  const dt = new Date(sec * 1000);
+  if (Number.isNaN(dt.getTime())) return '';
+  return localDateStr(dt);
 }
 
 function toast(msg){
@@ -718,25 +848,26 @@ function closeLightbox(){
   }
 }
 
-function linkify(text){
+function linkify(text, term){
   const raw = asText(text);
+  const needle = term != null ? asText(term).trim() : '';
   const re = /https?:\/\/[^\x00-\x20\x7f\s\u4e00-\u9fff\u3000-\u303f\uff00-\uffef\u2014\u2018-\u201d\u2026<>"'`\\]+/gi;
   let out = '', last = 0, m;
   while ((m = re.exec(raw)) !== null){
-    if (m.index > last) out += esc(raw.slice(last, m.index));
+    if (m.index > last) out += highlightEscaped(raw.slice(last, m.index), needle);
     const url = m[0];
     const trimmed = url.replace(/[).,;!?\]"']+$/, '');
     const tail = url.slice(trimmed.length);
     const validU = trimmed ? safeHttpUrl(trimmed) : '';
     if (validU){
       const safeU = esc(validU);
-      out += '<a href="'+safeU+'" target="_blank" rel="noreferrer">'+safeU+'</a>' + esc(tail);
+      out += '<a href="'+safeU+'" target="_blank" rel="noreferrer">'+highlightEscaped(validU, needle)+'</a>' + highlightEscaped(tail, needle);
     } else {
-      out += esc(url);
+      out += highlightEscaped(url, needle);
     }
     last = re.lastIndex;
   }
-  if (last < raw.length) out += esc(raw.slice(last));
+  if (last < raw.length) out += highlightEscaped(raw.slice(last), needle);
   return out;
 }
 
@@ -846,11 +977,11 @@ function renderRecordCard(rec){
     const line = subRec
       ? '[聊天记录] ' + (asText(subRec.title) || asText(it.title) || '聊天记录') + '（' + subItems.length + ' 条）'
       : asText(it.text).replace(/\s+/g, ' ');
-    return '<div>' + esc(who + line) + '</div>';
+    return '<div>' + highlightEscaped(who + line, kw) + '</div>';
   }).join('');
   const badge = '共 ' + items.length + ' 条' + (nested ? ' · 含 ' + nested + ' 组嵌套' : '');
   return '<div class="rec-card" data-rec-id="'+id+'">'
-       + '<div class="rec-title"><span>'+esc(asText(rec.title) || '聊天记录')+'</span><span class="rec-badge">'+badge+'</span></div>'
+       + '<div class="rec-title"><span>'+highlightEscaped(asText(rec.title) || '聊天记录', kw)+'</span><span class="rec-badge">'+badge+'</span></div>'
        + (preview ? '<div class="rec-preview">'+preview+'</div>' : '')
        + '<div class="rec-foot"><span>点击查看完整聊天记录</span><span>›</span></div>'
        + '</div>';
@@ -867,14 +998,14 @@ function renderBody(m){
   let out = '';
   const quotedStr = asText(m.quoted);
   if (quotedStr){
-    out += '<div class="rec-quote">引用：'+esc(quotedStr)+'</div>';
+    out += '<div class="rec-quote">引用：'+highlightEscaped(quotedStr, kw)+'</div>';
   }
   if (Object.prototype.hasOwnProperty.call(chips, m.kind)) out += '<span class="chip">'+chips[m.kind]+'</span>';
   const textStr = asText(m.text);
-  out += linkify(textStr);
+  out += linkify(textStr, kw);
   const safeU = safeHttpUrl(m.url);
   if (safeU && !textStr.includes(safeU)){
-    out += '<div><a href="'+esc(safeU)+'" target="_blank" rel="noreferrer">'+esc(safeU)+'</a></div>';
+    out += '<div><a href="'+esc(safeU)+'" target="_blank" rel="noreferrer">'+highlightEscaped(safeU, kw)+'</a></div>';
   }
   if (m.media_path){
     out += renderMedia(m.media_path);
@@ -886,8 +1017,42 @@ function renderBody(m){
   return out;
 }
 
-function getFilteredRows(){
-  let rows = cur ? getTalkerRows(cur) : (Array.isArray(DATA.messages) ? DATA.messages : []);
+function matchesTypeFilter(m, type){
+  if (!type || type === 'all') return true;
+  if (!m || typeof m !== 'object') return false;
+  const k = m.kind;
+  const mk = m.media_kind;
+  if (type === 'media'){
+    return k === 'image' || k === 'video' || ((mk === 'image' || mk === 'video') && k !== 'record');
+  }
+  if (type === 'file'){
+    return k === 'file' || (mk === 'file' && k !== 'record');
+  }
+  if (type === 'link'){
+    return k === 'link' || k === 'app';
+  }
+  if (type === 'record'){
+    return k === 'record';
+  }
+  if (type === 'voice'){
+    return k === 'voice';
+  }
+  return true;
+}
+
+function isEffectiveGlobalView(){
+  return cur === null || searchScope === 'all';
+}
+
+function hasActiveMessageFilter(){
+  return Boolean(kw) || (typeFilter && typeFilter !== 'all') || Boolean(dateFrom) || Boolean(dateTo);
+}
+
+function filterRows(baseRows){
+  let rows = Array.isArray(baseRows) ? baseRows : [];
+  if (typeFilter && typeFilter !== 'all'){
+    rows = rows.filter(m => matchesTypeFilter(m, typeFilter));
+  }
   if (dateFrom || dateTo){
     rows = rows.filter(m => {
       const t = asText(m && m.time);
@@ -910,10 +1075,73 @@ function getFilteredRows(){
   return rows;
 }
 
+function getFilteredRows(){
+  const baseRows = (cur !== null && searchScope === 'current')
+    ? getTalkerRows(cur)
+    : (Array.isArray(DATA.messages) ? DATA.messages : []);
+  return filterRows(baseRows);
+}
+
+function getGlobalHitCounts(precomputedRows){
+  const rows = Array.isArray(precomputedRows)
+    ? precomputedRows
+    : filterRows(Array.isArray(DATA.messages) ? DATA.messages : []);
+  const counts = new Map();
+  for (let i = 0; i < rows.length; i++){
+    const m = rows[i];
+    if (!m || typeof m !== 'object') continue;
+    const tk = m.talker;
+    counts.set(tk, (counts.get(tk) || 0) + 1);
+  }
+  return { counts, total: rows.length };
+}
+
 function updateRangeButtons(){
   document.querySelectorAll('.btn-chip[data-range]').forEach(btn => {
     btn.classList.toggle('active', btn.dataset.range === activeRange);
   });
+}
+
+function updateTypeButtons(){
+  document.querySelectorAll('.btn-chip[data-type]').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.type === typeFilter);
+  });
+}
+
+function updateScopeButtons(){
+  const curBtn = document.getElementById('scopeCurrentBtn');
+  const allBtn = document.getElementById('scopeAllBtn');
+  const sessions = Array.isArray(DATA.sessions) ? DATA.sessions : [];
+  const isAll = isEffectiveGlobalView();
+  if (curBtn){
+    if (curBtn.classList && typeof curBtn.classList.toggle === 'function'){
+      curBtn.classList.toggle('active', !isAll);
+    }
+    curBtn.disabled = sessions.length === 0;
+  }
+  if (allBtn && allBtn.classList && typeof allBtn.classList.toggle === 'function'){
+    allBtn.classList.toggle('active', isAll);
+  }
+}
+
+function updateScrollBottomBtn(){
+  const streamEl = document.getElementById('stream');
+  const btn = document.getElementById('scrollBottomBtn');
+  if (!streamEl || !btn || !btn.classList || typeof btn.classList.toggle !== 'function') return;
+  if (typeof streamEl.scrollHeight !== 'number' || typeof streamEl.clientHeight !== 'number' || typeof streamEl.scrollTop !== 'number'){
+    btn.classList.toggle('show', false);
+    return;
+  }
+  const dist = streamEl.scrollHeight - streamEl.scrollTop - streamEl.clientHeight;
+  btn.classList.toggle('show', dist > 120);
+}
+
+function scrollToStreamBottom(){
+  const streamEl = document.getElementById('stream');
+  if (streamEl && typeof streamEl.scrollHeight === 'number'){
+    streamEl.scrollTop = streamEl.scrollHeight;
+  }
+  updateScrollBottomBtn();
 }
 
 function applyQuickRange(kind){
@@ -921,7 +1149,9 @@ function applyQuickRange(kind){
   if (kind === 'all'){
     dateFrom = ''; dateTo = '';
   } else {
-    const scope = cur ? getTalkerRows(cur) : (Array.isArray(DATA.messages) ? DATA.messages : []);
+    const scope = (cur !== null && searchScope === 'current')
+      ? getTalkerRows(cur)
+      : (Array.isArray(DATA.messages) ? DATA.messages : []);
     let latestDay = '';
     for (let i = scope.length - 1; i >= 0; i--){
       const t = asText(scope[i] && scope[i].time);
@@ -950,24 +1180,83 @@ function applyQuickRange(kind){
   visibleCount = PAGE_SIZE;
   updateRangeButtons();
   renderStream();
+  if (isEffectiveGlobalView()) renderSessions(lastFilteredRows);
 }
 
-function renderSessions(){
+function renderSessions(precomputedGlobalRows){
   const el = document.getElementById('sessions');
   el.innerHTML = '';
   const msgs = Array.isArray(DATA.messages) ? DATA.messages : [];
   const sessions = Array.isArray(DATA.sessions) ? DATA.sessions : [];
+  const showGlobalHits = isEffectiveGlobalView() && hasActiveMessageFilter();
+  const hitInfo = showGlobalHits ? getGlobalHitCounts(precomputedGlobalRows) : null;
+
   const all = document.createElement('div');
-  all.className = 'item' + (cur===null?' active':'');
-  all.innerHTML = '<span class="n">全部会话</span><span class="c">'+esc(msgs.length)+' 条</span>';
-  all.onclick = ()=>{cur=null;visibleCount=PAGE_SIZE;selectedUids.clear();lastClickedUid=null;renderSessions();renderStream();};
+  all.className = 'item' + (isEffectiveGlobalView() ? ' active' : '');
+  const allSub = showGlobalHits
+    ? (esc(hitInfo.total) + ' 条命中 / 共 ' + esc(msgs.length) + ' 条')
+    : (esc(msgs.length) + ' 条');
+  all.innerHTML = '<span class="n">全部会话</span><div class="item-sub"><span class="c">' + allSub + '</span></div>';
+  all.onclick = ()=>{
+    cur = null;
+    searchScope = 'all';
+    visibleCount = PAGE_SIZE;
+    selectedUids.clear();
+    lastClickedUid = null;
+    updateScopeButtons();
+    renderStream();
+    renderSessions(lastFilteredRows);
+    scrollToStreamBottom();
+  };
   el.appendChild(all);
-  sessions.forEach(s=>{
-    if (!s || typeof s !== 'object') return;
+
+  const sq = asText(sessionKw).trim().toLowerCase();
+  let list = sessions.filter(s => {
+    if (!s || typeof s !== 'object') return false;
+    if (!sq) return true;
+    return asText(s.name).toLowerCase().includes(sq) || asText(s.talker).toLowerCase().includes(sq);
+  });
+  if (showGlobalHits){
+    const hitList = [];
+    const missList = [];
+    for (let i = 0; i < list.length; i++){
+      const s = list[i];
+      if ((hitInfo.counts.get(s.talker) || 0) > 0) hitList.push(s);
+      else missList.push(s);
+    }
+    list = hitList.concat(missList);
+  }
+  if (!list.length && sq){
+    const empty = document.createElement('div');
+    empty.className = 'aside-empty';
+    empty.textContent = '未找到匹配的会话';
+    el.appendChild(empty);
+    return;
+  }
+
+  list.forEach(s => {
+    const hits = showGlobalHits ? (hitInfo.counts.get(s.talker) || 0) : 0;
+    const isActive = (cur === s.talker && !isEffectiveGlobalView());
     const d = document.createElement('div');
-    d.className = 'item' + (cur===s.talker?' active':'');
-    d.innerHTML = '<span class="n">'+esc(asText(s.name)||asText(s.talker))+'</span><span class="c">'+esc(s.msg_count)+' 条</span>';
-    d.onclick = ()=>{cur=s.talker;visibleCount=PAGE_SIZE;selectedUids.clear();lastClickedUid=null;renderSessions();renderStream();};
+    d.className = 'item' + (isActive ? ' active' : '') + (showGlobalHits && hits === 0 ? ' no-hit' : '');
+    const lastDate = formatSessionDate(s.last_ts);
+    const subText = esc(s.msg_count) + ' 条' + (lastDate ? ' · ' + esc(lastDate) : '');
+    const hitBadge = (showGlobalHits && hits > 0)
+      ? ('<span class="hit-badge">命中 ' + esc(hits) + '</span>')
+      : '';
+    d.innerHTML = '<span class="n">' + esc(asText(s.name) || asText(s.talker)) + '</span>'
+      + '<div class="item-sub"><span class="c">' + subText + '</span>' + hitBadge + '</div>';
+    d.onclick = ()=>{
+      cur = s.talker;
+      searchScope = 'current';
+      visibleCount = PAGE_SIZE;
+      selectedUids.clear();
+      lastClickedUid = null;
+      updateScopeButtons();
+      renderSessions();
+      renderStream();
+      scrollToStreamBottom();
+    };
     el.appendChild(d);
   });
 }
@@ -979,6 +1268,89 @@ function updateSelBar(){
     : '已选 0 条（点击复选框，Shift+点击可连选一段）';
 }
 
+function locateMessageContext(uid, talker){
+  const targetUid = asText(uid);
+  let targetTalker = talker != null ? asText(talker) : '';
+  if (!targetTalker && targetUid){
+    const msgs = Array.isArray(DATA.messages) ? DATA.messages : [];
+    const found = msgs.find(m => m && asText(m.uid) === targetUid);
+    if (found && found.talker != null) targetTalker = asText(found.talker);
+  }
+
+  cur = targetTalker || null;
+  searchScope = targetTalker ? 'current' : 'all';
+
+  clearTimeout(searchTimer);
+  kw = '';
+  typeFilter = 'all';
+  dateFrom = '';
+  dateTo = '';
+  activeRange = 'all';
+  const qEl = document.getElementById('q');
+  if (qEl) qEl.value = '';
+  const dfEl = document.getElementById('dateFrom');
+  if (dfEl) dfEl.value = '';
+  const dtEl = document.getElementById('dateTo');
+  if (dtEl) dtEl.value = '';
+
+  const talkerRows = cur !== null ? getTalkerRows(cur) : (Array.isArray(DATA.messages) ? DATA.messages : []);
+  let idx = -1;
+  for (let i = talkerRows.length - 1; i >= 0; i--){
+    if (talkerRows[i] && asText(talkerRows[i].uid) === targetUid){
+      idx = i;
+      break;
+    }
+  }
+  if (idx >= 0){
+    const fromEnd = talkerRows.length - idx;
+    visibleCount = Math.max(PAGE_SIZE, Math.ceil(fromEnd / PAGE_SIZE) * PAGE_SIZE);
+  } else {
+    visibleCount = PAGE_SIZE;
+  }
+
+  highlightUid = targetUid;
+  selectedUids.clear();
+  lastClickedUid = null;
+
+  updateScopeButtons();
+  updateTypeButtons();
+  updateRangeButtons();
+  renderSessions();
+  renderStream();
+
+  const streamEl = document.getElementById('stream');
+  if (streamEl && typeof streamEl.querySelectorAll === 'function'){
+    const items = streamEl.querySelectorAll('.msg[data-uid]');
+    let targetEl = null;
+    for (let i = 0; i < items.length; i++){
+      const item = items[i];
+      if (item && item.dataset && asText(item.dataset.uid) === targetUid){
+        targetEl = item;
+        break;
+      }
+    }
+    if (targetEl && typeof targetEl.scrollIntoView === 'function'){
+      try { targetEl.scrollIntoView({block: 'center', behavior: 'auto'}); }
+      catch (_e) { targetEl.scrollIntoView(); }
+    }
+  }
+  updateScrollBottomBtn();
+
+  clearTimeout(highlightTimer);
+  highlightTimer = setTimeout(() => {
+    highlightUid = '';
+    const sEl = document.getElementById('stream');
+    if (sEl && typeof sEl.querySelectorAll === 'function'){
+      sEl.querySelectorAll('.msg.locate-highlight').forEach(node => {
+        if (node && node.classList && typeof node.classList.remove === 'function'){
+          node.classList.remove('locate-highlight');
+        }
+      });
+    }
+  }, 2600);
+  return idx >= 0;
+}
+
 function renderStream(){
   const el = document.getElementById('stream');
   recordRegistry.clear();
@@ -988,8 +1360,13 @@ function renderStream(){
   updateSelBar();
   const mediaCnt = rows.reduce((acc, m) => acc + (normalizeSafeMediaPath(m && m.media_path) ? 1 : 0) + (m && m.record ? countRecordMedia(m.record) : 0), 0);
   document.getElementById('filterStat').textContent = '当前命中 ' + rows.length + ' 条消息 · ' + mediaCnt + ' 个媒体';
-  if (!rows.length){ el.innerHTML = '<div class="empty">当前筛选条件下没有消息</div>'; return; }
+  if (!rows.length){
+    el.innerHTML = '<div class="empty">当前筛选条件下没有消息</div>';
+    updateScrollBottomBtn();
+    return;
+  }
 
+  const showCtx = isEffectiveGlobalView() || hasActiveMessageFilter();
   const total = rows.length;
   const start = Math.max(0, total - visibleCount);
   const slice = rows.slice(start);
@@ -1005,12 +1382,21 @@ function renderStream(){
     if (d && d !== day){ html += '<div class="day">'+esc(d)+'</div>'; day = d; }
     const uidStr = asText(m.uid);
     const checked = selectedUids.has(uidStr);
+    const isHl = Boolean(highlightUid && uidStr === highlightUid);
     const who = m.is_self ? '我' : asText(m.sender_name);
     const tmPart = tStr.length > 11 ? tStr.slice(11) : '';
-    html += '<div class="msg'+(m.is_self?' self':'')+(checked?' selected':'')+'" data-uid="'+esc(uidStr)+'">'
+    let ctxHtml = '';
+    if (showCtx){
+      const ctxLabel = getTalkerDisplayName(m);
+      ctxHtml = '<div class="msg-ctx-bar">'
+              + '<span class="ctx-talker" title="' + esc(ctxLabel) + '">' + esc(ctxLabel) + '</span>'
+              + '<button type="button" class="ctx-locate-btn" data-locate-uid="' + esc(uidStr) + '" data-locate-talker="' + esc(asText(m.talker)) + '" title="跳回原会话此消息位置查看前后文">定位上下文</button>'
+              + '</div>';
+    }
+    html += '<div class="msg'+(m.is_self?' self':'')+(checked?' selected':'')+(isHl?' locate-highlight':'')+'" data-uid="'+esc(uidStr)+'">'
          +  '<div class="chk-wrap"><input type="checkbox" class="chk" data-uid="'+esc(uidStr)+'"'+(checked?' checked':'')+'></div>'
          +  '<div class="who" title="'+esc(who)+' '+esc(tStr)+'">'+esc(who)+'<span class="tm">'+esc(tmPart)+'</span></div>'
-         +  '<div class="body">'+renderBody(m)+'</div>'
+         +  '<div class="body">'+ctxHtml+renderBody(m)+'</div>'
          +  '<div class="sel-quick">'
          +    '<button class="sel-qbtn" data-sel-below="'+esc(uidStr)+'" title="勾选此条及以下全部消息">↓ 选以下</button>'
          +    '<button class="sel-qbtn" data-sel-above="'+esc(uidStr)+'" title="勾选此条及以上全部消息">↑ 选以上</button>'
@@ -1024,8 +1410,10 @@ function renderStream(){
       visibleCount += PAGE_SIZE;
       renderStream();
       el.scrollTop = el.scrollHeight - prevH;
+      updateScrollBottomBtn();
     };
   }
+  updateScrollBottomBtn();
 }
 
 // ---------------- Markdown 生成器 ----------------
@@ -1255,7 +1643,8 @@ function openExportModal(rows){
   exportTargetRows = rows;
   const sessions = Array.isArray(DATA.sessions) ? DATA.sessions : [];
   const mediaCnt = rows.reduce((acc, m) => acc + (normalizeSafeMediaPath(m && m.media_path) ? 1 : 0) + (m && m.record ? countRecordMedia(m.record) : 0), 0);
-  const sObj = cur ? sessions.find(s => s && s.talker === cur) : null;
+  const inSingleSession = (cur !== null && searchScope === 'current');
+  const sObj = inSingleSession ? sessions.find(s => s && s.talker === cur) : null;
   const sName = sObj ? (asText(sObj.name) || asText(sObj.talker)) : '全部会话';
   const rangeStr = (dateFrom || dateTo) ? ((dateFrom || '最早') + ' ~ ' + (dateTo || '最新')) : '全部时间';
   document.getElementById('expSummary').textContent = sName + ' · ' + rangeStr + ' · ' + rows.length + ' 条消息 · ' + mediaCnt + ' 个媒体';
@@ -1281,7 +1670,7 @@ function openExportModal(rows){
     if (cleanVid) cliParts.push('--vid=' + shQuote(cleanVid));
   }
   cliParts.push('md');
-  if (cur) {
+  if (inSingleSession) {
     let talkerArg = sObj ? asText(sObj.talker) : asText(cur);
     if (sObj && typeof sObj.name === 'string' && sObj.name && !/[\x00-\x1f\x7f]/.test(sObj.name)) {
       const hasCollision = sessions.some(
@@ -1299,7 +1688,7 @@ function openExportModal(rows){
   if (cleanTo) cliParts.push('--to=' + shQuote(cleanTo));
   if (cleanKw) cliParts.push('--keyword=' + shQuote(cleanKw));
   document.getElementById('expCliCmd').textContent = cliParts.join(' ');
-  document.getElementById('cliBundleBox').style.display = (rows === lastFilteredRows) ? '' : 'none';
+  document.getElementById('cliBundleBox').style.display = (rows === lastFilteredRows && (!typeFilter || typeFilter === 'all')) ? '' : 'none';
   document.getElementById('expModal').classList.add('open');
 }
 
@@ -1326,22 +1715,22 @@ function renderModal(){
           + '<span>'+esc(asText(it.time))+'</span></div>';
     html += '<div class="rec-item-body">';
     if (it.quoted != null && asText(it.quoted) !== ''){
-      html += '<div class="rec-quote">引用：'+esc(asText(it.quoted))+'</div>';
+      html += '<div class="rec-quote">引用：'+highlightEscaped(asText(it.quoted), kw)+'</div>';
     }
     if (it.kind === 'record' && it.record && typeof it.record === 'object' && Array.isArray(it.record.items) && it.record.items.length){
       html += renderRecordCard(it.record);
     } else {
       const itText = asText(it.text);
-      html += linkify(itText);
+      html += linkify(itText, kw);
       const rawUrl = asText(it.url);
       if (rawUrl){
         const safeU = safeHttpUrl(it.url);
         if (safeU){
           if (!itText.includes(safeU)){
-            html += '<div><a href="'+esc(safeU)+'" target="_blank" rel="noreferrer">'+esc(safeU)+'</a></div>';
+            html += '<div><a href="'+esc(safeU)+'" target="_blank" rel="noreferrer">'+highlightEscaped(safeU, kw)+'</a></div>';
           }
         } else if (!itText.includes(rawUrl)){
-          html += '<div>'+esc(rawUrl)+'</div>';
+          html += '<div>'+highlightEscaped(rawUrl, kw)+'</div>';
         }
       }
       if (it.media_path){
@@ -1360,6 +1749,13 @@ function renderModal(){
 
 // ---------------- 事件绑定 ----------------
 document.addEventListener('click', e => {
+  const locateBtn = e.target.closest('[data-locate-uid]');
+  if (locateBtn){
+    const uid = locateBtn.dataset.locateUid != null ? String(locateBtn.dataset.locateUid) : '';
+    const talker = locateBtn.dataset.locateTalker != null ? String(locateBtn.dataset.locateTalker) : '';
+    locateMessageContext(uid, talker);
+    return;
+  }
   const belowBtn = e.target.closest('[data-sel-below]');
   if (belowBtn){
     const uid = String(belowBtn.dataset.selBelow);
@@ -1440,12 +1836,51 @@ document.addEventListener('click', e => {
 document.querySelectorAll('.btn-chip[data-range]').forEach(btn => {
   btn.onclick = () => applyQuickRange(btn.dataset.range);
 });
+document.querySelectorAll('.btn-chip[data-type]').forEach(btn => {
+  btn.onclick = () => {
+    typeFilter = btn.dataset.type || 'all';
+    visibleCount = PAGE_SIZE;
+    updateTypeButtons();
+    renderStream();
+    if (isEffectiveGlobalView()) renderSessions(lastFilteredRows);
+  };
+});
+document.getElementById('scopeCurrentBtn').onclick = () => {
+  const sessions = Array.isArray(DATA.sessions) ? DATA.sessions : [];
+  if (cur === null){
+    if (sessions.length > 0 && sessions[0] && typeof sessions[0] === 'object' && sessions[0].talker != null && sessions[0].talker !== ''){
+      cur = sessions[0].talker;
+    } else {
+      return;
+    }
+  }
+  searchScope = 'current';
+  visibleCount = PAGE_SIZE;
+  selectedUids.clear();
+  lastClickedUid = null;
+  updateScopeButtons();
+  renderSessions();
+  renderStream();
+};
+document.getElementById('scopeAllBtn').onclick = () => {
+  searchScope = 'all';
+  visibleCount = PAGE_SIZE;
+  selectedUids.clear();
+  lastClickedUid = null;
+  updateScopeButtons();
+  renderStream();
+  renderSessions(lastFilteredRows);
+};
 document.getElementById('dateFrom').addEventListener('change', e => {
   dateFrom = e.target.value; activeRange = 'custom'; visibleCount = PAGE_SIZE; updateRangeButtons(); renderStream();
+  if (isEffectiveGlobalView()) renderSessions(lastFilteredRows);
 });
 document.getElementById('dateTo').addEventListener('change', e => {
   dateTo = e.target.value; activeRange = 'custom'; visibleCount = PAGE_SIZE; updateRangeButtons(); renderStream();
+  if (isEffectiveGlobalView()) renderSessions(lastFilteredRows);
 });
+document.getElementById('stream').addEventListener('scroll', updateScrollBottomBtn);
+document.getElementById('scrollBottomBtn').onclick = () => scrollToStreamBottom();
 
 document.getElementById('toggleSelectBtn').onclick = () => {
   selectMode = !selectMode;
@@ -1478,7 +1913,8 @@ document.getElementById('expDownloadBtn').onclick = () => {
   const mode = currentPathMode();
   const md = buildRowsMarkdown(exportTargetRows, mode);
   const sessions = Array.isArray(DATA.sessions) ? DATA.sessions : [];
-  const sObj = cur ? sessions.find(s => s && s.talker === cur) : null;
+  const inSingleSession = (cur !== null && searchScope === 'current');
+  const sObj = inSingleSession ? sessions.find(s => s && s.talker === cur) : null;
   const sName = safeFilePart(sObj ? (asText(sObj.name) || asText(sObj.talker)) : '全部会话');
   const rangePart = (dateFrom || dateTo) ? ('_' + (dateFrom || 'start') + '_to_' + (dateTo || 'end')) : '';
   downloadText(sName + rangePart + '.md', md);
@@ -1528,7 +1964,47 @@ document.addEventListener('keydown', e => {
   }
 });
 
-document.getElementById('q').addEventListener('input', e=>{ kw = e.target.value.trim(); visibleCount = PAGE_SIZE; renderStream(); });
+let isSearchComposing = false;
+function applySearchInput(val, immediate){
+  clearTimeout(searchTimer);
+  const run = () => {
+    kw = asText(val).trim();
+    visibleCount = PAGE_SIZE;
+    renderStream();
+    if (isEffectiveGlobalView()) renderSessions(lastFilteredRows);
+  };
+  if (immediate) run();
+  else searchTimer = setTimeout(run, 150);
+}
+const qInputEl = document.getElementById('q');
+qInputEl.addEventListener('compositionstart', () => { isSearchComposing = true; });
+qInputEl.addEventListener('compositionend', e => {
+  isSearchComposing = false;
+  applySearchInput(e.target.value, true);
+});
+qInputEl.addEventListener('input', e => {
+  if (isSearchComposing || e.isComposing) return;
+  applySearchInput(e.target.value, false);
+});
+qInputEl.addEventListener('keydown', e => {
+  if (e.key === 'Enter' && !isSearchComposing && !e.isComposing){
+    applySearchInput(e.target.value, true);
+  }
+});
+
+let isSessionComposing = false;
+const sessionQEl = document.getElementById('sessionQ');
+sessionQEl.addEventListener('compositionstart', () => { isSessionComposing = true; });
+sessionQEl.addEventListener('compositionend', e => {
+  isSessionComposing = false;
+  sessionKw = asText(e.target.value).trim();
+  renderSessions(isEffectiveGlobalView() ? lastFilteredRows : undefined);
+});
+sessionQEl.addEventListener('input', e => {
+  if (isSessionComposing || e.isComposing) return;
+  sessionKw = asText(e.target.value).trim();
+  renderSessions(isEffectiveGlobalView() ? lastFilteredRows : undefined);
+});
 const wecomCorpName = DATA.platform === 'wecom'
   ? asText(DATA.corp_name).replace(/[\x00-\x1f\x7f-\x9f]/g, '').trim()
   : '';
@@ -1549,7 +2025,19 @@ if (detectEmbeddedInHub() && document.body && document.body.classList && typeof 
   document.body.classList.toggle('in-hub', true);
 }
 ensureTalkerIndex();
-renderSessions(); renderStream();
+const initSessions = Array.isArray(DATA.sessions) ? DATA.sessions : [];
+if (initSessions.length > 0 && initSessions[0] && typeof initSessions[0] === 'object' && initSessions[0].talker != null && initSessions[0].talker !== ''){
+  cur = initSessions[0].talker;
+  searchScope = 'current';
+} else {
+  cur = null;
+  searchScope = 'all';
+}
+updateScopeButtons();
+updateTypeButtons();
+renderSessions();
+renderStream();
+scrollToStreamBottom();
 </script>
 </body>
 </html>
