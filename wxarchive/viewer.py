@@ -625,6 +625,19 @@ function detectEmbeddedInHub(){
   if (typeof window === 'undefined' || !window) return false;
   try {
     if (window.self === window.top) return false;
+  } catch (_e) {
+    return false;
+  }
+  try {
+    if (window.name === 'wxarchive-hub-frame') return true;
+  } catch (_e) {}
+  try {
+    const loc = window.location || (typeof location !== 'undefined' ? location : null);
+    if (loc && typeof loc.hash === 'string' && /(?:^#|&)hub=1(?:&|$)/.test(loc.hash)){
+      return true;
+    }
+  } catch (_e) {}
+  try {
     if (window.frameElement && window.frameElement.getAttribute){
       if (window.frameElement.getAttribute('data-hub-frame') === '1'
           || (window.frameElement.classList && window.frameElement.classList.contains('hub-frame'))){

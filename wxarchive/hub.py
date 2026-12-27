@@ -509,8 +509,11 @@ HUB_HTML = r"""<!DOCTYPE html>
   .open-link:hover{background:var(--hover);border-color:#cfd1d7}
   .open-link.disabled{pointer-events:none;opacity:.45}
   .stage{flex:1 1 auto;position:relative;background:#fff;min-height:0;overflow:hidden}
-  .hub-frame{width:100%;height:100%;border:0;display:none;background:#fff}
-  .hub-frame.active{display:block}
+  .hub-frame{
+    position:absolute;inset:0;width:100%;height:100%;border:0;background:#fff;
+    visibility:hidden;pointer-events:none;z-index:0;
+  }
+  .hub-frame.active{visibility:visible;pointer-events:auto;z-index:1}
   .empty{
     display:flex;align-items:center;justify-content:center;height:100%;
     color:var(--sub);font-size:14px;padding:24px;text-align:center;
@@ -645,7 +648,14 @@ function showOnlyFrame(targetKey){
     if (el.classList && typeof el.classList.toggle === "function"){
       el.classList.toggle("active", isAct);
     }
-    if (el.style) el.style.display = isAct ? "block" : "none";
+    if (el.style){
+      el.style.visibility = isAct ? "visible" : "hidden";
+      el.style.pointerEvents = isAct ? "auto" : "none";
+      el.style.zIndex = isAct ? "1" : "0";
+    }
+    if (typeof el.setAttribute === "function"){
+      el.setAttribute("aria-hidden", isAct ? "false" : "true");
+    }
   });
 }
 
@@ -681,13 +691,15 @@ function selectAccount(acc, updateHash){
       if (frame) removeFrame(acc.key);
       frame = document.createElement("iframe");
       frame.className = "hub-frame";
+      frame.name = "wxarchive-hub-frame";
       frame.title = "离线聊天归档 · " + (acc.display_name || acc.id || "");
       if (typeof frame.setAttribute === "function"){
+        frame.setAttribute("name", "wxarchive-hub-frame");
         frame.setAttribute("data-key", acc.key);
         frame.setAttribute("data-hub-frame", "1");
         frame.setAttribute("data-loaded-src", acc.src);
       }
-      frame.src = acc.src;
+      frame.src = acc.src + "#hub=1";
       if (stage && typeof stage.appendChild === "function"){
         stage.appendChild(frame);
       }

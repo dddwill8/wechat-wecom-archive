@@ -1249,6 +1249,26 @@ console.log('COMPACT_OK');
 
             self.assertFalse(_run_with_window("undefined"))
             self.assertFalse(_run_with_window("(function(){ const w = {}; w.self = w; w.top = w; return w; })()"))
+            # 顶层窗口即使带 name 或 #hub=1 也必须短路返回 false
+            self.assertFalse(_run_with_window(
+                "(function(){ const w = { name: 'wxarchive-hub-frame', location: { hash: '#hub=1' } }; w.self = w; w.top = w; return w; })()"
+            ))
+            # 离线 file:// 跨源场景（frameElement 为 null 且 parent.document 抛 SecurityError）通过显式 name 或 #hub=1 识别
+            self.assertTrue(_run_with_window(
+                "{ self: {}, top: {}, name: 'wxarchive-hub-frame', frameElement: null, parent: { get document(){ throw new Error('SecurityError'); } } }"
+            ))
+            self.assertTrue(_run_with_window(
+                "{ self: {}, top: {}, location: { hash: '#hub=1' }, frameElement: null, parent: { get document(){ throw new Error('SecurityError'); } } }"
+            ))
+            self.assertTrue(_run_with_window(
+                "{ self: {}, top: {}, location: { hash: '#foo=bar&hub=1&baz=2' }, frameElement: null, parent: { get document(){ throw new Error('SecurityError'); } } }"
+            ))
+            self.assertFalse(_run_with_window(
+                "{ self: {}, top: {}, location: { hash: '#hub=10' }, frameElement: null, parent: { get document(){ throw new Error('SecurityError'); } } }"
+            ))
+            self.assertFalse(_run_with_window(
+                "{ self: {}, top: {}, name: 'other-frame', location: { hash: '' }, frameElement: null, parent: { get document(){ throw new Error('SecurityError'); } } }"
+            ))
             self.assertTrue(_run_with_window(
                 "{ self: {}, top: {}, frameElement: { getAttribute(k){ return k === 'data-hub-frame' ? '1' : ''; } } }"
             ))
