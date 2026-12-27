@@ -1180,7 +1180,7 @@ function applyQuickRange(kind){
   visibleCount = PAGE_SIZE;
   updateRangeButtons();
   renderStream();
-  if (isEffectiveGlobalView()) renderSessions();
+  if (isEffectiveGlobalView()) renderSessions(lastFilteredRows);
 }
 
 function renderSessions(precomputedGlobalRows){
@@ -1204,8 +1204,8 @@ function renderSessions(precomputedGlobalRows){
     selectedUids.clear();
     lastClickedUid = null;
     updateScopeButtons();
-    renderSessions();
     renderStream();
+    renderSessions(lastFilteredRows);
     scrollToStreamBottom();
   };
   el.appendChild(all);
@@ -1688,7 +1688,7 @@ function openExportModal(rows){
   if (cleanTo) cliParts.push('--to=' + shQuote(cleanTo));
   if (cleanKw) cliParts.push('--keyword=' + shQuote(cleanKw));
   document.getElementById('expCliCmd').textContent = cliParts.join(' ');
-  document.getElementById('cliBundleBox').style.display = (rows === lastFilteredRows) ? '' : 'none';
+  document.getElementById('cliBundleBox').style.display = (rows === lastFilteredRows && (!typeFilter || typeFilter === 'all')) ? '' : 'none';
   document.getElementById('expModal').classList.add('open');
 }
 
@@ -1998,12 +1998,12 @@ sessionQEl.addEventListener('compositionstart', () => { isSessionComposing = tru
 sessionQEl.addEventListener('compositionend', e => {
   isSessionComposing = false;
   sessionKw = asText(e.target.value).trim();
-  renderSessions();
+  renderSessions(isEffectiveGlobalView() ? lastFilteredRows : undefined);
 });
 sessionQEl.addEventListener('input', e => {
   if (isSessionComposing || e.isComposing) return;
   sessionKw = asText(e.target.value).trim();
-  renderSessions();
+  renderSessions(isEffectiveGlobalView() ? lastFilteredRows : undefined);
 });
 const wecomCorpName = DATA.platform === 'wecom'
   ? asText(DATA.corp_name).replace(/[\x00-\x1f\x7f-\x9f]/g, '').trim()

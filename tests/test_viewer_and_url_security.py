@@ -1533,7 +1533,16 @@ for (const [tp, cnt] of Object.entries(typeExpect)){
   b.onclick();
   assert.strictEqual(lastFilteredRows.length, cnt, 'type=' + tp + ' got ' + lastFilteredRows.length);
   assert(b.classList.contains('active'));
+  openExportModal(lastFilteredRows);
+  assert.strictEqual(
+    makeEl('cliBundleBox').style.display,
+    tp === 'all' ? '' : 'none',
+    'cliBundleBox visibility mismatch for type=' + tp
+  );
 }
+// 勾选子集仍保持隐藏 cliBundleBox
+openExportModal(lastFilteredRows.slice(0, 1));
+assert.strictEqual(makeEl('cliBundleBox').style.display, 'none');
 
 // 「当前会话 / 全部会话」搜索范围切换 + 全局命中标记与置顶
 applySearchInput('needle_far_away', true);
@@ -1552,9 +1561,10 @@ assert(globalSessHtml[1].includes('命中 1'));
 assert(globalSessHtml[2].includes('命中 1'));
 assert(globalSessHtml[3].includes('0 条') && !globalSessHtml[3].includes('命中'));
 
-// 全局搜索下导出弹窗不误带单个会话 --talker=
+// 全局搜索下导出弹窗不误带单个会话 --talker=，且 typeFilter='all' 时正常展示 cliBundleBox
 openExportModal(lastFilteredRows);
 assert(!makeEl('expCliCmd').textContent.includes('--talker='), makeEl('expCliCmd').textContent);
+assert.strictEqual(makeEl('cliBundleBox').style.display, '');
 
 // ④ 正则元字符 & HTML 特殊字符转义安全高亮 + 不破坏链接 href
 makeEl('scopeCurrentBtn').onclick();
