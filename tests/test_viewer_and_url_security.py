@@ -1774,13 +1774,37 @@ assert.deepStrictEqual(getFileExtBadge('report.pdf'), { label: 'PDF', cls: 'ext-
 assert.deepStrictEqual(getFileExtBadge('sheet.xlsx'), { label: 'XLSX', cls: 'ext-xls' });
 assert.deepStrictEqual(getFileExtBadge('plan.docx'), { label: 'DOCX', cls: 'ext-doc' });
 assert.deepStrictEqual(getFileExtBadge('archive.zip'), { label: 'ZIP', cls: 'ext-zip' });
+assert.deepStrictEqual(getFileExtBadge('archive.7z'), { label: '7Z', cls: 'ext-zip' });
 assert.deepStrictEqual(getFileExtBadge('noext'), { label: 'FILE', cls: 'ext-file' });
 assert.deepStrictEqual(getFileExtBadge('weird.toolongext'), { label: 'FILE', cls: 'ext-file' });
+assert.deepStrictEqual(getFileExtBadge('2026.03 复盘纪要'), { label: 'FILE', cls: 'ext-file' });
+assert.deepStrictEqual(getFileExtBadge('合同.pdf (1)'), { label: 'FILE', cls: 'ext-file' });
+assert.deepStrictEqual(getFileExtBadge('.env'), { label: 'FILE', cls: 'ext-file' });
 
 assert(sHtml.includes('class="file-card"'), sHtml);
 assert(sHtml.includes('>PDF<'), sHtml);
 assert(sHtml.includes('2026年度架构白皮书.pdf'), sHtml);
 assert(sHtml.includes('1.8 MB · PDF 文件'), sHtml);
+
+// 展示名含点号但无合法扩展名时，回退至落地文件真实后缀
+const dottedNoExtCard = renderMedia('media/hash.pdf', { name: '2026.03 复盘纪要', size: 1024 });
+assert(dottedNoExtCard.includes('file-badge ext-pdf'), dottedNoExtCard);
+assert(dottedNoExtCard.includes('>PDF<'), dottedNoExtCard);
+assert(dottedNoExtCard.includes('2026.03 复盘纪要'), dottedNoExtCard);
+assert(dottedNoExtCard.includes('1 KB · PDF 文件'), dottedNoExtCard);
+assert(!dottedNoExtCard.includes('03 文件'), dottedNoExtCard);
+
+const copyParenCard = renderMedia('media/hash.pdf', { name: '合同.pdf (1)', size: 2048 });
+assert(copyParenCard.includes('file-badge ext-pdf'), copyParenCard);
+assert(copyParenCard.includes('>PDF<'), copyParenCard);
+assert(copyParenCard.includes('合同.pdf (1)'), copyParenCard);
+assert(copyParenCard.includes('2 KB · PDF 文件'), copyParenCard);
+assert(!copyParenCard.includes('PDF1'), copyParenCard);
+
+const fallbackAlsoInvalidCard = renderMedia('media/hash.bin_noext', { name: '2026.03 复盘纪要', size: 0 });
+assert(fallbackAlsoInvalidCard.includes('file-badge ext-file'), fallbackAlsoInvalidCard);
+assert(fallbackAlsoInvalidCard.includes('>FILE<'), fallbackAlsoInvalidCard);
+assert(fallbackAlsoInvalidCard.includes('文件附件'), fallbackAlsoInvalidCard);
 
 // 零/未知体积不显示 B/KB/MB
 const zeroSzCard = renderMedia('media/budget.xlsx', { name: '预算表.xlsx', size: 0 });
@@ -1881,7 +1905,20 @@ assert.strictEqual(rootAttrs['data-theme'], 'light');
 (winListeners['message'] || []).forEach(fn => fn({ source: parentWin, data: { type: 'wxarchive-theme', theme: 'dark' } }));
 assert.strictEqual(rootAttrs['data-theme'], 'dark');
 assert.strictEqual(makeEl('themeToggleBtn').textContent, '☀ 浅色');
-console.log('ISSUE_101_VIEWER_OK');
+
+// 5) OPTIONAL-01：灯箱放大拖拽在窗口外释放后，下一事件循环兜底复位 lbSuppressClick
+assert.strictEqual(openLightbox(streamImgs[0]), true);
+assert.strictEqual(setLightboxZoom(2), 2);
+makeEl('lightboxImg').dispatch('mousedown', { button: 0, clientX: 100, clientY: 100, preventDefault(){} });
+(winListeners['mousemove'] || []).forEach(fn => fn({ clientX: 120, clientY: 110 }));
+assert.strictEqual(lbSuppressClick, true);
+(winListeners['mouseup'] || []).forEach(fn => fn({}));
+setTimeout(() => {
+  assert.strictEqual(lbSuppressClick, false);
+  makeEl('lightbox').onclick({ target: makeEl('lightbox') });
+  assert(!makeEl('lightbox').classList.contains('open'));
+  console.log('ISSUE_101_VIEWER_OK');
+}, 0);
 """
             )
             proc = subprocess.run([node_bin, "-e", runner], capture_output=True, text=True, check=False)

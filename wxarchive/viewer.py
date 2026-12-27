@@ -1020,6 +1020,7 @@ let lbDragStartY = 0;
 let lbOriginTx = 0;
 let lbOriginTy = 0;
 let lbSuppressClick = false;
+let lbSuppressTimer = null;
 
 function readStoredTheme(){
   try {
@@ -1237,6 +1238,8 @@ function closeLightbox(){
   lbQueue = [];
   lbIndex = -1;
   lbSuppressClick = false;
+  clearTimeout(lbSuppressTimer);
+  lbSuppressTimer = null;
   resetLightboxTransform();
   updateLightboxUi();
 }
@@ -1262,8 +1265,8 @@ function getFileExtBadge(filename){
   const dot = name.lastIndexOf('.');
   let ext = '';
   if (dot > 0 && dot < name.length - 1){
-    const cand = name.slice(dot + 1).toUpperCase().replace(/[^A-Z0-9]/g, '');
-    if (cand && cand.length <= 5) ext = cand;
+    const rawExt = name.slice(dot + 1);
+    if (/^[A-Za-z0-9]{1,5}$/.test(rawExt)) ext = rawExt.toUpperCase();
   }
   const label = ext || 'FILE';
   let cls = 'ext-file';
@@ -1279,7 +1282,10 @@ function renderFileCard(rawNorm, href, meta){
   const fallbackName = rawNorm.split('/').pop() || '未命名文件';
   const customName = (meta && meta.name != null) ? stripCtrl(meta.name).trim() : '';
   const displayName = customName || fallbackName;
-  const badge = getFileExtBadge(displayName.includes('.') ? displayName : fallbackName);
+  let badge = getFileExtBadge(displayName);
+  if (badge.label === 'FILE' && fallbackName !== displayName){
+    badge = getFileExtBadge(fallbackName);
+  }
   const sizeText = (meta && meta.size != null) ? formatBytes(meta.size) : '';
   const subParts = [];
   if (sizeText) subParts.push(sizeText);
@@ -2522,6 +2528,9 @@ if (lbImgEl && typeof lbImgEl.addEventListener === 'function'){
   lbImgEl.addEventListener('mousedown', e => {
     if (!e || e.button !== 0 || lbScale <= 1) return;
     e.preventDefault();
+    clearTimeout(lbSuppressTimer);
+    lbSuppressTimer = null;
+    lbSuppressClick = false;
     lbDragging = true;
     lbDragStartX = e.clientX;
     lbDragStartY = e.clientY;
@@ -2546,6 +2555,13 @@ if (typeof window !== 'undefined' && window && typeof window.addEventListener ==
     lbDragging = false;
     if (lightboxEl && lightboxEl.classList) lightboxEl.classList.remove('dragging');
     applyLightboxTransform();
+    if (lbSuppressClick){
+      clearTimeout(lbSuppressTimer);
+      lbSuppressTimer = setTimeout(() => {
+        lbSuppressClick = false;
+        lbSuppressTimer = null;
+      }, 0);
+    }
   });
   window.addEventListener('message', e => {
     if (!e || !e.data || e.data.type !== 'wxarchive-theme') return;
