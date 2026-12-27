@@ -11,6 +11,7 @@ import json
 import os
 import re
 import sqlite3
+import stat
 from typing import Dict
 from urllib.parse import quote
 
@@ -72,18 +73,41 @@ def collect(archive_db: str, limit: int = MAX_MESSAGES, base_dir: str = "") -> D
         rows.reverse()
         media_cols = {r[1] for r in con.execute("pragma table_info(media)")}
         has_media_status = "status" in media_cols
+        has_media_name = "name" in media_cols
+        has_media_size = "size" in media_cols
+        m_sel = (
+            "select uid, kind"
+            + (", status" if has_media_status else ", ''")
+            + (", name" if has_media_name else ", ''")
+            + (", size" if has_media_size else ", 0")
+            + " from media"
+        )
         media_kind = {}
         media_status = {}
-        if has_media_status:
-            for r in con.execute("select uid, kind, status from media"):
-                media_kind[r[0]] = r[1]
-                media_status[r[0]] = r[2] or ""
-        else:
-            for r in con.execute("select uid, kind from media"):
-                media_kind[r[0]] = r[1]
+        media_name = {}
+        media_size = {}
+        for r in con.execute(m_sel):
+            uid = r[0]
+            media_kind[uid] = r[1] or ""
+            media_status[uid] = r[2] or ""
+            media_name[uid] = _clean_meta_text(r[3])
+            raw_sz = r[4]
+            if raw_sz is None or isinstance(raw_sz, bool):
+                sz = 0
+            else:
+                try:
+                    sz = int(raw_sz)
+                except (ValueError, TypeError):
+                    sz = 0
+                if sz < 0:
+                    sz = 0
+            media_size[uid] = sz
         for r in rows:
-            r["media_kind"] = media_kind.get(r["uid"], "")
-            r["media_status"] = media_status.get(r["uid"], "")
+            uid = r["uid"]
+            r["media_kind"] = media_kind.get(uid, "")
+            r["media_status"] = media_status.get(uid, "")
+            r["media_name"] = media_name.get(uid, "")
+            r["media_size"] = media_size.get(uid, 0)
         meta = {}
         try:
             for k, v in con.execute("select k, v from meta"):
@@ -103,6 +127,148 @@ def collect(archive_db: str, limit: int = MAX_MESSAGES, base_dir: str = "") -> D
     }
 
 
+_MSG_DEFAULTS = ("", -1, "", 0, 0, "", "", "", "", "", "", "", "", "", 0, None)
+
+
+def pack_payload(data: Dict) -> Dict:
+    """将 collect() 结果压缩为紧凑 JSON 载荷（v=1），省略空默认值并按会话索引去重。"""
+    sessions_in = data.get("sessions") or []
+    packed_sessions = []
+    talker_pair_idx: Dict[tuple, int] = {}
+    for idx, s in enumerate(sessions_in):
+        tk = "" if s.get("talker") is None else str(s.get("talker"))
+        nm = "" if s.get("name") is None else str(s.get("name"))
+        packed_sessions.append([
+            tk,
+            nm,
+            s.get("msg_count") or 0,
+            s.get("first_ts") or 0,
+            s.get("last_ts") or 0,
+        ])
+        pair = (tk, nm)
+        if pair not in talker_pair_idx:
+            talker_pair_idx[pair] = idx
+
+    extra_talkers = []
+    packed_messages = []
+    for m in data.get("messages") or []:
+        tk = "" if m.get("talker") is None else str(m.get("talker"))
+        tn = "" if m.get("talker_name") is None else str(m.get("talker_name"))
+        pair = (tk, tn)
+        ti = talker_pair_idx.get(pair)
+        if ti is None:
+            ti = len(packed_sessions) + len(extra_talkers)
+            extra_talkers.append([tk, tn])
+            talker_pair_idx[pair] = ti
+
+        raw_ts = m.get("ts")
+        ts_val = 0 if (raw_ts is None or isinstance(raw_ts, bool)) else raw_ts
+        raw_sz = m.get("media_size")
+        if raw_sz is None or isinstance(raw_sz, bool):
+            sz_val = 0
+        else:
+            try:
+                sz_val = int(raw_sz)
+            except (ValueError, TypeError):
+                sz_val = 0
+            if sz_val < 0:
+                sz_val = 0
+        rec = m.get("record")
+        rec_val = rec if isinstance(rec, dict) else None
+
+        row = [
+            "" if m.get("uid") is None else m.get("uid"),
+            ti,
+            "" if m.get("sender_name") is None else str(m.get("sender_name")),
+            1 if m.get("is_self") else 0,
+            ts_val,
+            "" if m.get("kind") is None else str(m.get("kind")),
+            "" if m.get("text") is None else str(m.get("text")),
+            "" if m.get("time") is None else str(m.get("time")),
+            "" if m.get("url") is None else str(m.get("url")),
+            "" if m.get("media_path") is None else str(m.get("media_path")),
+            "" if m.get("quoted") is None else str(m.get("quoted")),
+            "" if m.get("media_kind") is None else str(m.get("media_kind")),
+            "" if m.get("media_status") is None else str(m.get("media_status")),
+            "" if m.get("media_name") is None else str(m.get("media_name")),
+            sz_val,
+            rec_val,
+        ]
+        while row and row[-1] == _MSG_DEFAULTS[len(row) - 1]:
+            row.pop()
+        packed_messages.append(row)
+
+    out: Dict = {"v": 1}
+    platform = data.get("platform") or "wechat"
+    if platform != "wechat":
+        out["p"] = platform
+    wxid = data.get("wxid") or ""
+    if wxid:
+        out["w"] = wxid
+    corp_name = data.get("corp_name") or ""
+    if corp_name:
+        out["c"] = corp_name
+    base_dir = data.get("base_dir") or ""
+    if base_dir:
+        out["b"] = base_dir
+    generated = data.get("generated") or ""
+    if generated:
+        out["g"] = generated
+    out["s"] = packed_sessions
+    if extra_talkers:
+        out["x"] = extra_talkers
+    out["m"] = packed_messages
+    return out
+
+
+def template_matches_existing(html_path: str) -> bool:
+    """按 HTML 模板 __DATA__ 前后缀定长头尾字节校验既有非软链 index.html（严禁整文件读入内存）。"""
+    marker = "__DATA__"
+    if marker not in HTML:
+        return False
+    prefix, suffix = HTML.split(marker, 1)
+    prefix_bytes = prefix.encode("utf-8")
+    suffix_bytes = suffix.encode("utf-8")
+    min_size = len(prefix_bytes) + len(suffix_bytes)
+    if min_size <= 0:
+        return False
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = -1
+    try:
+        fd = os.open(os.path.abspath(os.path.expanduser(html_path)), flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= min_size:
+            return False
+        head = bytearray()
+        while len(head) < len(prefix_bytes):
+            chunk = os.read(fd, len(prefix_bytes) - len(head))
+            if not chunk:
+                return False
+            head.extend(chunk)
+        if bytes(head) != prefix_bytes:
+            return False
+        if suffix_bytes:
+            os.lseek(fd, st.st_size - len(suffix_bytes), os.SEEK_SET)
+            tail = bytearray()
+            while len(tail) < len(suffix_bytes):
+                chunk = os.read(fd, len(suffix_bytes) - len(tail))
+                if not chunk:
+                    return False
+                tail.extend(chunk)
+            if bytes(tail) != suffix_bytes:
+                return False
+        return True
+    except OSError:
+        return False
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 HTML = r"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -116,8 +282,14 @@ HTML = r"""<!DOCTYPE html>
     font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Helvetica Neue",Arial,sans-serif;
   }
   *{box-sizing:border-box}
-  body{margin:0;background:var(--bg);color:var(--text);font-size:14px;line-height:1.6}
-  header{background:var(--panel);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:10}
+  html,body{height:100%;margin:0;overflow:hidden}
+  body{margin:0;display:flex;flex-direction:column;height:100vh;overflow:hidden;
+       background:var(--bg);color:var(--text);font-size:14px;line-height:1.6}
+  header{flex:0 0 auto;background:var(--panel);border-bottom:1px solid var(--line);z-index:10}
+  body.in-hub header h1{display:none}
+  body.in-hub footer{display:none}
+  body.in-hub .bar{padding:7px 14px}
+  body.in-hub .bar-sub{padding:5px 14px}
   .bar{padding:10px 18px;display:flex;align-items:center;gap:10px;flex-wrap:wrap}
   .bar-sub{padding:7px 18px;border-top:1px solid #f0f0f3;background:#fbfbfc;
            display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px}
@@ -141,8 +313,8 @@ HTML = r"""<!DOCTYPE html>
   .btn-toggle.active{background:#eef7f2;border-color:var(--accent);color:var(--accent);font-weight:500}
   .date-sep{color:var(--sub)}
   .filter-stat{margin-left:auto;color:var(--sub);font-size:12px}
-  .wrap{display:flex;height:calc(100vh - 118px)}
-  aside{width:260px;flex:0 0 260px;background:var(--panel);border-right:1px solid var(--line);
+  .wrap{flex:1 1 auto;min-height:0;display:flex;overflow:hidden}
+  aside{width:260px;flex:0 0 260px;min-height:0;background:var(--panel);border-right:1px solid var(--line);
         overflow:auto;padding:8px 0}
   aside .item{padding:9px 16px;cursor:pointer;border-left:3px solid transparent}
   aside .item:hover{background:var(--hover)}
@@ -150,7 +322,7 @@ HTML = r"""<!DOCTYPE html>
   aside .item .n{font-weight:500;font-size:13px;display:block;overflow:hidden;
                  text-overflow:ellipsis;white-space:nowrap}
   aside .item .c{color:var(--sub);font-size:11px}
-  main{flex:1;overflow:auto;padding:18px 22px 72px;position:relative}
+  main{flex:1;min-height:0;overflow:auto;padding:18px 22px 72px;position:relative}
   .msg{display:flex;gap:10px;margin-bottom:14px;align-items:flex-start}
   .msg .chk-wrap{display:none;padding-top:8px;flex:0 0 22px}
   body.select-mode .msg .chk-wrap{display:block}
@@ -245,7 +417,7 @@ HTML = r"""<!DOCTYPE html>
          padding:8px 16px;border-radius:8px;font-size:13px;z-index:100;display:none;
          box-shadow:0 8px 24px rgba(0,0,0,.22)}
   .toast.show{display:block}
-  footer{padding:6px 20px;border-top:1px solid var(--line);background:var(--panel);
+  footer{flex:0 0 auto;padding:6px 20px;border-top:1px solid var(--line);background:var(--panel);
          color:var(--sub);font-size:11px}
   @media (max-width:820px){aside{display:none}.body{max-width:88%}#q{width:100%;margin-left:0}}
 </style>
@@ -346,7 +518,69 @@ HTML = r"""<!DOCTYPE html>
 
 <script id="payload" type="application/json">__DATA__</script>
 <script>
-const DATA = JSON.parse(document.getElementById('payload').textContent);
+function unpackPayload(raw){
+  if (!raw || typeof raw !== 'object'){
+    return {platform:'wechat', wxid:'', corp_name:'', base_dir:'', generated:'', sessions:[], messages:[]};
+  }
+  if (raw.v === 1 && Array.isArray(raw.m)){
+    const rawSessions = Array.isArray(raw.s) ? raw.s : [];
+    const sessions = rawSessions.map(s => {
+      if (Array.isArray(s)){
+        return {
+          talker: s[0] != null ? s[0] : '',
+          name: s[1] != null ? s[1] : '',
+          msg_count: s[2] != null ? s[2] : 0,
+          first_ts: s[3] != null ? s[3] : 0,
+          last_ts: s[4] != null ? s[4] : 0,
+        };
+      }
+      return s;
+    });
+    const extraPairs = Array.isArray(raw.x) ? raw.x : [];
+    const talkerPairs = sessions.map(s => (s && typeof s === 'object') ? [s.talker, s.name] : ['', '']);
+    for (let i = 0; i < extraPairs.length; i++){
+      const ep = extraPairs[i];
+      talkerPairs.push(Array.isArray(ep) ? [ep[0], ep[1]] : ['', '']);
+    }
+    const messages = raw.m.map(r => {
+      if (!Array.isArray(r)) return r;
+      const ti = typeof r[1] === 'number' ? r[1] : -1;
+      const tp = (ti >= 0 && ti < talkerPairs.length) ? talkerPairs[ti] : ['', ''];
+      const msg = {
+        uid: r[0] != null ? r[0] : '',
+        talker: tp[0] != null ? tp[0] : '',
+        talker_name: tp[1] != null ? tp[1] : '',
+        sender_name: r[2] != null ? r[2] : '',
+        is_self: r[3] ? 1 : 0,
+        ts: r[4] != null ? r[4] : 0,
+        kind: r[5] != null ? r[5] : '',
+        text: r[6] != null ? r[6] : '',
+        time: r[7] != null ? r[7] : '',
+        url: r[8] != null ? r[8] : '',
+        media_path: r[9] != null ? r[9] : '',
+        quoted: r[10] != null ? r[10] : '',
+        media_kind: r[11] != null ? r[11] : '',
+        media_status: r[12] != null ? r[12] : '',
+        media_name: r[13] != null ? r[13] : '',
+        media_size: r[14] != null ? r[14] : 0,
+      };
+      if (r[15] && typeof r[15] === 'object') msg.record = r[15];
+      return msg;
+    });
+    return {
+      platform: raw.p || 'wechat',
+      wxid: raw.w || '',
+      corp_name: raw.c || '',
+      base_dir: raw.b || '',
+      generated: raw.g || '',
+      sessions,
+      messages,
+    };
+  }
+  return raw;
+}
+
+const DATA = unpackPayload(JSON.parse(document.getElementById('payload').textContent));
 const PAGE_SIZE = 400;
 const MAX_RECORD_DEPTH = 16;
 let cur = null, kw = '', dateFrom = '', dateTo = '', activeRange = 'all';
@@ -360,6 +594,51 @@ let recordSeq = 0;
 let recordStack = [];
 let exportTargetRows = [];
 const recordSearchCache = new WeakMap();
+let indexedMessagesRef = null;
+let messagesByTalker = new Map();
+
+function ensureTalkerIndex(){
+  const msgs = Array.isArray(DATA.messages) ? DATA.messages : [];
+  if (indexedMessagesRef === msgs) return;
+  const next = new Map();
+  for (let i = 0; i < msgs.length; i++){
+    const m = msgs[i];
+    if (!m || typeof m !== 'object') continue;
+    const tk = m.talker;
+    let bucket = next.get(tk);
+    if (!bucket){
+      bucket = [];
+      next.set(tk, bucket);
+    }
+    bucket.push(m);
+  }
+  messagesByTalker = next;
+  indexedMessagesRef = msgs;
+}
+
+function getTalkerRows(talker){
+  ensureTalkerIndex();
+  return messagesByTalker.get(talker) || [];
+}
+
+function detectEmbeddedInHub(){
+  if (typeof window === 'undefined' || !window) return false;
+  try {
+    if (window.self === window.top) return false;
+    if (window.frameElement && window.frameElement.getAttribute){
+      if (window.frameElement.getAttribute('data-hub-frame') === '1'
+          || (window.frameElement.classList && window.frameElement.classList.contains('hub-frame'))){
+        return true;
+      }
+    }
+    if (window.parent && window.parent.document && typeof window.parent.document.querySelector === 'function'){
+      return Boolean(window.parent.document.querySelector('[data-hub-shell="1"], #hubStage'));
+    }
+  } catch (_e) {
+    return false;
+  }
+  return false;
+}
 
 function asText(v){ return v == null ? '' : String(v); }
 function stripCtrl(s){ return asText(s).replace(/[\x00-\x1f\x7f]/g, ''); }
@@ -595,8 +874,7 @@ function renderBody(m){
 }
 
 function getFilteredRows(){
-  let rows = Array.isArray(DATA.messages) ? DATA.messages : [];
-  if (cur) rows = rows.filter(m => m && m.talker === cur);
+  let rows = cur ? getTalkerRows(cur) : (Array.isArray(DATA.messages) ? DATA.messages : []);
   if (dateFrom || dateTo){
     rows = rows.filter(m => {
       const t = asText(m && m.time);
@@ -630,8 +908,7 @@ function applyQuickRange(kind){
   if (kind === 'all'){
     dateFrom = ''; dateTo = '';
   } else {
-    const msgs = Array.isArray(DATA.messages) ? DATA.messages : [];
-    const scope = cur ? msgs.filter(m => m && m.talker === cur) : msgs;
+    const scope = cur ? getTalkerRows(cur) : (Array.isArray(DATA.messages) ? DATA.messages : []);
     let latestDay = '';
     for (let i = scope.length - 1; i >= 0; i--){
       const t = asText(scope[i] && scope[i].time);
@@ -1255,6 +1532,10 @@ const statPrefix = DATA.platform === 'wecom'
   : '';
 document.getElementById('stat').textContent = statPrefix + (Array.isArray(DATA.messages) ? DATA.messages.length : 0) + ' 条 · ' + (Array.isArray(DATA.sessions) ? DATA.sessions.length : 0) + ' 个会话';
 document.getElementById('foot').textContent = '生成于 ' + asText(DATA.generated) + ' · 数据仅存在于本机，请勿上传到公开渠道';
+if (detectEmbeddedInHub() && document.body && document.body.classList && typeof document.body.classList.toggle === 'function'){
+  document.body.classList.toggle('in-hub', true);
+}
+ensureTalkerIndex();
 renderSessions(); renderStream();
 </script>
 </body>
@@ -1267,7 +1548,8 @@ def build(archive_db: str, out_html: str, limit: int = MAX_MESSAGES) -> str:
     out_html = os.path.expanduser(out_html)
     base_dir = os.path.dirname(os.path.abspath(out_html))
     data = collect(archive_db, limit, base_dir=base_dir)
-    payload = json.dumps(data, ensure_ascii=False).replace("<", "\\u003c")
+    packed = pack_payload(data)
+    payload = json.dumps(packed, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")
     page = HTML.replace("__DATA__", payload)
     with archive_mod.atomic_write_file(out_html, mode=0o600) as f:
         f.write(page)

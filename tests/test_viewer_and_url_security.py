@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shlex
 import shutil
@@ -10,6 +11,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from wxarchive import cli as wx_cli
 from wxarchive import parser as wx_parser
@@ -235,9 +237,9 @@ class ViewerBuildAndCollectTest(unittest.TestCase):
             con.executemany(
                 "insert into media(id,uid,kind,name,src,out,size,status) values (?,?,?,?,?,?,?,?)",
                 [
-                    ("id1", "u1", "image", "a.jpg", "", "media/a.jpg", 100, "ok"),
+                    ("id1", "u1", "image", "\x1b[31ma.jpg\n", "", "media/a.jpg", 100, "ok"),
                     ("id2", "u2", "file", "big.zip", "", "", 999999999, "skipped"),
-                    ("id3", "u3", "video", "v.mp4", "", "", 500, "missing"),
+                    ("id3", "u3", "video", "v.mp4", "", "", -50, "missing"),
                 ],
             )
             con.commit()
@@ -246,8 +248,14 @@ class ViewerBuildAndCollectTest(unittest.TestCase):
             data = viewer.collect(str(db_new), base_dir=str(tmp_dir))
             by_uid = {m["uid"]: m for m in data["messages"]}
             self.assertEqual(by_uid["u1"]["media_status"], "ok")
+            self.assertEqual(by_uid["u1"]["media_name"], "a.jpg")
+            self.assertEqual(by_uid["u1"]["media_size"], 100)
             self.assertEqual(by_uid["u2"]["media_status"], "skipped")
+            self.assertEqual(by_uid["u2"]["media_name"], "big.zip")
+            self.assertEqual(by_uid["u2"]["media_size"], 999999999)
             self.assertEqual(by_uid["u3"]["media_status"], "missing")
+            self.assertEqual(by_uid["u3"]["media_name"], "v.mp4")
+            self.assertEqual(by_uid["u3"]["media_size"], 0)
 
             # 旧库（media 无 status 列）也必须兼容
             db_old = tmp_dir / "old.db"
@@ -272,6 +280,33 @@ class ViewerBuildAndCollectTest(unittest.TestCase):
             old_data = viewer.collect(str(db_old), base_dir=str(tmp_dir))
             self.assertEqual(old_data["messages"][0]["media_kind"], "image")
             self.assertEqual(old_data["messages"][0]["media_status"], "")
+            self.assertEqual(old_data["messages"][0]["media_name"], "a.jpg")
+            self.assertEqual(old_data["messages"][0]["media_size"], 100)
+
+            # 更旧库（media 无 name / size / status 列）也必须兼容
+            db_very_old = tmp_dir / "very_old.db"
+            _create_archive_db(db_very_old, with_media_status=False)
+            con_vo = sqlite3.connect(str(db_very_old))
+            con_vo.execute("DROP TABLE media")
+            con_vo.execute("CREATE TABLE media(id TEXT PRIMARY KEY, uid TEXT, kind TEXT, out TEXT)")
+            con_vo.execute(
+                "insert into sessions(talker,name,msg_count,first_ts,last_ts) values (?,?,?,?,?)",
+                ("t1", "极旧群", 1, 1700000000, 1700000000),
+            )
+            con_vo.execute(
+                "insert into messages(uid,talker,talker_name,sender_name,is_self,ts,kind,text,url,media_path,quoted,extra) "
+                "values (?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("u1", "t1", "极旧群", "张三", 0, 1700000000, "image", "[图片]", "", "", "", ""),
+            )
+            con_vo.execute("insert into media(id,uid,kind,out) values (?,?,?,?)", ("id1", "u1", "image", ""))
+            con_vo.commit()
+            con_vo.close()
+
+            vo_data = viewer.collect(str(db_very_old), base_dir=str(tmp_dir))
+            self.assertEqual(vo_data["messages"][0]["media_kind"], "image")
+            self.assertEqual(vo_data["messages"][0]["media_status"], "")
+            self.assertEqual(vo_data["messages"][0]["media_name"], "")
+            self.assertEqual(vo_data["messages"][0]["media_size"], 0)
 
     def test_build_escapes_all_lt_in_payload_and_frontend_security(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -319,7 +354,8 @@ class ViewerBuildAndCollectTest(unittest.TestCase):
             self.assertIn("\\u003c/script>", payload_raw)
             self.assertIn("\\u003c!--", payload_raw)
             decoded = json.loads(payload_raw)
-            self.assertIn("</script><!--", decoded["messages"][0]["text"])
+            self.assertEqual(decoded["v"], 1)
+            self.assertIn("</script><!--", decoded["m"][0][6])
 
             node_bin = shutil.which("node")
             if not node_bin:
@@ -482,10 +518,10 @@ console.log('JS_OK');
             viewer.build(str(db_path), str(out_html))
             html_text = out_html.read_text(encoding="utf-8")
 
-            m = re.search(r"<script>\s*(const DATA = .*?)</script>", html_text, re.S)
+            m = re.search(r"<script>\s*(function unpackPayload\(raw\).*?)</script>", html_text, re.S)
             self.assertIsNotNone(m)
             js_src = m.group(1)
-            init_idx = js_src.index("\nrenderSessions();")
+            init_idx = js_src.index("\nif (detectEmbeddedInHub()")
             defs_js = js_src[:init_idx]
             js_test = r"""
 const assert = require('assert');
@@ -1001,6 +1037,227 @@ console.log('VIEWER_RES:' + JSON.stringify({
                 self.assertEqual(res_without["title"], "企业微信聊天归档 · 1688850099998888")
                 self.assertEqual(res_without["h1"], "企业微信聊天归档")
                 self.assertEqual(res_without["stat"], "账号 1688850099998888 · 2 条 · 1 个会话")
+
+    def test_pack_payload_compact_unpack_compat_and_talker_index(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            db_path = tmp_dir / "compact.db"
+            out_html = tmp_dir / "index.html"
+            _create_archive_db(db_path, with_media_status=True)
+            con = sqlite3.connect(str(db_path))
+            con.execute(
+                "insert into sessions(talker,name,msg_count,first_ts,last_ts) values (?,?,?,?,?)",
+                ("123456@chatroom", "超长测试群聊名称用于验证会话去重压缩效果", 40, 1700000000, 1700004000),
+            )
+            con.execute(
+                "insert into sessions(talker,name,msg_count,first_ts,last_ts) values (?,?,?,?,?)",
+                ("wxid_b", "好友B", 1, 1700000010, 1700000010),
+            )
+            for i in range(40):
+                con.execute(
+                    "insert into messages(uid,talker,talker_name,sender_name,is_self,ts,kind,text,url,media_path,quoted,extra) "
+                    "values (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (f"u{i}", "123456@chatroom", "超长测试群聊名称用于验证会话去重压缩效果",
+                     "张三", 0, 1700000000 + i * 10, "text", f"消息内容 {i}", "", "", "", ""),
+                )
+            # 孤儿 talker 与同名不同 talker_name
+            con.execute(
+                "insert into messages(uid,talker,talker_name,sender_name,is_self,ts,kind,text,url,media_path,quoted,extra) "
+                "values (?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("u_orphan", "orphan_room", "孤儿群名", "王五", 1, 1700005000, "file", "[文件] report.pdf", "", "media/report.pdf", "", ""),
+            )
+            con.execute(
+                "insert into media(id,uid,kind,name,src,out,size,status) values (?,?,?,?,?,?,?,?)",
+                ("m_rep", "u_orphan", "file", "report.pdf", "", "media/report.pdf", 2048, "ok"),
+            )
+            con.execute(
+                "insert into messages(uid,talker,talker_name,sender_name,is_self,ts,kind,text,url,media_path,quoted,extra) "
+                "values (?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("u_diffname", "wxid_b", "好友B历史名", "B", 0, 1700005100, "record", "[聊天记录]", "", "", "", '{"title":"嵌套","items":[{"sender":"B","text":"hi"}]}'),
+            )
+            con.commit()
+            con.close()
+
+            raw_data = viewer.collect(str(db_path), base_dir=str(tmp_dir))
+            packed = viewer.pack_payload(raw_data)
+            legacy_json = json.dumps(raw_data, ensure_ascii=False)
+            compact_json = json.dumps(packed, ensure_ascii=False, separators=(",", ":"))
+            self.assertLess(len(compact_json), len(legacy_json) * 0.5)
+            self.assertEqual(packed["v"], 1)
+            self.assertIn("x", packed)
+
+            viewer.build(str(db_path), str(out_html))
+            html_text = out_html.read_text(encoding="utf-8")
+            m = re.search(r'<script id="payload" type="application/json">(.*?)</script>', html_text, re.S)
+            self.assertIsNotNone(m)
+            assert m is not None
+
+            node_bin = shutil.which("node")
+            if not node_bin:
+                self.skipTest("node runtime not available")
+
+            scripts = re.findall(r"<script>(.*?)</script>", html_text, re.S)
+            defs_js = scripts[-1][: scripts[-1].index("// ---------------- 事件绑定 ----------------")]
+            js_test = (
+                "const RAW_COMPACT = " + json.dumps(m.group(1)) + ";\n"
+                + r"""
+const assert = require('assert');
+const elements = {};
+function makeEl(id){
+  if (!elements[id]) elements[id] = {
+    id, textContent: id === 'payload' ? RAW_COMPACT : '', innerHTML: '', value: '', style: {},
+    classList: { toggle(){}, add(){}, remove(){}, contains(){ return false; } },
+    addEventListener(){},
+  };
+  return elements[id];
+}
+const document = {
+  getElementById: makeEl,
+  querySelector(){ return null; },
+  querySelectorAll(){ return []; },
+  addEventListener(){},
+};
+"""
+                + defs_js
+                + r"""
+// 1) 新版紧凑载荷解包完整性
+assert.strictEqual(DATA.sessions.length, 2);
+assert.strictEqual(DATA.messages.length, 42);
+assert.strictEqual(DATA.messages[0].talker, '123456@chatroom');
+assert.strictEqual(DATA.messages[0].talker_name, '超长测试群聊名称用于验证会话去重压缩效果');
+const orphan = DATA.messages.find(x => x.uid === 'u_orphan');
+assert.strictEqual(orphan.talker, 'orphan_room');
+assert.strictEqual(orphan.talker_name, '孤儿群名');
+assert.strictEqual(orphan.media_name, 'report.pdf');
+assert.strictEqual(orphan.media_size, 2048);
+const diffNm = DATA.messages.find(x => x.uid === 'u_diffname');
+assert.strictEqual(diffNm.talker, 'wxid_b');
+assert.strictEqual(diffNm.talker_name, '好友B历史名');
+assert.strictEqual(diffNm.record.title, '嵌套');
+
+// 2) 向下兼容旧版对象载荷
+const legacy = unpackPayload({
+  platform: 'wechat', wxid: 'w1', sessions: [{talker: 't1', name: 'S1', msg_count: 1}],
+  messages: [{uid: 'l1', talker: 't1', talker_name: 'S1', text: 'old_fmt'}],
+});
+assert.strictEqual(legacy.messages[0].text, 'old_fmt');
+
+// 3) 按 talker 建桶索引并在 DATA.messages 替换后自动刷新
+cur = '123456@chatroom';
+assert.strictEqual(getFilteredRows().length, 40);
+cur = 'orphan_room';
+assert.strictEqual(getFilteredRows().length, 1);
+DATA.messages = [{uid: 'n1', talker: 'orphan_room', time: '2026-01-01 00:00', text: 'new'}];
+assert.strictEqual(getFilteredRows().length, 1);
+assert.strictEqual(getFilteredRows()[0].uid, 'n1');
+console.log('COMPACT_OK');
+"""
+            )
+            proc = subprocess.run([node_bin, "-e", js_test], capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr + "\n" + proc.stdout)
+            self.assertIn("COMPACT_OK", proc.stdout)
+
+    def test_template_matches_existing_fixed_head_tail_and_symlink(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            db_path = tmp_dir / "tpl.db"
+            html_path = tmp_dir / "index.html"
+            _create_archive_db(db_path, with_media_status=True)
+            con = sqlite3.connect(str(db_path))
+            con.execute("insert into sessions(talker,name,msg_count,first_ts,last_ts) values('t1','A',1,1700000000,1700000000)")
+            con.execute(
+                "insert into messages(uid,talker,talker_name,sender_name,is_self,ts,kind,text,url,media_path,quoted,extra) "
+                "values(?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("u1", "t1", "A", "张三", 0, 1700000000, "text", "X" * 200000, "", "", "", ""),
+            )
+            con.commit()
+            con.close()
+
+            viewer.build(str(db_path), str(html_path))
+            prefix, suffix = viewer.HTML.split("__DATA__", 1)
+            max_expected_read = len(prefix.encode("utf-8")) + len(suffix.encode("utf-8"))
+
+            read_bytes = 0
+            orig_read = os.read
+
+            def spy_read(fd: int, n: int) -> bytes:
+                nonlocal read_bytes
+                chunk = orig_read(fd, n)
+                read_bytes += len(chunk)
+                return chunk
+
+            with mock.patch("wxarchive.viewer.os.read", side_effect=spy_read):
+                self.assertTrue(viewer.template_matches_existing(str(html_path)))
+            self.assertLessEqual(read_bytes, max_expected_read)
+            self.assertLess(read_bytes, html_path.stat().st_size)
+
+            # 修改头部或尾部任意字节均返回 False
+            raw = html_path.read_bytes()
+            bad_head = tmp_dir / "bad_head.html"
+            bad_head.write_bytes(b" " + raw[1:])
+            self.assertFalse(viewer.template_matches_existing(str(bad_head)))
+            bad_tail = tmp_dir / "bad_tail.html"
+            bad_tail.write_bytes(raw[:-1] + b" ")
+            self.assertFalse(viewer.template_matches_existing(str(bad_tail)))
+
+            # 截断 / 缺失 / 目录 / 软链均返回 False
+            short_f = tmp_dir / "short.html"
+            short_f.write_text("<html></html>", encoding="utf-8")
+            self.assertFalse(viewer.template_matches_existing(str(short_f)))
+            self.assertFalse(viewer.template_matches_existing(str(tmp_dir / "missing.html")))
+            self.assertFalse(viewer.template_matches_existing(str(tmp_dir)))
+            link_f = tmp_dir / "link.html"
+            os.symlink(html_path, link_f)
+            self.assertFalse(viewer.template_matches_existing(str(link_f)))
+
+    def test_viewer_flex_layout_and_embedded_hub_mode(self) -> None:
+        self.assertNotIn("calc(100vh - 118px)", viewer.HTML)
+        self.assertIn("height:100vh", viewer.HTML)
+        self.assertIn("body.in-hub header h1{display:none}", viewer.HTML)
+        self.assertIn("body.in-hub footer{display:none}", viewer.HTML)
+
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node runtime not available")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "embed.db"
+            out_html = Path(tmp) / "index.html"
+            _create_archive_db(db_path, with_media_status=True)
+            viewer.build(str(db_path), str(out_html))
+            html_text = out_html.read_text(encoding="utf-8")
+            dm = re.search(r'<script id="payload" type="application/json">(.*?)</script>', html_text, re.S)
+            self.assertIsNotNone(dm)
+            assert dm is not None
+            scripts = re.findall(r"<script>(.*?)</script>", html_text, re.S)
+            script = scripts[-1]
+
+            def _run_with_window(window_expr: str) -> bool:
+                runner = (
+                    "const RAW = " + json.dumps(dm.group(1)) + ";\n"
+                    "const _classes = new Set();\n"
+                    "const els = {};\n"
+                    "function mk(id){ if(!els[id]) els[id]={id,textContent:id==='payload'?RAW:'',innerHTML:'',value:'',style:{},dataset:{},children:[],classList:{toggle(c,v){if(v)_classes.add(c);else _classes.delete(c)},add(c){_classes.add(c)},remove(c){_classes.delete(c)},contains(c){return _classes.has(c)}},addEventListener(){},appendChild(ch){this.children.push(ch)},closest(){return null}}; return els[id]; }\n"
+                    "const document = {title:'',body:{classList:{toggle(c,v){if(v)_classes.add(c);else _classes.delete(c)}}},getElementById:mk,querySelector(){return null},querySelectorAll(){return []},createElement(){return {className:'',innerHTML:'',textContent:'',dataset:{},classList:{toggle(){}}}},addEventListener(){}};\n"
+                    + f"const window = {window_expr};\n"
+                    + script
+                    + "\nconsole.log('IN_HUB:' + (_classes.has('in-hub') ? '1' : '0'));\n"
+                )
+                proc = subprocess.run([node_bin, "-e", runner], capture_output=True, text=True, check=False)
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr + "\n" + proc.stdout)
+                return "IN_HUB:1" in proc.stdout
+
+            self.assertFalse(_run_with_window("undefined"))
+            self.assertFalse(_run_with_window("(function(){ const w = {}; w.self = w; w.top = w; return w; })()"))
+            self.assertTrue(_run_with_window(
+                "{ self: {}, top: {}, frameElement: { getAttribute(k){ return k === 'data-hub-frame' ? '1' : ''; } } }"
+            ))
+            self.assertTrue(_run_with_window(
+                "{ self: {}, top: {}, parent: { document: { querySelector(s){ return s.includes('hubStage') ? {} : null; } } } }"
+            ))
+            self.assertFalse(_run_with_window(
+                "{ self: {}, top: {}, get frameElement(){ throw new Error('SecurityError'); } }"
+            ))
 
 
 if __name__ == "__main__":
