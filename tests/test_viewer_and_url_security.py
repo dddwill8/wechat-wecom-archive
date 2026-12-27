@@ -1279,6 +1279,331 @@ console.log('COMPACT_OK');
                 "{ self: {}, top: {}, get frameElement(){ throw new Error('SecurityError'); } }"
             ))
 
+    def test_viewer_search_session_filter_type_chips_highlight_and_locate_context(self) -> None:
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node runtime not available")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "search_ctx.db"
+            out_html = Path(tmp) / "index.html"
+            _create_archive_db(db_path, with_media_status=True)
+            viewer.build(str(db_path), str(out_html))
+            html_text = out_html.read_text(encoding="utf-8")
+
+            # HTML 结构锚点检查
+            self.assertIn('id="sessionQ"', html_text)
+            self.assertIn('id="scopeCurrentBtn"', html_text)
+            self.assertIn('id="scopeAllBtn"', html_text)
+            self.assertIn('id="scrollBottomBtn"', html_text)
+            for dt in ("all", "media", "file", "link", "record", "voice"):
+                self.assertIn(f'data-type="{dt}"', html_text)
+
+            scripts = re.findall(r"<script>(.*?)</script>", html_text, re.S)
+            self.assertTrue(scripts)
+            main_js = scripts[-1]
+
+            def _make_harness(payload_obj: dict, body_js: str) -> str:
+                return (
+                    "const RAW_PAYLOAD = " + json.dumps(json.dumps(payload_obj, ensure_ascii=False)) + ";\n"
+                    + r"""
+const assert = require('assert');
+const elements = {};
+const docListeners = {};
+const rangeBtns = ['all','7','30','90','year'].map(r => ({
+  dataset: { range: r },
+  classList: { _s: new Set(r === 'all' ? ['active'] : []), toggle(c, v){ if (v) this._s.add(c); else this._s.delete(c); }, contains(c){ return this._s.has(c); } },
+}));
+const typeBtns = ['all','media','file','link','record','voice'].map(t => ({
+  dataset: { type: t },
+  classList: { _s: new Set(t === 'all' ? ['active'] : []), toggle(c, v){ if (v) this._s.add(c); else this._s.delete(c); }, contains(c){ return this._s.has(c); } },
+}));
+function makeClassList(){
+  return {
+    _s: new Set(),
+    add(c){ this._s.add(c); },
+    remove(c){ this._s.delete(c); },
+    contains(c){ return this._s.has(c); },
+    toggle(c, v){ if (v === undefined){ if (this._s.has(c)) this._s.delete(c); else this._s.add(c); } else if (v) this._s.add(c); else this._s.delete(c); },
+  };
+}
+function makeEl(id){
+  if (!elements[id]){
+    let _html = '';
+    elements[id] = {
+      id, textContent: id === 'payload' ? RAW_PAYLOAD : '', value: '',
+      get innerHTML(){ return _html; },
+      set innerHTML(v){ _html = v; if (v === '') this.children = []; },
+      style: {}, dataset: {}, disabled: false, children: [],
+      scrollHeight: 0, scrollTop: 0, clientHeight: 0,
+      listeners: {},
+      classList: makeClassList(),
+      addEventListener(ev, fn){ (this.listeners[ev] ||= []).push(fn); },
+      dispatch(ev, evtObj){ (this.listeners[ev] || []).forEach(fn => fn(evtObj || { target: this })); },
+      appendChild(ch){ this.children.push(ch); },
+      querySelector(){ return null; },
+      querySelectorAll(){ return []; },
+      closest(){ return null; },
+    };
+  }
+  return elements[id];
+}
+const document = {
+  title: '微信聊天归档',
+  body: { classList: makeClassList() },
+  getElementById: makeEl,
+  createElement(tag){
+    return {
+      tag, className: '', innerHTML: '', textContent: '', dataset: {},
+      classList: makeClassList(), onclick: null,
+    };
+  },
+  querySelector(){ return null; },
+  querySelectorAll(sel){
+    if (sel === '.btn-chip[data-range]') return rangeBtns;
+    if (sel === '.btn-chip[data-type]') return typeBtns;
+    return [];
+  },
+  addEventListener(ev, fn){ (docListeners[ev] ||= []).push(fn); },
+};
+// 预先准备 stream 尺寸用于滚动到底部与浮动按钮测试
+const streamMock = makeEl('stream');
+streamMock.scrollHeight = 1200;
+streamMock.clientHeight = 500;
+streamMock.scrollTop = 0;
+let scrolledIntoViewUid = '';
+streamMock.querySelectorAll = (sel) => {
+  if (sel === '.msg[data-uid]' && highlightUid){
+    return [{
+      dataset: { uid: highlightUid },
+      classList: makeClassList(),
+      scrollIntoView(){ scrolledIntoViewUid = highlightUid; },
+    }];
+  }
+  return [];
+};
+"""
+                    + main_js
+                    + "\n"
+                    + body_js
+                )
+
+            # ① 空库：安全落入空状态，cur 为 null
+            empty_proc = subprocess.run(
+                [node_bin, "-e", _make_harness(
+                    {"platform": "wechat", "sessions": [], "messages": []},
+                    r"""
+assert.strictEqual(cur, null);
+assert.strictEqual(searchScope, 'all');
+assert.strictEqual(makeEl('scopeCurrentBtn').disabled, true);
+assert(makeEl('stream').innerHTML.includes('当前筛选条件下没有消息'));
+console.log('EMPTY_OK');
+""",
+                )],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(empty_proc.returncode, 0, msg=empty_proc.stderr + "\n" + empty_proc.stdout)
+            self.assertIn("EMPTY_OK", empty_proc.stdout)
+
+            # 准备多会话合成样本：s1 含 460 条消息（超过 PAGE_SIZE=400），验证定位远古消息与类型/高亮/会话搜索
+            s1_msgs = []
+            for i in range(460):
+                day = 1 + (i // 20)
+                text = f"历史消息 #{i}"
+                kind = "text"
+                url = ""
+                quoted = ""
+                extra = {}
+                if i == 10:
+                    text = "远古关键锚点 needle_far_away"
+                elif i == 450:
+                    text = "看链接 https://example.com/path?a=1 <script>alert(1)</script> & \"q\" .*+?^${}()|[]\\"
+                    quoted = "引用含 <script> & .*+?^${}()|[]\\"
+                elif i == 451:
+                    kind = "image"
+                    text = "[图片]"
+                    extra["media_kind"] = "image"
+                elif i == 452:
+                    kind = "file"
+                    text = "[文件] spec.pdf"
+                    extra["media_kind"] = "file"
+                elif i == 453:
+                    kind = "link"
+                    text = "[链接] 文档"
+                    url = "https://example.com/doc"
+                elif i == 454:
+                    kind = "app"
+                    text = "[卡片] 审批"
+                elif i == 455:
+                    kind = "record"
+                    text = "[聊天记录]"
+                    extra["record"] = {
+                        "title": "转发 <script>",
+                        "items": [{"sender": "A", "kind": "text", "text": "预览命中 .*+?^${}()|[]\\ & \"q\""}],
+                    }
+                elif i == 456:
+                    kind = "voice"
+                    text = "[语音 5″] 语音转文字"
+                elif i == 457:
+                    kind = "video"
+                    text = "[视频]"
+                    extra["media_kind"] = "video"
+                msg = {
+                    "uid": f"s1_{i}", "talker": "room_recent", "talker_name": "最近研发群",
+                    "sender_name": "张三", "is_self": 0, "ts": 1767225600 + i * 60,
+                    "kind": kind, "text": text, "time": f"2026-01-{day:02d} 10:{i%60:02d}",
+                    "url": url, "media_path": "", "quoted": quoted,
+                    "media_kind": extra.get("media_kind", ""), "media_status": "",
+                    "media_name": "", "media_size": 0,
+                }
+                if "record" in extra:
+                    msg["record"] = extra["record"]
+                s1_msgs.append(msg)
+
+            s2_msgs = [
+                {
+                    "uid": "s2_1", "talker": "wxid_partner", "talker_name": "合作方李四",
+                    "sender_name": "李四", "is_self": 0, "ts": 1760000000,
+                    "kind": "text", "text": "普通消息", "time": "2025-10-09 09:00",
+                    "url": "", "media_path": "", "quoted": "",
+                    "media_kind": "", "media_status": "", "media_name": "", "media_size": 0,
+                },
+                {
+                    "uid": "s2_2", "talker": "wxid_partner", "talker_name": "合作方李四",
+                    "sender_name": "李四", "is_self": 0, "ts": 1760000100,
+                    "kind": "text", "text": "另一个会话命中 needle_far_away", "time": "2025-10-09 09:05",
+                    "url": "", "media_path": "", "quoted": "",
+                    "media_kind": "", "media_status": "", "media_name": "", "media_size": 0,
+                },
+            ]
+
+            payload = {
+                "platform": "wechat",
+                "wxid": "wxid_me",
+                "base_dir": "/tmp/wx",
+                "sessions": [
+                    {"talker": "room_recent", "name": "最近研发群", "msg_count": 460, "first_ts": 1767225600, "last_ts": 1767253200},
+                    {"talker": "wxid_partner", "name": "合作方李四", "msg_count": 2, "first_ts": 1760000000, "last_ts": 1760000100},
+                    {"talker": "room_no_ts", "name": "无时间群", "msg_count": 0, "first_ts": 0, "last_ts": 0},
+                ],
+                "messages": s2_msgs + s1_msgs,
+            }
+
+            full_proc = subprocess.run(
+                [node_bin, "-e", _make_harness(
+                    payload,
+                    r"""
+// ① 默认选中最近活跃的第 1 个会话并滚动到底部
+assert.strictEqual(cur, 'room_recent');
+assert.strictEqual(searchScope, 'current');
+assert.strictEqual(streamMock.scrollTop, 1200);
+assert(!makeEl('scrollBottomBtn').classList.contains('show'));
+
+// 离开底部时浮现「↓ 回到底部」
+streamMock.scrollTop = 200;
+streamMock.dispatch('scroll');
+assert(makeEl('scrollBottomBtn').classList.contains('show'));
+makeEl('scrollBottomBtn').onclick();
+assert.strictEqual(streamMock.scrollTop, 1200);
+assert(!makeEl('scrollBottomBtn').classList.contains('show'));
+
+// ② 左侧会话搜索（名称与 talker）及最后活跃日期回退
+const initSessionsHtml = makeEl('sessions').children.map(c => c.innerHTML);
+assert(initSessionsHtml[1].includes('最近研发群') && /2026-01-0\d/.test(initSessionsHtml[1]), initSessionsHtml[1]);
+assert(initSessionsHtml[2].includes('合作方李四') && /2025-10-0\d/.test(initSessionsHtml[2]), initSessionsHtml[2]);
+assert(initSessionsHtml[3].includes('无时间群') && initSessionsHtml[3].includes('0 条') && !initSessionsHtml[3].includes(' · '), initSessionsHtml[3]);
+
+// 输入法组合态不触发过滤，compositionend 才立即生效
+makeEl('sessionQ').dispatch('compositionstart');
+makeEl('sessionQ').dispatch('input', { target: { value: 'partner' }, isComposing: false });
+assert.strictEqual(sessionKw, '');
+makeEl('sessionQ').dispatch('compositionend', { target: { value: 'wxid_part' } });
+assert.strictEqual(sessionKw, 'wxid_part');
+assert.strictEqual(makeEl('sessions').children.length, 2); // 全部会话 + 合作方李四
+assert(makeEl('sessions').children[1].innerHTML.includes('合作方李四'));
+makeEl('sessionQ').dispatch('input', { target: { value: '研发' }, isComposing: false });
+assert.strictEqual(makeEl('sessions').children.length, 2);
+assert(makeEl('sessions').children[1].innerHTML.includes('最近研发群'));
+makeEl('sessionQ').dispatch('input', { target: { value: '' }, isComposing: false });
+
+// ③ 类型胶囊快筛（图片视频 / 文件 / 链接卡片 / 合并转发 / 语音）
+const typeExpect = { media: 2, file: 1, link: 2, record: 1, voice: 1, all: 460 };
+for (const [tp, cnt] of Object.entries(typeExpect)){
+  const b = typeBtns.find(x => x.dataset.type === tp);
+  b.onclick();
+  assert.strictEqual(lastFilteredRows.length, cnt, 'type=' + tp + ' got ' + lastFilteredRows.length);
+  assert(b.classList.contains('active'));
+}
+
+// 「当前会话 / 全部会话」搜索范围切换 + 全局命中标记与置顶
+applySearchInput('needle_far_away', true);
+assert.strictEqual(searchScope, 'current');
+assert.strictEqual(lastFilteredRows.length, 1);
+assert.strictEqual(lastFilteredRows[0].uid, 's1_10');
+
+makeEl('scopeAllBtn').onclick();
+assert.strictEqual(searchScope, 'all');
+assert.strictEqual(lastFilteredRows.length, 2);
+assert(makeEl('stream').innerHTML.includes('ctx-talker'));
+assert(makeEl('stream').innerHTML.includes('定位上下文'));
+const globalSessHtml = makeEl('sessions').children.map(c => c.innerHTML);
+assert(globalSessHtml[0].includes('2 条命中'));
+assert(globalSessHtml[1].includes('命中 1'));
+assert(globalSessHtml[2].includes('命中 1'));
+assert(globalSessHtml[3].includes('0 条') && !globalSessHtml[3].includes('命中'));
+
+// 全局搜索下导出弹窗不误带单个会话 --talker=
+openExportModal(lastFilteredRows);
+assert(!makeEl('expCliCmd').textContent.includes('--talker='), makeEl('expCliCmd').textContent);
+
+// ④ 正则元字符 & HTML 特殊字符转义安全高亮 + 不破坏链接 href
+makeEl('scopeCurrentBtn').onclick();
+assert.strictEqual(searchScope, 'current');
+applySearchInput('.*+?^${}()|[]\\', true);
+assert.strictEqual(lastFilteredRows.length, 2); // s1_450 + s1_455(record)
+const regexHtml = makeEl('stream').innerHTML;
+assert(regexHtml.includes('<mark class="hl">.*+?^${}()|[]\\</mark>'), regexHtml);
+
+applySearchInput('<script>', true);
+assert.strictEqual(lastFilteredRows.length, 2); // s1_450 + s1_455(record title)
+const xssHlHtml = makeEl('stream').innerHTML;
+assert(!xssHlHtml.includes('<script>'), xssHlHtml);
+assert(xssHlHtml.includes('<mark class="hl">&lt;script&gt;</mark>'), xssHlHtml);
+
+applySearchInput('example', true);
+const linkHlHtml = makeEl('stream').innerHTML;
+assert(linkHlHtml.includes('href="https://example.com/path?a=1"'), linkHlHtml);
+assert(linkHlHtml.includes('><mark class="hl">example</mark>.com') || linkHlHtml.includes('https://<mark class="hl">example</mark>.com'), linkHlHtml);
+assert(!linkHlHtml.includes('href="https://<mark'), linkHlHtml);
+
+// ⑤ 超过 PAGE_SIZE (400条) 之外的历史消息一键「定位上下文」
+makeEl('scopeAllBtn').onclick();
+applySearchInput('needle_far_away', true);
+typeBtns.find(x => x.dataset.type === 'voice').onclick(); // 叠加无关类型过滤验证一并清空
+assert.strictEqual(lastFilteredRows.length, 0);
+const located = locateMessageContext('s1_10', 'room_recent');
+assert.strictEqual(located, true);
+assert.strictEqual(cur, 'room_recent');
+assert.strictEqual(searchScope, 'current');
+assert.strictEqual(kw, '');
+assert.strictEqual(typeFilter, 'all');
+assert.strictEqual(dateFrom, '');
+assert.strictEqual(dateTo, '');
+assert.strictEqual(activeRange, 'all');
+assert.strictEqual(visibleCount, 800); // fromEnd = 460 - 10 = 450 => ceil(450/400)*400 = 800
+assert.strictEqual(highlightUid, 's1_10');
+assert.strictEqual(scrolledIntoViewUid, 's1_10');
+assert(makeEl('stream').innerHTML.includes('data-uid="s1_10"'));
+assert(makeEl('stream').innerHTML.includes('locate-highlight'));
+clearTimeout(highlightTimer);
+console.log('FULL_I100_OK');
+""",
+                )],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(full_proc.returncode, 0, msg=full_proc.stderr + "\n" + full_proc.stdout)
+            self.assertIn("FULL_I100_OK", full_proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
